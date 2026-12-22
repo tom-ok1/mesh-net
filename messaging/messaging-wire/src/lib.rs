@@ -2,6 +2,7 @@ mod announce;
 mod error;
 mod frame;
 mod member;
+mod network;
 mod reader;
 mod types;
 
@@ -14,8 +15,9 @@ pub use frame::{
     PublishBody, VERSION,
 };
 pub use member::{HexError, MemberRecord, MeshId, RecordTextError};
+pub use network::{MAX_NETWORKS, NetworkStatement, NetworkTable};
 pub use types::{
-    ChannelId, Event, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
-    NeighborList, NodeId, Pattern, PatternKind, Payload, RequestId, ResponseToken, Signature,
-    Subscriptions, Topic,
+    ChannelId, Cost, Event, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
+    NeighborList, NetworkName, NodeId, Pattern, PatternKind, Payload, RequestId, ResponseToken,
+    Signature, Subscriptions, Topic,
 };

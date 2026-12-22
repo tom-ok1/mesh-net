@@ -1,14 +1,14 @@
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use messaging_wire::NodeId;
+use messaging_wire::{LsaBody, NodeId};
 use model::{AttachmentId, Cost, LinkInfo, LinkOrigin, NetworkName};
 
 use super::LinkId;
 use super::lane::LaneIndex;
 use super::queue::Queue;
-use crate::peering::{DialTarget, LinkKind};
+use crate::peering::{DialTarget, LinkKind, PeerOn};
+use crate::spf::edge_cost;
 use crate::time::Time;
 
 #[derive(Debug)]
@@ -19,7 +19,7 @@ pub(crate) struct Link {
     up_at: Time,
     pub(crate) adjacent_at: Option<Time>,
     pub(crate) network: NetworkName,
-    pub(crate) cost: Cost,
+    cost: Cost,
     hello: Option<Hello>,
     in_flight: BytesInFlight,
     carried_lsa: bool,
@@ -32,7 +32,6 @@ impl Link {
         peer: NodeId,
         attachment: Option<AttachmentId>,
         network: NetworkName,
-        cost: Cost,
         kind: LinkKind,
         up_at: Time,
     ) -> Self {
@@ -43,10 +42,17 @@ impl Link {
             up_at,
             adjacent_at: None,
             network,
-            cost,
+            cost: Cost::DEFAULT,
             hello: None,
             in_flight: BytesInFlight::new(),
             carried_lsa: false,
+        }
+    }
+
+    pub(crate) fn peer_on(&self) -> PeerOn {
+        PeerOn {
+            peer: self.peer,
+            network: self.network,
         }
     }
 
@@ -58,9 +64,12 @@ impl Link {
     }
 
     fn is_two_way(&self) -> bool {
-        self.hello
-            .as_ref()
-            .is_some_and(|hello| hello.state == HelloState::TwoWay)
+        self.quality().is_some()
+    }
+
+    fn quality(&self) -> Option<Quality> {
+        let hello = self.hello.as_ref()?;
+        (hello.state == HelloState::TwoWay).then_some(hello.window.quality)
     }
 
     pub(crate) fn two_way_since(&self) -> Option<Time> {
@@ -95,7 +104,7 @@ enum HelloState {
     TwoWay,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Quality {
     Normal,
     Degraded,
@@ -192,7 +201,7 @@ pub(super) enum Peers {
 }
 
 impl Peers {
-    fn between(before: Option<Quality>, after: Option<Quality>) -> Self {
+    fn between<T: PartialEq>(before: &T, after: &T) -> Self {
         if before == after {
             Self::Same
         } else {
@@ -217,11 +226,18 @@ pub(super) struct Heard {
     pub(super) peers: Peers,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Stated {
+    cost: Cost,
+    degraded: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct Adjacency {
     pub(super) queue: Queue,
     pub(super) asked: BTreeMap<NodeId, Time>,
     current: Option<LinkId>,
+    stated: BTreeMap<NetworkName, Stated>,
 }
 
 #[derive(Debug, Default)]
@@ -273,7 +289,14 @@ impl Links {
         self.by_id.into_iter()
     }
 
-    pub(super) fn insert(&mut self, id: LinkId, mut link: Link, hello_from: Option<Time>) {
+    pub(super) fn insert(
+        &mut self,
+        id: LinkId,
+        mut link: Link,
+        cost: Cost,
+        hello_from: Option<Time>,
+    ) {
+        link.cost = cost;
         link.hello = hello_from.map(Hello::new);
         link.carried_lsa = false;
         if link.hello.is_some() {
@@ -283,6 +306,7 @@ impl Links {
                     queue: Queue::new(link.peer),
                     asked: BTreeMap::new(),
                     current: None,
+                    stated: BTreeMap::new(),
                 });
         }
         self.by_id.insert(id, link);
@@ -298,14 +322,15 @@ impl Links {
     #[must_use]
     pub(super) fn end(&mut self, id: LinkId) -> Option<(Ended, Peers)> {
         let peer = self.peer(id)?;
-        let before = self.quality(peer);
+        let network = self.by_id.get(&id)?.network;
+        let before = self.quality(peer, network);
         let link = self.by_id.get_mut(&id)?;
         let hello = link.hello.take()?;
         let carried_lsa = link.carried_lsa;
         let handed = link.handed();
         link.in_flight.clear();
         self.reselect(peer);
-        let peers = Peers::between(before, self.quality(peer));
+        let peers = Peers::between(&before, &self.quality(peer, network));
         let queue = if self.links_to(peer).is_empty() {
             self.adjacencies
                 .remove(&peer)
@@ -332,7 +357,9 @@ impl Links {
         said: messaging_wire::Hello,
     ) -> Option<Heard> {
         let peer = self.peer(id)?;
-        let before = self.quality(peer);
+        let network = self.by_id.get(&id)?.network;
+        let was_up = self.is_up(peer);
+        let before = self.quality(peer, network);
         let hello = self.hello_mut(id)?;
         hello.window.observe();
         if hello.state == HelloState::Unheard {
@@ -346,10 +373,9 @@ impl Links {
             hello.lose_two_way(HelloState::OneWay);
         }
         self.reselect(peer);
-        let after = self.quality(peer);
         Some(Heard {
-            came_up: before.is_none() && after.is_some(),
-            peers: Peers::between(before, after),
+            came_up: !was_up && self.is_up(peer),
+            peers: Peers::between(&before, &self.quality(peer, network)),
         })
     }
 
@@ -412,42 +438,72 @@ impl Links {
         }
     }
 
-    pub(super) fn quality(&self, peer: NodeId) -> Option<Quality> {
-        let link = self.link(peer)?;
-        Some(self.by_id.get(&link)?.hello.as_ref()?.window.quality)
+    fn quality(&self, peer: NodeId, network: NetworkName) -> Option<Quality> {
+        self.by_id
+            .values()
+            .filter(|link| link.peer == peer && link.network == network)
+            .filter_map(Link::quality)
+            .min()
+    }
+
+    pub(super) fn listed(&self) -> BTreeMap<(NetworkName, NodeId), Quality> {
+        let mut listed = BTreeMap::new();
+        for link in self.by_id.values() {
+            if let Some(quality) = link.quality() {
+                listed
+                    .entry((link.network, link.peer))
+                    .and_modify(|best: &mut Quality| *best = quality.min(*best))
+                    .or_insert(quality);
+            }
+        }
+        listed
     }
 
     pub(super) fn review_contacts(&mut self, now: Time, silence_ms: u64) -> Peers {
-        let mut changed = Peers::Same;
-        let mut stale = Vec::new();
-        for (id, link) in &mut self.by_id {
+        let before = self.listed();
+        let mut touched = BTreeSet::new();
+        for link in self.by_id.values_mut() {
             let Some(hello) = &mut link.hello else {
                 continue;
             };
-            let before = hello.window.quality;
+            let quality = hello.window.quality;
             hello.window.advance();
-            let after = hello.window.quality;
-            if hello.state != HelloState::Unheard
-                && now.millis_since(hello.last_heard) >= silence_ms
-            {
+            let silent = hello.state != HelloState::Unheard
+                && now.millis_since(hello.last_heard) >= silence_ms;
+            if silent {
                 hello.lose_two_way(HelloState::Unheard);
-                stale.push(link.peer);
             }
-            if before != after
-                && self
-                    .adjacencies
-                    .get(&link.peer)
-                    .is_some_and(|a| a.current == Some(*id))
-            {
-                changed = Peers::Changed;
+            if silent || quality != hello.window.quality {
+                touched.insert(link.peer);
             }
         }
-        for peer in stale {
-            let before = self.quality(peer);
+        for peer in touched {
             self.reselect(peer);
-            changed = changed.max(Peers::between(before, self.quality(peer)));
         }
-        changed
+        Peers::between(&before, &self.listed())
+    }
+
+    pub(super) fn heard_statement(
+        &mut self,
+        me: NodeId,
+        peer: NodeId,
+        statement: Option<&LsaBody>,
+    ) {
+        let Some(adjacency) = self.adjacencies.get_mut(&peer) else {
+            return;
+        };
+        adjacency.stated = statement
+            .into_iter()
+            .flat_map(|body| body.networks.iter())
+            .map(|(name, network)| {
+                let stated = Stated {
+                    cost: network.cost,
+                    degraded: network.neighbors.degraded(me),
+                };
+                (name, stated)
+            })
+            .collect();
+        self.reselect(peer);
     }
 
     pub(super) fn owe_hellos(&mut self) {
@@ -487,6 +543,13 @@ impl Links {
             .filter(|peer| self.is_up(*peer))
     }
 
+    pub(crate) fn up_peers_on(&self, network: NetworkName) -> impl Iterator<Item = NodeId> {
+        self.by_id
+            .values()
+            .filter(move |link| link.network == network && link.is_two_way())
+            .map(|link| link.peer)
+    }
+
     pub(super) fn queues_mut(&mut self) -> impl Iterator<Item = &mut Queue> {
         self.adjacencies
             .values_mut()
@@ -499,14 +562,23 @@ impl Links {
 
     fn reselect(&mut self, peer: NodeId) {
         let Self { by_id, adjacencies } = self;
-        if let Some(adjacency) = adjacencies.get_mut(&peer) {
-            let current = adjacency.current;
-            adjacency.current = by_id
-                .iter()
-                .filter(|(_, link)| link.peer == peer && link.is_two_way())
-                .max_by_key(|(id, link)| (Reverse(link.cost), Some(**id) == current, Reverse(**id)))
-                .map(|(id, _)| *id);
-        }
+        let Some(adjacency) = adjacencies.get_mut(&peer) else {
+            return;
+        };
+        let cost_of = |link: &Link, quality: Quality| {
+            let theirs = adjacency.stated.get(&link.network);
+            edge_cost(
+                link.cost,
+                theirs.map_or(link.cost, |theirs| theirs.cost),
+                quality == Quality::Degraded || theirs.is_some_and(|theirs| theirs.degraded),
+            )
+        };
+        adjacency.current = by_id
+            .iter()
+            .filter(|(_, link)| link.peer == peer)
+            .filter_map(|(id, link)| Some((cost_of(link, link.quality()?), *id)))
+            .min_by_key(|(cost, id)| (*cost, Some(*id) != adjacency.current, *id))
+            .map(|(_, id)| id);
     }
 }
 
@@ -514,7 +586,9 @@ impl Links {
 mod tests {
     use messaging_wire::Hello;
 
-    use super::{HelloWindow, Link, LinkId, LinkKind, Links, NodeId, Quality, Time};
+    use super::{
+        Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Quality, Time,
+    };
 
     #[test]
     fn paired_arrivals_across_tick_boundaries_do_not_look_like_loss() {
@@ -560,11 +634,10 @@ mod tests {
                 NodeId::from_raw(8),
                 None,
                 NetworkName::DEFAULT,
-                Cost::DEFAULT,
                 LinkKind::Accepted,
                 Time::ZERO,
             );
-            links.insert(id, link, Some(Time::ZERO));
+            links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
             assert!(links.hear(Time::ZERO, id, says(true, true)).is_some());
             links.offer_release(id, true);
             let seen = |links: &Links| {
@@ -599,11 +672,10 @@ mod tests {
             NodeId::from_raw(8),
             None,
             NetworkName::DEFAULT,
-            Cost::DEFAULT,
             LinkKind::Accepted,
             Time::ZERO,
         );
-        links.insert(id, link, Some(Time::ZERO));
+        links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
         for offer in [true, false, true] {
             assert!(links.hear(Time::ZERO, id, says(true, offer)).is_some());
             let offered = links.iter().map(|(_, link)| link.peer_offers_release());
@@ -619,11 +691,10 @@ mod tests {
             NodeId::from_raw(8),
             None,
             NetworkName::DEFAULT,
-            Cost::DEFAULT,
             LinkKind::Accepted,
             Time::ZERO,
         );
-        links.insert(id, link, Some(Time::ZERO));
+        links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
         assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
         let owed = |links: &mut Links| links.sending(id)?.hello.take_owed();
         assert_eq!(owed(&mut links), Some(says(true, false)));

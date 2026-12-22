@@ -1,13 +1,14 @@
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::member::MeshId;
+use crate::network::NetworkTable;
 use crate::reader::Reader;
 use crate::types::{
-    ChannelId, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern,
-    PatternKind, Payload, RequestId, Signature, Subscriptions, Topic,
+    ChannelId, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind, Payload, RequestId,
+    Signature, Subscriptions, Topic,
 };
 use std::num::NonZeroU64;
 
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 
 pub const MAX_FRAME_LEN: usize = 65_535;
 
@@ -31,7 +32,7 @@ const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
 const CLASS_RESPONSE: u8 = 2;
 
-const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v4";
+const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v5";
 const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +63,7 @@ pub struct LsaBody {
     pub origin: NodeId,
     pub seq: u64,
     pub run: u64,
-    pub neighbors: NeighborList,
+    pub networks: NetworkTable,
     pub subscriptions: Subscriptions,
 }
 
@@ -83,25 +84,14 @@ impl LsaBody {
             .iter()
             .map(|p| 2 + p.as_bytes().len())
             .sum();
-        NodeId::LEN
-            + 8
-            + 8
-            + 2
-            + self.neighbors.len() * NodeId::LEN
-            + self.neighbors.mask().len()
-            + 1
-            + patterns
+        NodeId::LEN + 8 + 8 + self.networks.encoded_len() + 1 + patterns
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.origin.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.run.to_be_bytes());
-        out.extend_from_slice(&self.neighbors.wire_count().to_be_bytes());
-        for id in self.neighbors.as_slice() {
-            out.extend_from_slice(&id.to_be_bytes());
-        }
-        out.extend_from_slice(self.neighbors.mask());
+        self.networks.encode_into(out);
         out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
             out.push(kind_code(pattern.kind()));
@@ -114,37 +104,13 @@ impl LsaBody {
         let origin = NodeId::from_be_bytes(r.array()?);
         let seq = r.u64()?;
         let run = r.u64()?;
-        let encoded = r.u16()?;
-        let count = encoded & !NeighborList::DEGRADATION_FLAG;
-        if usize::from(count) > MAX_NEIGHBORS {
-            return Err(DecodeError::new(DecodeErrorKind::TooManyNeighbors));
-        }
-        let mut ids = Vec::with_capacity(usize::from(count));
-        for _ in 0..count {
-            let id = NodeId::from_be_bytes(r.array()?);
-            if ids.last().is_some_and(|prev| *prev >= id) {
-                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
-            }
-            ids.push(id);
-        }
-        let degraded = if encoded & NeighborList::DEGRADATION_FLAG == 0 {
-            Vec::new()
-        } else {
-            let mask = r.take(ids.len().div_ceil(8))?;
-            let tail = ids.len() % 8;
-            if mask.iter().all(|b| *b == 0)
-                || (tail != 0 && mask.last().is_some_and(|last| last >> tail != 0))
-            {
-                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
-            }
-            mask.to_vec()
-        };
+        let networks = NetworkTable::decode_from(r)?;
         let subscriptions = decode_subscriptions(r)?;
         Ok(Self {
             origin,
             seq,
             run,
-            neighbors: NeighborList::from_canonical(ids, count, degraded),
+            networks,
             subscriptions,
         })
     }

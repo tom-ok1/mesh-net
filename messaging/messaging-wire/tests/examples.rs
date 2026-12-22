@@ -3,8 +3,8 @@ use std::num::NonZeroU64;
 use messaging_wire::{
     AddrList, Announce, AnnounceBody, CapacityError, ChannelId, ChannelStamp, Class, Data,
     DecodeError, DecodeErrorKind, Frame, Hello, HexError, LsaBody, LsaRequest, MAX_ADDR_LEN,
-    MemberRecord, MeshId, NeighborList, NodeId, Payload, Publish, PublishBody, RequestId,
-    Signature, Subscriptions, Topic,
+    MemberRecord, MeshId, NeighborList, NetworkTable, NodeId, Payload, Publish, PublishBody,
+    RequestId, Signature, Subscriptions, Topic,
 };
 
 #[test]
@@ -167,12 +167,12 @@ fn lsa_signing_bytes_start_with_the_lsa_tag() {
         origin: NodeId::from_raw(1),
         seq: 7,
         run: 42,
-        neighbors: NeighborList::default(),
+        networks: NetworkTable::default(),
         subscriptions: Subscriptions::default(),
     };
     assert!(
         body.signing_bytes(&MeshId::from_bytes([9; 16]))
-            .starts_with(b"mesh-lsa-v4")
+            .starts_with(b"mesh-lsa-v5")
     );
 }
 

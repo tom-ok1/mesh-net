@@ -1,17 +1,20 @@
 //! A seeded random driver over `Core`'s public API.
 //!
-//! A few cores are wired to each other. Links come up from either end, or from both at
-//! once on a shared attachment; frames arrive late or never; announcements cross
-//! attachments; dials and static dials fail; neighbours run out; cores restart; and the
-//! messaging calls fill the queues. Every call, its result, every output, every frame a
+//! A few cores are wired to each other on two networks, one of which two attachments are
+//! on. Links come up from either end, or from both at once on a shared attachment;
+//! frames arrive late or never; announcements cross attachments; statements carry
+//! addresses; dials and static dials fail or come up on the wrong network; neighbours
+//! run out; cores restart; and the messaging calls fill the queues. Every call, its result, every output, every frame a
 //! link takes and every wake-up time goes into one digest per seed.
 //!
 //! The test that always runs checks that a seed replays to the same digest, so nothing
 //! in `Core` reads time or randomness it was not given, and that the seeds still reach
 //! every state the driver is meant to reach. It also checks, as each output comes and
-//! after every step, what a core promises its driver: it dials no peer a link is up to
-//! and, holding `max_neighbors` neighbours, no discovered peer; it admits no new
-//! neighbour past that limit but on a static dial; it leaves no timer due once
+//! after every step, what a core promises its driver: on each network, it dials no peer
+//! a link is up to there and, holding `max_neighbors` neighbours there, no discovered
+//! peer; it admits no new neighbour past that limit but on a static dial; it dials
+//! nothing on a network it is not on, and keeps at most one link to a peer on each and
+//! none to itself; it leaves no timer due once
 //! `handle_timeout` returns; the `Reachable` and `Unreachable` it hands over for a peer
 //! alternate; and every peer it is adjacent to has a link up. A failure names the
 //! seed, the step and the node. The ignored tests print the digests. Two
@@ -28,15 +31,20 @@ use std::ops::Range;
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, DialFailure,
-    DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
-    Preference, Refused, RequestId, ResponseToken, Run, SplitMix64, StaticId, Time,
+    AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Cost, Dial,
+    DialFailure, DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind,
+    NetworkName, PeerOn, PeeringConfig, Refused, RequestId, ResponseToken, Run, SplitMix64,
+    StaticId, Time,
 };
 use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const ATTACHMENTS: [AttachmentId; 2] = [AttachmentId::from_raw(1), AttachmentId::from_raw(2)];
+const ATTACHMENTS: [AttachmentId; 3] = [
+    AttachmentId::from_raw(1),
+    AttachmentId::from_raw(2),
+    AttachmentId::from_raw(3),
+];
 const UNTRUSTED_SEED: [u8; 32] = [0xaa; 32];
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -94,13 +102,18 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-const STATES: [&str; 14] = [
+const STATES: [&str; 19] = [
     "parallel_two_way",
     "refused_untrusted",
     "refused_limit",
     "closed_dead",
     "closed_full",
     "closed_replaced",
+    "closed_detached",
+    "refused_itself",
+    "refused_network",
+    "links_on_both",
+    "stated_dials",
     "ended_stable",
     "ended_young",
     "self_links",
@@ -151,16 +164,21 @@ struct Node {
     core: Core,
     stable_link_ms: u64,
     max_neighbors: usize,
-    statics: Vec<(StaticId, StaticTarget)>,
+    statics: Vec<(StaticId, StaticTarget, NetworkName)>,
     attached: BTreeSet<AttachmentId>,
     run: u64,
-    linked: BTreeMap<LinkId, usize>,
+    linked: BTreeMap<LinkId, (usize, NetworkName)>,
     reported: BTreeSet<NodeId>,
 }
 
 impl Node {
-    fn neighbours(&self) -> BTreeSet<usize> {
-        self.linked.values().copied().collect()
+    fn neighbours(&self, network: NetworkName) -> BTreeSet<usize> {
+        let on = self.linked.values().filter(|(_, on)| *on == network);
+        on.map(|(peer, _)| *peer).collect()
+    }
+
+    fn is_on(&self, network: NetworkName) -> bool {
+        self.attached.iter().any(|on| network_of(*on) == network)
     }
 }
 
@@ -198,7 +216,7 @@ enum Due {
     Connect {
         from: usize,
         to: Target,
-        attachment: Option<AttachmentId>,
+        way: Way,
         kind: LinkKind,
     },
     LinkDown {
@@ -228,6 +246,22 @@ struct World {
     broken: Vec<String>,
 }
 
+/// Where a link runs: the attachment its transport names, if any, and its network.
+type Way = (Option<AttachmentId>, NetworkName);
+
+fn other_network() -> NetworkName {
+    NetworkName::new("other").unwrap_or(NetworkName::DEFAULT)
+}
+
+/// The first two attachments are on the default network, the third on the other.
+fn network_of(attachment: AttachmentId) -> NetworkName {
+    if attachment.as_raw() < 3 {
+        NetworkName::DEFAULT
+    } else {
+        other_network()
+    }
+}
+
 fn protocol(rng: &mut Rng) -> Config {
     let hello_interval_ms = rng.range(50, 400);
     let lsa_refresh_ms = rng.range(1_000, 8_000);
@@ -249,6 +283,25 @@ fn protocol(rng: &mut Rng) -> Config {
         link_message_bytes: rng.pick(&message_bytes).unwrap_or(LINK_MESSAGE_BYTES),
         link_publish_bytes: rng.pick(&publish_bytes).unwrap_or(LINK_PUBLISH_BYTES),
         fast_contacts: rng.chance(50),
+    }
+}
+
+fn costs(rng: &mut Rng) -> BTreeMap<NetworkName, Cost> {
+    let networks = [NetworkName::DEFAULT, other_network()];
+    let costs = networks.map(|network| (network, rng.pick(&[5, 10, 10, 60])));
+    costs
+        .into_iter()
+        .filter_map(|(network, cost)| Some((network, Cost::new(cost?).ok()?)))
+        .collect()
+}
+
+/// What a node can be reached at on `attachment` by any node of its network: an address
+/// on the other network, and on the default one by the second attachment only.
+fn routable(node: usize, attachment: AttachmentId) -> AddrList {
+    if attachment.as_raw() == 1 {
+        AddrList::default()
+    } else {
+        AddrList::new([format!("r{node}a{}", attachment.as_raw()).into_bytes()]).unwrap_or_default()
     }
 }
 
@@ -306,6 +359,7 @@ impl World {
                     members: members.clone(),
                     protocol: protocol(&mut rng),
                     peering,
+                    networks: costs(&mut rng),
                     started_ms: 1 + u64::try_from(i)?,
                     run: Run::from_raw(1),
                     rng_seed: rng.next(),
@@ -417,8 +471,13 @@ impl World {
     fn attach(&mut self, i: usize, attachment: AttachmentId) -> Option<()> {
         let now = self.now;
         let node = self.nodes.get_mut(i)?;
-        node.core
-            .attachment_up(now, attachment, Preference::default(), addrs(i, attachment));
+        node.core.attachment_up(
+            now,
+            attachment,
+            network_of(attachment),
+            addrs(i, attachment),
+            routable(i, attachment),
+        );
         node.attached.insert(attachment);
         self.record(i, &format!("attachment_up {attachment:?}"));
         self.drain(i)
@@ -441,11 +500,12 @@ impl World {
             2 => StaticTarget::Node(i),
             _ => StaticTarget::Node(self.rng.index(n)),
         };
+        let network = self.rng.pick(&[NetworkName::DEFAULT, other_network()])?;
         let now = self.now;
-        let id = self.core(i)?.add_static(now);
+        let id = self.core(i)?.add_static(now, network);
         let statics = &mut self.nodes.get_mut(i)?.statics;
         let index = statics.len();
-        statics.push((id, target));
+        statics.push((id, target, network));
         self.record(i, &format!("add_static {index} {target:?}"));
         self.drain(i)
     }
@@ -464,10 +524,17 @@ impl World {
                     self.announce(i, attachment, &bytes)?;
                 }
                 CoreOutput::Dial(Dial::Peer {
-                    peer, attachment, ..
+                    peer,
+                    network,
+                    attachment,
+                    addr,
                 }) => {
-                    self.check_dial(i, peer)?;
-                    self.dial(i, peer, attachment);
+                    let on = PeerOn { peer, network };
+                    self.check_dial(i, on, attachment)?;
+                    if addr.starts_with(b"r") {
+                        self.tally.count("stated_dials");
+                    }
+                    self.dial(i, on, attachment);
                 }
                 CoreOutput::Dial(Dial::Static(id)) => self.dial_static(i, id)?,
             }
@@ -479,22 +546,29 @@ impl World {
         Some(())
     }
 
-    fn check_dial(&mut self, i: usize, peer: NodeId) -> Option<()> {
+    fn check_dial(&mut self, i: usize, on: PeerOn, attachment: AttachmentId) -> Option<()> {
+        let PeerOn { peer, network } = on;
         let node = self.nodes.get(i)?;
-        let neighbours = node.neighbours();
+        let neighbours = node.neighbours(network);
         let max = node.max_neighbors;
+        let attached = node.attached.contains(&attachment) && network_of(attachment) == network;
         let linked = self
             .ids
             .iter()
             .position(|id| *id == peer)
             .is_some_and(|to| neighbours.contains(&to));
-        if linked {
-            self.broke(i, &format!("dials {peer:?}, which a link is up to"));
+        if !attached {
+            self.broke(
+                i,
+                &format!("dials {on:?} over {attachment:?}, which is not up"),
+            );
+        } else if linked {
+            self.broke(i, &format!("dials {on:?}, which a link is up to"));
         } else if neighbours.len() >= max {
             self.broke(
                 i,
                 &format!(
-                    "dials {peer:?} holding {} neighbours of {max}",
+                    "dials {on:?} holding {} neighbours of {max}",
                     neighbours.len()
                 ),
             );
@@ -507,6 +581,7 @@ impl World {
             CloseReason::Dead => self.tally.count("closed_dead"),
             CloseReason::FullQueue => self.tally.count("closed_full"),
             CloseReason::Replaced => self.tally.count("closed_replaced"),
+            CloseReason::Detached => self.tally.count("closed_detached"),
         }
         match self.wire_of.get(&(i, link)).copied() {
             Some((wire, side)) => self.end_closed(wire, side),
@@ -559,51 +634,63 @@ impl World {
         Some(())
     }
 
-    fn dial(&mut self, i: usize, peer: NodeId, attachment: AttachmentId) {
-        let to = self.ids.iter().position(|id| *id == peer);
+    fn dial(&mut self, i: usize, on: PeerOn, attachment: AttachmentId) {
+        let to = self.ids.iter().position(|id| *id == on.peer);
+        let target = DialTarget::Peer(on);
         match to {
             Some(to) if !self.rng.chance(25) => {
                 let after = self.rng.range(0, 50);
+                let way = (Some(attachment), self.maybe_astray(on.network));
                 self.schedule(
                     after,
                     Due::Connect {
                         from: i,
                         to: Target::Node(to),
-                        attachment: Some(attachment),
-                        kind: LinkKind::Dialed(DialTarget::Peer(peer)),
+                        way,
+                        kind: LinkKind::Dialed(target),
                     },
                 );
             }
             _ => {
                 let after = self.rng.range(0, 200);
-                let target = DialTarget::Peer(peer);
                 self.schedule(after, Due::DialFailed { node: i, target });
             }
         }
     }
 
+    /// The network a link dialed on `network` comes up on, which is now and then another.
+    fn maybe_astray(&mut self, network: NetworkName) -> NetworkName {
+        if self.rng.chance(3) {
+            network_of(self.rng.pick(&ATTACHMENTS).unwrap_or(ATTACHMENTS[0]))
+        } else {
+            network
+        }
+    }
+
     fn dial_static(&mut self, i: usize, id: StaticId) -> Option<()> {
-        let target = self
-            .nodes
-            .get(i)?
-            .statics
-            .iter()
-            .find(|(static_id, _)| *static_id == id)
-            .map_or(StaticTarget::Nowhere, |(_, target)| *target);
+        let node = self.nodes.get(i)?;
+        let of = node.statics.iter().find(|(known, ..)| *known == id);
+        let (_, target, network) = *of?;
+        if !node.is_on(network) {
+            self.broke(i, &format!("dials {id:?} on {network}, which it is not on"));
+        }
         let after = self.rng.range(0, 80);
-        let attachment = self.maybe_attachment();
+        let network = self.maybe_astray(network);
+        let on_it = ATTACHMENTS.iter().find(|on| network_of(**on) == network);
+        let named = on_it.copied().filter(|_| self.rng.chance(60));
+        let way = (named, network);
         let kind = LinkKind::Dialed(DialTarget::Static(id));
         let due = match target {
             StaticTarget::Node(to) if !self.rng.chance(20) => Due::Connect {
                 from: i,
                 to: Target::Node(to),
-                attachment,
+                way,
                 kind,
             },
             StaticTarget::Untrusted => Due::Connect {
                 from: i,
                 to: Target::Untrusted,
-                attachment,
+                way,
                 kind,
             },
             StaticTarget::Node(_) | StaticTarget::Nowhere => Due::DialFailed {
@@ -615,32 +702,26 @@ impl World {
         Some(())
     }
 
-    fn maybe_attachment(&mut self) -> Option<AttachmentId> {
-        let k = usize::try_from(self.rng.below(3)).ok()?;
-        k.checked_sub(1).and_then(|k| ATTACHMENTS.get(k).copied())
+    fn any_way(&mut self) -> Way {
+        let attachment = self.rng.pick(&ATTACHMENTS).unwrap_or(ATTACHMENTS[0]);
+        let named = self.rng.chance(60).then_some(attachment);
+        (named, network_of(attachment))
     }
 
-    fn link_up(
-        &mut self,
-        i: usize,
-        key: [u8; 32],
-        attachment: Option<AttachmentId>,
-        kind: LinkKind,
-    ) -> Option<LinkId> {
+    fn link_up(&mut self, i: usize, key: [u8; 32], way: Way, kind: LinkKind) -> Option<LinkId> {
+        let (attachment, network) = way;
         let now = self.now;
-        let result = self
-            .core(i)?
-            .link_up(now, &key, attachment, Preference::default(), kind);
+        let result = self.core(i)?.link_up(now, &key, attachment, network, kind);
         let is_static = matches!(kind, LinkKind::Dialed(DialTarget::Static(_)));
         let kind = self.kind_record(i, kind)?;
-        self.record(i, &format!("link_up {attachment:?} {kind} -> {result:?}"));
+        self.record(i, &format!("link_up {way:?} {kind} -> {result:?}"));
         match result {
             Ok((link, peer)) => {
                 let to = self.ids.iter().position(|id| *id == peer)?;
                 let node = self.nodes.get_mut(i)?;
-                let neighbours = node.neighbours();
+                let neighbours = node.neighbours(network);
                 let max = node.max_neighbors;
-                node.linked.insert(link, to);
+                node.linked.insert(link, (to, network));
                 if !is_static && !neighbours.contains(&to) && neighbours.len() >= max {
                     self.broke(
                         i,
@@ -660,20 +741,22 @@ impl World {
                 self.tally.count("refused_limit");
                 None
             }
+            Err(Refused::Itself) => {
+                self.tally.count("refused_itself");
+                None
+            }
+            Err(Refused::OtherNetwork { .. }) => {
+                self.tally.count("refused_network");
+                None
+            }
         }
     }
 
-    fn connect(
-        &mut self,
-        from: usize,
-        to: Target,
-        attachment: Option<AttachmentId>,
-        kind: LinkKind,
-    ) -> Option<()> {
+    fn connect(&mut self, from: usize, to: Target, way: Way, kind: LinkKind) -> Option<()> {
         let to = match to {
             Target::Node(to) => to,
             Target::Untrusted => {
-                self.link_up(from, public_key(UNTRUSTED_SEED), attachment, kind);
+                self.link_up(from, public_key(UNTRUSTED_SEED), way, kind);
                 return self.drain(from);
             }
         };
@@ -682,8 +765,8 @@ impl World {
         }
         let to_key = *self.keys.get(to)?;
         let from_key = *self.keys.get(from)?;
-        let a = self.link_up(from, to_key, attachment, kind);
-        let b = self.link_up(to, from_key, attachment, LinkKind::Accepted);
+        let a = self.link_up(from, to_key, way, kind);
+        let b = self.link_up(to, from_key, way, LinkKind::Accepted);
         let wire = self.wires.len();
         let end = |node, link: Option<LinkId>, now| End {
             node,
@@ -871,9 +954,9 @@ impl World {
                 Due::Connect {
                     from,
                     to,
-                    attachment,
+                    way,
                     kind,
-                } => self.connect(from, to, attachment, kind)?,
+                } => self.connect(from, to, way, kind)?,
                 Due::LinkDown { wire, side } => self.link_down(wire, side)?,
             }
         }
@@ -995,8 +1078,9 @@ impl World {
     }
 
     /// The kind of a link a node dials to reach node `to`.
-    fn dialed(&self, to: usize) -> Option<LinkKind> {
-        Some(LinkKind::Dialed(DialTarget::Peer(*self.ids.get(to)?)))
+    fn dialed(&self, to: usize, network: NetworkName) -> Option<LinkKind> {
+        let peer = *self.ids.get(to)?;
+        Some(LinkKind::Dialed(DialTarget::Peer(PeerOn { peer, network })))
     }
 
     /// The number of a static target of node `i`: how many it had been given before.
@@ -1005,27 +1089,21 @@ impl World {
             .get(i)?
             .statics
             .iter()
-            .position(|(static_id, _)| *static_id == id)
+            .position(|(static_id, ..)| *static_id == id)
     }
 
-    /// An output of node `i` as the digest records it: the `Debug` form outputs had
-    /// when a dial named a peer or a static target's number in two variants, each with
-    /// an optional attachment and address, so that the digests compare across those
-    /// changes.
+    /// An output of node `i` as the digest records it, a static target by its number.
     fn output_record(&self, i: usize, output: &CoreOutput) -> Option<String> {
         Some(match output {
             CoreOutput::Dial(Dial::Peer {
                 peer,
+                network,
                 attachment,
                 addr,
-            }) => format!(
-                "Dial {{ peer: {peer:?}, attachment: {:?}, addr: {:?} }}",
-                Some(attachment),
-                Some(addr)
-            ),
+            }) => format!("Dial {peer:?} on {network} over {attachment:?} at {addr:?}"),
             CoreOutput::Dial(Dial::Static(id)) => {
                 let index = self.ordinal(i, *id)?;
-                format!("DialStatic {{ index: {index}, attachment: None, addr: None }}")
+                format!("DialStatic {index}")
             }
             CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) | CoreOutput::Announce { .. } => {
                 format!("{output:?}")
@@ -1084,6 +1162,7 @@ impl World {
             _ => self.disturb(i, roll),
         }?;
         self.check_adjacent_are_linked();
+        self.check_one_link_per_network();
         for i in 0..n {
             let wake = self.core(i)?.poll_timeout().as_millis();
             self.record(i, &format!("wake {wake}"));
@@ -1097,7 +1176,7 @@ impl World {
             let linked: BTreeSet<NodeId> = node
                 .linked
                 .values()
-                .filter_map(|to| self.ids.get(*to).copied())
+                .filter_map(|(to, _)| self.ids.get(*to).copied())
                 .collect();
             let unlinked: Vec<NodeId> = node
                 .core
@@ -1117,6 +1196,29 @@ impl World {
         }
     }
 
+    fn check_one_link_per_network(&mut self) {
+        for i in 0..self.nodes.len() {
+            let Some(node) = self.nodes.get(i) else {
+                return;
+            };
+            let me = node.core.node_id();
+            let links = node.core.links(self.now);
+            let mut seen: BTreeMap<NodeId, BTreeSet<NetworkName>> = BTreeMap::new();
+            let mut twice = Vec::new();
+            for link in links {
+                if !seen.entry(link.peer).or_default().insert(link.network) {
+                    twice.push((link.peer, link.network));
+                }
+            }
+            if seen.values().any(|networks| networks.len() > 1) {
+                self.tally.count("links_on_both");
+            }
+            if !twice.is_empty() || seen.contains_key(&me) {
+                self.broke(i, &format!("links twice to {twice:?}, linked to {seen:?}"));
+            }
+        }
+    }
+
     fn open_end(&mut self) -> Option<(usize, usize)> {
         let ends = self.open_ends();
         self.rng.pick(&ends)
@@ -1127,17 +1229,19 @@ impl World {
         match roll {
             38..=43 => {
                 let to = self.rng.index(n);
-                let attachment = self.maybe_attachment();
-                let kind = self.dialed(to)?;
-                self.connect(i, Target::Node(to), attachment, kind)
+                let way = self.any_way();
+                let kind = self.dialed(to, way.1)?;
+                self.connect(i, Target::Node(to), way, kind)
             }
             44..=47 => {
                 let to = self.rng.index(n);
-                let attachment = self.rng.pick(&ATTACHMENTS);
-                let kind = self.dialed(to)?;
-                self.connect(i, Target::Node(to), attachment, kind)?;
-                let kind = self.dialed(i)?;
-                self.connect(to, Target::Node(i), attachment, kind)
+                let attachment = self.rng.pick(&ATTACHMENTS)?;
+                let network = network_of(attachment);
+                let way = (Some(attachment), network);
+                let kind = self.dialed(to, network)?;
+                self.connect(i, Target::Node(to), way, kind)?;
+                let kind = self.dialed(i, network)?;
+                self.connect(to, Target::Node(i), way, kind)
             }
             48..=51 => match self.open_end() {
                 Some((wire, side)) => self.link_down(wire, side),
@@ -1283,13 +1387,13 @@ impl World {
         match roll {
             81 => self.restart(i),
             82..=83 => {
-                let attachment = self.maybe_attachment();
-                let kind = self.dialed(i)?;
-                self.connect(i, Target::Node(i), attachment, kind)
+                let way = self.any_way();
+                let kind = self.dialed(i, way.1)?;
+                self.connect(i, Target::Node(i), way, kind)
             }
             84 => {
-                let attachment = self.maybe_attachment();
-                self.connect(i, Target::Untrusted, attachment, LinkKind::Accepted)
+                let way = self.any_way();
+                self.connect(i, Target::Untrusted, way, LinkKind::Accepted)
             }
             85 => self.add_static(i),
             86 => {

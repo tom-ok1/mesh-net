@@ -1,9 +1,8 @@
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{LsaBody, NodeId, Topic};
 
-use crate::spf::two_way_neighbors;
+use crate::spf::{distances, edges};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryTree {
@@ -19,68 +18,50 @@ impl DeliveryTree {
         let lsdb: BTreeMap<NodeId, &LsaBody> =
             lsdb.into_iter().map(|body| (body.origin, body)).collect();
         let body_of = |id: &NodeId| lsdb.get(id).copied();
-        let neighbors = |u: &NodeId| two_way_neighbors(&body_of, *u);
-
-        let mut level_of: BTreeMap<NodeId, usize> = BTreeMap::new();
-        let mut levels: Vec<BTreeSet<NodeId>> = Vec::new();
-        if lsdb.contains_key(&origin) {
-            level_of.insert(origin, 0);
-            levels.push(BTreeSet::from([origin]));
-            let mut queue = VecDeque::from([(origin, 0usize)]);
-            while let Some((u, level)) = queue.pop_front() {
-                for v in neighbors(&u) {
-                    if let Entry::Vacant(slot) = level_of.entry(v) {
-                        slot.insert(level + 1);
-                        if levels.len() <= level + 1 {
-                            levels.push(BTreeSet::new());
-                        }
-                        if let Some(set) = levels.get_mut(level + 1) {
-                            set.insert(v);
-                        }
-                        queue.push_back((v, level + 1));
-                    }
-                }
-            }
-        }
-
+        let distances = distances(&body_of, origin);
+        let distance_of = |id: &NodeId| distances.get(id).copied();
         let subscribes = |id: &NodeId| {
             *id != origin
                 && lsdb
                     .get(id)
                     .is_some_and(|body| body.subscriptions.matches(topic))
         };
-        let mut needed: Vec<BTreeSet<NodeId>> = levels
+        let mut needed: BTreeSet<(u32, NodeId)> = distances
             .iter()
-            .map(|nodes| nodes.iter().copied().filter(|id| subscribes(id)).collect())
+            .filter(|(id, _)| subscribes(id))
+            .map(|(id, distance)| (*distance, *id))
             .collect();
 
         let mut parents = BTreeMap::new();
-        for level in (1..levels.len()).rev() {
-            let above = levels.get(level - 1).cloned().unwrap_or_default();
-            let candidates_of = |id: &NodeId| -> BTreeSet<NodeId> {
-                neighbors(id)
-                    .into_iter()
-                    .filter(|c| above.contains(c))
+        while let Some(&(farthest, _)) = needed.last() {
+            let here = needed.split_off(&(farthest, NodeId::from_raw(0)));
+            let candidates_of = |id: NodeId| -> BTreeSet<NodeId> {
+                edges(&body_of, id)
+                    .filter(|edge| {
+                        distance_of(&edge.to).is_some_and(|near| near + edge.cost == farthest)
+                    })
+                    .map(|edge| edge.to)
                     .collect()
             };
-            let here = needed.get(level).cloned().unwrap_or_default();
+            let sends_already = |id: &NodeId| {
+                *id == origin || distance_of(id).is_some_and(|near| needed.contains(&(near, *id)))
+            };
             let mut unparented: BTreeSet<NodeId> = BTreeSet::new();
             let mut chosen: BTreeSet<NodeId> = BTreeSet::new();
-            for id in &here {
-                match candidates_of(id).into_iter().find(|c| subscribes(c)) {
+            for (_, id) in here {
+                match candidates_of(id).into_iter().find(sends_already) {
                     Some(parent) => {
-                        parents.insert(*id, parent);
-                        chosen.insert(parent);
+                        parents.insert(id, parent);
                     }
                     None => {
-                        unparented.insert(*id);
+                        unparented.insert(id);
                     }
                 }
             }
             while !unparented.is_empty() {
                 let mut gathered: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
                 for id in &unparented {
-                    for c in candidates_of(id) {
+                    for c in candidates_of(*id) {
                         gathered.entry(c).or_default().insert(*id);
                     }
                 }
@@ -102,11 +83,11 @@ impl DeliveryTree {
                 }
                 chosen.insert(parent);
             }
-            if level > 1
-                && let Some(set) = needed.get_mut(level - 1)
-            {
-                set.extend(chosen);
-            }
+            needed.extend(
+                chosen
+                    .into_iter()
+                    .filter_map(|id| Some((distance_of(&id)?, id))),
+            );
         }
         Self { parents }
     }

@@ -47,6 +47,12 @@ impl NetworkName {
     }
 }
 
+impl Default for NetworkName {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 impl fmt::Display for NetworkName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
