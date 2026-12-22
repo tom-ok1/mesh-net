@@ -71,6 +71,10 @@ pub(in crate::node) enum Receipt {
     Replay(Data),
 }
 
+fn fits(held: usize, more: usize, total: usize, limit: usize) -> bool {
+    held + more <= limit.saturating_sub(total)
+}
+
 impl IncomingRequests {
     pub(in crate::node) fn set_reply_reservation(&mut self, bytes: usize) {
         self.reservation = Some(bytes.min(MAX_PAYLOAD_LEN));
@@ -89,6 +93,20 @@ impl IncomingRequests {
                 self.response_bytes -= response;
             }
         }
+    }
+
+    fn held_for(&self, source: NodeId) -> (usize, usize, usize) {
+        let first = Key {
+            source,
+            id: RequestId::from_raw(0),
+        };
+        self.entries
+            .range(first..)
+            .take_while(|(key, _)| key.source == source)
+            .fold((0, 0, 0), |(entries, requests, responses), (_, entry)| {
+                let (request, response) = entry.reply.costs();
+                (entries + 1, requests + request, responses + response)
+            })
     }
 
     pub(in crate::node) fn receive(
@@ -114,9 +132,20 @@ impl IncomingRequests {
             };
         }
         let reservation = self.reservation.unwrap_or(MAX_PAYLOAD_LEN);
-        if self.entries.len() >= MAX_PENDING_REQUESTS
-            || self.request_bytes + bytes.len() > MAX_PENDING_BYTES
-            || self.response_bytes + reservation > MAX_PENDING_BYTES
+        let (entries, request_bytes, response_bytes) = self.held_for(data.src);
+        if !fits(entries, 1, self.entries.len(), MAX_PENDING_REQUESTS)
+            || !fits(
+                request_bytes,
+                bytes.len(),
+                self.request_bytes,
+                MAX_PENDING_BYTES,
+            )
+            || !fits(
+                response_bytes,
+                reservation,
+                self.response_bytes,
+                MAX_PENDING_BYTES,
+            )
         {
             return Receipt::Full;
         }
@@ -161,6 +190,7 @@ impl IncomingRequests {
     }
 
     pub(super) fn record(&mut self, token: ResponseToken, data: &Data) -> Result<(), ReplyError> {
+        let (_, _, held) = self.held_for(token.claimed());
         let entry = self
             .entries
             .get_mut(&token.into())
@@ -176,7 +206,17 @@ impl IncomingRequests {
         self.request_bytes -= request_bytes;
         self.response_bytes -= reservation;
         let size = data.payload.as_bytes().len();
-        if self.response_bytes + size > MAX_PENDING_BYTES {
+        let refused = if size > reservation {
+            !fits(
+                held - reservation,
+                size,
+                self.response_bytes,
+                MAX_PENDING_BYTES,
+            )
+        } else {
+            self.response_bytes + size > MAX_PENDING_BYTES
+        };
+        if refused {
             entry.reply = Reply::Revoked;
             return Err(ReplyError::Unavailable);
         }

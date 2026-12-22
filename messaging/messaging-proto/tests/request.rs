@@ -1029,7 +1029,7 @@ fn an_answer_cached_while_unrouted_survives_healing_and_expires_at_the_first_dea
 fn a_full_incoming_reply_budget_blocks_new_work_but_never_forgets_live_requests() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
-    let capacity = u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN)?;
+    let capacity = u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN / 2)?;
     for n in 0..capacity {
         let frame = incoming(&h, 1, n, 500, b"q");
         assert_eq!(events(&h.deliver(1, frame)).len(), 1);
@@ -1270,7 +1270,7 @@ fn protocol_reservations_preserve_prior_grants_and_expire_at_original_cost() -> 
     }
     h.advance(500);
     h.node.core.set_reply_reservation(MAX_PAYLOAD_LEN);
-    for i in 0..u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN)? {
+    for i in 0..u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN / 2)? {
         offer(&mut h, i)?;
     }
     Ok(())
@@ -1280,15 +1280,17 @@ fn protocol_reservations_preserve_prior_grants_and_expire_at_original_cost() -> 
 fn closing_a_scope_revokes_replies_even_when_the_fallback_does_not_fit() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
-    let count = u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN)?;
-    for i in 0..count {
-        let token = offer(&mut h, i)?;
+    let count = u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN / 2)?;
+    h.node.core.set_reply_reservation(8);
+    let mut offered = (0..=count)
+        .map(|i| offer(&mut h, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let token = offered.pop().ok_or("no offer")?;
+    for token in offered {
         h.node
             .respond(h.now, token, payload(&vec![2; MAX_PAYLOAD_LEN]))?;
         h.drain();
     }
-    h.node.core.set_reply_reservation(8);
-    let token = offer(&mut h, count)?;
     let handle = h.node.take_reply(token)?;
     let scope = model::ResponseScope::from_raw(1);
     h.node.core.assign_reply(h.now, &handle, scope)?;
@@ -1337,7 +1339,7 @@ fn only_pending_bodies_consume_the_incoming_byte_budget() -> TestResult {
     h.connect(1, 1);
     h.node.core.set_reply_reservation(8);
     let body = vec![42; MAX_PAYLOAD_LEN];
-    let capacity = u64::try_from(MAX_PENDING_BYTES / body.len())?;
+    let capacity = u64::try_from(MAX_PENDING_BYTES / body.len() / 2)?;
     for id in 0..capacity {
         let frame = incoming(&h, 1, id, 500, &body);
         assert_eq!(events(&h.deliver(1, frame)).len(), 1);
@@ -1363,5 +1365,98 @@ fn only_pending_bodies_consume_the_incoming_byte_budget() -> TestResult {
     h.advance(500);
     let reuse = incoming(&h, 1, 0, 500, &body);
     assert_eq!(events(&h.deliver(1, reuse)).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn requests_of_one_peer_leave_room_for_another() -> TestResult {
+    for (answered, body) in [(true, vec![1]), (false, vec![1; MAX_PAYLOAD_LEN])] {
+        let mut h = Harness::new(3)?;
+        h.connect(1, 1);
+        h.connect(2, 2);
+        h.node.core.set_reply_reservation(8);
+        let mut admitted = 0;
+        for id in 0..1_024 {
+            let frame = incoming(&h, 1, id, 3_600_000, &body);
+            if events(&h.deliver(1, frame)).is_empty() {
+                continue;
+            }
+            admitted += 1;
+            if answered {
+                let token = ResponseToken::new(h.id(1), RequestId::from_raw(id), None);
+                h.node.respond(h.now, token, payload(b"no"))?;
+                h.drain();
+            }
+        }
+        let capacity = if answered {
+            1_024
+        } else {
+            MAX_PENDING_BYTES / MAX_PAYLOAD_LEN
+        };
+        assert_eq!(admitted, capacity / 2);
+        let other = incoming(&h, 2, 0, 500, &body);
+        assert_eq!(events(&h.deliver(2, other)).len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn answers_larger_than_reserved_leave_room_for_another_peer() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    h.node.core.set_reply_reservation(8);
+    let tokens = (0..100)
+        .map(|i| offer(&mut h, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let other = incoming(&h, 2, 0, 500, b"q");
+    assert_eq!(events(&h.deliver(2, other)).len(), 1);
+    let mut kept = 0;
+    for token in tokens {
+        let large = payload(&vec![2; MAX_PAYLOAD_LEN]);
+        kept += usize::from(h.node.respond(h.now, token, large).is_ok());
+        h.drain();
+    }
+    assert_eq!(kept, MAX_PENDING_BYTES / MAX_PAYLOAD_LEN / 2);
+    let held = ResponseToken::new(h.id(2), RequestId::from_raw(0), None);
+    h.node.respond(h.now, held, payload(&[1; 8]))?;
+    h.node.core.set_reply_reservation(MAX_PAYLOAD_LEN);
+    let other = incoming(&h, 2, 1, 500, b"q");
+    assert_eq!(events(&h.deliver(2, other)).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_scope_takes_a_reply_only_before_its_deadline() -> TestResult {
+    for (late, expected) in [(499, Ok(())), (500, Err(model::ReplyError::Expired))] {
+        let mut h = Harness::new(2)?;
+        h.connect(1, 1);
+        let token = offer(&mut h, 0)?;
+        let handle = h.node.take_reply(token)?;
+        let scope = model::ResponseScope::from_raw(1);
+        let now = h.now.plus_millis(late);
+        assert_eq!(h.node.core.assign_reply(now, &handle, scope), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answer_within_its_reservation_is_taken_however_many_peers_came_later() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    let half = u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN / 2)?;
+    let tokens = (0..half)
+        .map(|i| offer(&mut h, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    for i in 0..half / 2 {
+        let later = incoming(&h, 2, i, 500, b"q");
+        assert_eq!(events(&h.deliver(2, later)).len(), 1);
+    }
+    for token in tokens {
+        let large = payload(&vec![2; MAX_PAYLOAD_LEN]);
+        h.node.respond(h.now, token, large)?;
+        h.drain();
+    }
     Ok(())
 }
