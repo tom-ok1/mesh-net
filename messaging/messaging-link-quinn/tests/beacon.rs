@@ -181,7 +181,7 @@ async fn a_beacon_hears_only_what_comes_in_on_its_own_interface() -> TestResult 
 /// choice.
 #[tokio::test]
 #[ignore = "needs a loopback interface with a link-local address and multicast: cargo xtask link-local"]
-async fn a_node_with_no_list_of_networks_is_on_every_interface_but_loopback() -> TestResult {
+async fn all_interfaces_skip_loopback() -> TestResult {
     let loopback = loopback()?;
     let on_loopback = attachment(&loopback)?;
     let (_named, named) = node(radio(&loopback, 0)?)?;
@@ -216,7 +216,7 @@ async fn an_unknown_interface_name_never_comes_up() -> TestResult {
 /// sender cannot know: the attachment carries it. An IPv4 address decodes too, since a
 /// peer that is out of the reach of multicast may be known by one.
 #[tokio::test]
-async fn an_address_decodes_with_the_attachment_it_was_heard_on() -> TestResult {
+async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() -> TestResult {
     let (_transport, beacon) = node(Coverage::AnyInterface(Discovery::None))?;
     let on = AttachmentId::from_raw(7);
     for addr in ["[fe80::abcd]:7101", "[2001:db8::1]:7101", "192.0.2.1:7101"] {

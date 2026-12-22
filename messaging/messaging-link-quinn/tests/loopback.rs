@@ -8,7 +8,7 @@ use messaging_identity::public_key;
 use messaging_link::{
     Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
-use messaging_link_quinn::QuinnTransport;
+use messaging_link_quinn::{Over, QuicAddr, QuinnTransport};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -267,6 +267,27 @@ async fn a_dual_stack_listener_accepts_a_dial_to_a_scoped_link_local_address() {
     ));
     assert_eq!(scoped.to_string(), format!("[fe80::1%{interface}]:{port}"));
     exchange(&dialer, &listener, scoped).await.unwrap();
+}
+
+/// An announcement holds the address without a scope, which the sender cannot know: the
+/// attachment it was heard on says over which interface to dial.
+#[tokio::test]
+#[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
+async fn a_link_local_address_is_dialed_on_the_attachment_it_was_heard_on() -> TestResult {
+    let interface = messaging_link::AttachmentId::from_raw(interface_index()?);
+    let listener = transport_at("[::]:0", 2, &[1, 2])?;
+    let port = listener.local_addr()?.port();
+    let from = transport_at("[::]:0", 1, &[1, 2])?;
+    let heard = QuicAddr {
+        over: Over::Attachment(interface),
+        addr: format!("[fe80::1]:{port}").parse()?,
+    };
+    let (dialed, _accepted) = tokio::join!(
+        tokio::time::timeout(PATIENCE, from.connect(&heard)),
+        tokio::time::timeout(PATIENCE, listener.accept())
+    );
+    assert_eq!(dialed??.attachment, Some(interface));
+    Ok(())
 }
 
 #[tokio::test]
