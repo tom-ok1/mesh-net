@@ -67,10 +67,10 @@ impl MeshConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct QuicConfig {
+pub struct QuicConfig<D = Discovery> {
     pub listen: SocketAddr,
     pub dial: Vec<SocketAddr>,
-    pub discovery: Discovery,
+    pub discovery: D,
     pub send_window: NonZeroU64,
     pub interface_preference: BTreeMap<String, Preference>,
 }
@@ -87,6 +87,20 @@ impl QuicConfig {
             },
             send_window: DEFAULT_SEND_WINDOW,
             interface_preference: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_beacon<F, B, E>(self, beacon_at: F) -> QuicConfig<F>
+    where
+        F: FnOnce(SocketAddr) -> Result<B, E>,
+    {
+        QuicConfig {
+            listen: self.listen,
+            dial: self.dial,
+            discovery: beacon_at,
+            send_window: self.send_window,
+            interface_preference: self.interface_preference,
         }
     }
 }
@@ -125,26 +139,46 @@ impl std::error::Error for StartError {
 }
 
 pub fn start(config: &MeshConfig, quic: QuicConfig) -> Result<(Started, SocketAddr), StartError> {
+    match quic.discovery.clone() {
+        Discovery::Off => start_quic_with(
+            config,
+            quic.with_beacon(|_| Ok::<_, StartError>(NoBeacon::default())),
+        ),
+        Discovery::LinkLocal { interfaces, port } => {
+            let interface_preference = quic.interface_preference.clone();
+            start_quic_with(
+                config,
+                quic.with_beacon(|local_addr| {
+                    LinkLocalBeacon::bind(BeaconConfig {
+                        interfaces,
+                        port,
+                        quic_port: local_addr.port(),
+                        interface_preference,
+                    })
+                }),
+            )
+        }
+    }
+}
+
+pub fn start_quic_with<F, B, E>(
+    config: &MeshConfig,
+    quic: QuicConfig<F>,
+) -> Result<(Started, SocketAddr), StartError>
+where
+    F: FnOnce(SocketAddr) -> Result<B, E>,
+    B: Beacon<Addr = SocketAddr>,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let trusted = membership(config)?;
     let mut link = QuinnConfig::default();
     link.send_window = quic.send_window;
-    link.interface_preference = quic.interface_preference.clone();
+    link.interface_preference = quic.interface_preference;
     let transport = QuinnTransport::bind_with(quic.listen, config.seed, &trusted, link)
         .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
-    let started = match quic.discovery {
-        Discovery::Off => compose(config, trusted, transport, quic.dial, NoBeacon::default())?,
-        Discovery::LinkLocal { interfaces, port } => {
-            let beacon = LinkLocalBeacon::bind(BeaconConfig {
-                interfaces,
-                port,
-                quic_port: local_addr.port(),
-                interface_preference: quic.interface_preference,
-            })
-            .map_err(StartError::new)?;
-            compose(config, trusted, transport, quic.dial, beacon)?
-        }
-    };
+    let beacon = (quic.discovery)(local_addr).map_err(StartError::new)?;
+    let started = compose(config, trusted, transport, quic.dial, beacon)?;
     Ok((started, local_addr))
 }
 
