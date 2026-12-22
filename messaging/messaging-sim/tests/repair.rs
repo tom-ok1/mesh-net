@@ -119,7 +119,17 @@ fn a_lossy_shortcut_yields_to_a_clean_detour_but_remains_a_fallback() -> Result 
     assert!(detours >= 14, "only {detours} detours");
     s.set_in_range(air, 0, 2, false);
     s.run_for(2500)?;
-    assert_eq!(s.next_hop(0, &destination), Some(direct));
+    let (mut in_use, mut gap_ms) = (0, 0);
+    for _ in 0..200 {
+        s.run_for(50)?;
+        let hop = s.next_hop(0, &destination);
+        assert!(hop.is_none_or(|link| link == direct), "{hop:?}");
+        in_use += usize::from(hop.is_some());
+        gap_ms = if hop.is_some() { 0 } else { gap_ms + 50 };
+        assert!(gap_ms <= 1_000, "no route for {gap_ms} ms");
+    }
+    assert!(in_use >= 120, "in use in only {in_use} of 200 samples");
+    assert_eq!(s.links_created(), 3);
     s.set_reception(air, 0, 1, Reception::default())?;
     s.set_in_range(air, 0, 2, true);
     s.run_for(15000)?;
