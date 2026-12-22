@@ -15,10 +15,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use coordination_proto::{
-    Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
-    EntityRecord, EntityType, Event, Fault, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern,
-    PublishError, SubscribeError, TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView,
-    accepts, decode_body, encode_body,
+    Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind, EntityRecord,
+    EntityType, Event, Fault, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern, PublishError,
+    SubscribeError, TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView, accepts, decode_body,
+    encode_body,
 };
 use coordination_proto::{AgentSessionId, Engine, Output, Report};
 pub use messaging_node::{
@@ -54,7 +54,6 @@ pub enum Error {
     Publish(PublishError),
     Create(CreateError),
     Subscribe(SubscribeError),
-    Cancel(CancelError),
     Task(Fault),
     Body(BodyError),
     AlreadyServed,
@@ -67,7 +66,6 @@ impl fmt::Display for Error {
             Error::Publish(e) => e.fmt(f),
             Error::Create(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
-            Error::Cancel(e) => e.fmt(f),
             Error::Body(e) => e.fmt(f),
             Error::Task(e) => write!(f, "task request failed: {e:?}"),
             Error::AlreadyServed => f.write_str("this node already serves the entity"),

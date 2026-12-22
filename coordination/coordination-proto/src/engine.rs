@@ -150,24 +150,6 @@ impl fmt::Display for CreateError {
 impl std::error::Error for CreateError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CancelError {
-    UnknownTask,
-    Ended,
-}
-
-impl fmt::Display for CancelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CancelError::UnknownTask => "this node did not author the task",
-            CancelError::Ended => "the task has ended",
-        })
-    }
-}
-
-impl std::error::Error for CancelError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentDecision {
     Accept,
     Reject,

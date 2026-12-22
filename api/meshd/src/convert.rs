@@ -4,8 +4,8 @@ use std::time::Duration;
 use api_grpc::mesh::admin::v1 as admin;
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    CancelError, CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure,
-    EntityId, EntityKind, EntityRecord, Error, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
+    CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure, EntityId,
+    EntityKind, EntityRecord, Error, Fault, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
     MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError,
     TaskId, TaskKind, TaskState, TaskView,
 };
@@ -323,6 +323,24 @@ pub(crate) fn requested_state(report: &pb::Report) -> Result<TaskState, Status> 
     Ok(TaskState::Done(result))
 }
 
+pub(crate) fn fault(error: Fault) -> Status {
+    match error {
+        Fault::Missing => Status::not_found("unknown task or entity"),
+        Fault::Forbidden => Status::permission_denied("foreign task"),
+        Fault::InvalidSpec => Status::invalid_argument("task spec cannot be decoded"),
+        Fault::KindNotAccepted => {
+            Status::failed_precondition("entity does not accept this task kind")
+        }
+        Fault::Invalid => Status::failed_precondition("invalid task request"),
+        Fault::TooLarge => Status::invalid_argument("task exceeds mesh payload"),
+        Fault::Timeout => Status::deadline_exceeded("task deadline exceeded"),
+        Fault::Unavailable => Status::unavailable("owner unavailable"),
+        Fault::Busy => Status::resource_exhausted("request capacity reached"),
+        Fault::Rejected => Status::failed_precondition("agent rejected request"),
+        Fault::Conflict => Status::already_exists("task ID conflict"),
+    }
+}
+
 pub(crate) fn status(error: &Error) -> Status {
     Status::new(code(error), error.to_string())
 }
@@ -330,17 +348,14 @@ pub(crate) fn status(error: &Error) -> Status {
 fn code(error: &Error) -> Code {
     match error {
         Error::Publish(PublishError::InvalidSession | PublishError::OwnedElsewhere(_))
-        | Error::Create(CreateError::KindNotAccepted)
-        | Error::Cancel(CancelError::Ended) => Code::FailedPrecondition,
+        | Error::Create(CreateError::KindNotAccepted) => Code::FailedPrecondition,
         Error::Publish(PublishError::TooLarge) | Error::Create(CreateError::TooLarge) => {
             Code::InvalidArgument
         }
-        Error::Create(CreateError::UnknownAssignee) | Error::Cancel(CancelError::UnknownTask) => {
-            Code::NotFound
-        }
+        Error::Create(CreateError::UnknownAssignee) => Code::NotFound,
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
-        Error::Task(f) => crate::service::fault(*f).code(),
+        Error::Task(f) => fault(*f).code(),
         Error::Stopped => Code::Unavailable,
         _ => Code::Unknown,
     }
@@ -365,7 +380,6 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coordination_node::Fault;
 
     fn messaging_status() -> MessagingStatus {
         let ids = |raw: &[u16]| {
@@ -807,13 +821,22 @@ mod tests {
         let cases = [
             (Error::Create(CreateError::UnknownAssignee), Code::NotFound),
             (Error::Task(Fault::Missing), Code::NotFound),
-            (Error::Cancel(CancelError::UnknownTask), Code::NotFound),
+            (Error::Task(Fault::Forbidden), Code::PermissionDenied),
+            (Error::Task(Fault::InvalidSpec), Code::InvalidArgument),
+            (Error::Task(Fault::Busy), Code::ResourceExhausted),
+            (Error::Task(Fault::Unavailable), Code::Unavailable),
+            (Error::Task(Fault::Timeout), Code::DeadlineExceeded),
+            (Error::Task(Fault::Conflict), Code::AlreadyExists),
+            (
+                Error::Task(Fault::KindNotAccepted),
+                Code::FailedPrecondition,
+            ),
             (Error::Task(Fault::Invalid), Code::FailedPrecondition),
             (
                 Error::Create(CreateError::KindNotAccepted),
                 Code::FailedPrecondition,
             ),
-            (Error::Cancel(CancelError::Ended), Code::FailedPrecondition),
+            (Error::Task(Fault::Rejected), Code::FailedPrecondition),
             (
                 Error::Publish(PublishError::OwnedElsewhere(NodeId::from_raw(1))),
                 Code::FailedPrecondition,

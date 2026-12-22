@@ -662,7 +662,6 @@ fn error_token(error: &Error) -> String {
         Error::Task(e) => format!("{e:?}"),
         Error::Create(e) => format!("{e:?}"),
         Error::Subscribe(e) => format!("{e:?}"),
-        Error::Cancel(e) => format!("{e:?}"),
         other => format!("{other:?}"),
     };
     let word: String = token

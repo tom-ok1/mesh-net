@@ -6,7 +6,7 @@ use std::sync::{Arc, atomic::AtomicU64};
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_server::Mesh;
 use coordination_node::{
-    AgentEvent, CoordinationHandle, EntityKind, Error, Event, Fault, NewEntity, NewTask, NodeId,
+    AgentEvent, CoordinationHandle, EntityKind, Error, Event, NewEntity, NewTask, NodeId,
     RawServer, RawTask, TaskId, TaskKey, TaskKind,
 };
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -18,8 +18,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::TARGET;
 use crate::convert::{
-    Names, entity_event, entity_id, millis, node, pattern, refused, requested_state, serve_event,
-    status, task_id, type_name,
+    Names, entity_event, entity_id, fault, millis, node, pattern, refused, requested_state,
+    serve_event, status, task_id, type_name,
 };
 
 pub(crate) type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -199,7 +199,7 @@ impl Mesh for MeshService {
                 id: task_id(&req.task_id)?,
             })
             .await
-            .map_err(task_error)?;
+            .map_err(|e| status(&e))?;
         Ok(Response::new(Names::new(&req.known_types).task(view)))
     }
 
@@ -447,29 +447,6 @@ fn owner_id(id: u32) -> Result<NodeId, Status> {
 }
 fn optional_id(bytes: &[u8]) -> Result<Option<TaskId>, Status> {
     (!bytes.is_empty()).then(|| task_id(bytes)).transpose()
-}
-pub(crate) fn fault(error: Fault) -> Status {
-    match error {
-        Fault::Missing => Status::not_found("unknown task or entity"),
-        Fault::Forbidden => Status::permission_denied("foreign task"),
-        Fault::InvalidSpec => Status::invalid_argument("task spec cannot be decoded"),
-        Fault::KindNotAccepted => {
-            Status::failed_precondition("entity does not accept this task kind")
-        }
-        Fault::Invalid => Status::failed_precondition("invalid task request"),
-        Fault::TooLarge => Status::invalid_argument("task exceeds mesh payload"),
-        Fault::Timeout => Status::deadline_exceeded("task deadline exceeded"),
-        Fault::Unavailable => Status::unavailable("owner unavailable"),
-        Fault::Busy => Status::resource_exhausted("request capacity reached"),
-        Fault::Rejected => Status::failed_precondition("agent rejected request"),
-        Fault::Conflict => Status::already_exists("task ID conflict"),
-    }
-}
-fn task_error(error: Error) -> Status {
-    match error {
-        Error::Task(reason) => fault(reason),
-        other => status(&other),
-    }
 }
 fn stream_task(mut follow: RawTask, names: Names) -> Response<Answers<pb::Task>> {
     let stream = async_stream::try_stream! {
