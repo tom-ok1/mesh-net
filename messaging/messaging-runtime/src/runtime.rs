@@ -624,6 +624,15 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             BeaconEvent::Datagram { attachment, bytes } => {
                 self.core.receive_announcement(now, attachment, &bytes);
             }
+            BeaconEvent::PeerFound {
+                attachment,
+                peer,
+                addrs,
+            } => {
+                if let Ok(addrs) = AddrList::new(addrs) {
+                    self.core.peer_found(now, attachment, peer, addrs);
+                }
+            }
             BeaconEvent::AttachmentUp {
                 attachment,
                 addrs,

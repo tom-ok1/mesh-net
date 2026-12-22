@@ -2,10 +2,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use messaging_wire::{AddrList, NodeId};
+use messaging_wire::NodeId;
 use model::{AttachmentId, CandidateSource, CandidateState, PeerCandidate, Preference};
 
-use super::announcements::{Accepted, Known};
+use super::announcements::{Accepted, Found, Heard, Known};
 use super::{Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId};
 use crate::node::{Link, LinkId, Links};
 use crate::rng::SplitMix64;
@@ -14,6 +14,7 @@ use crate::time::Time;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Schedule {
     next_attempt: Time,
+    not_before: Time,
     backoff_ms: u64,
     failed: Option<DialFailure>,
 }
@@ -22,6 +23,7 @@ struct Schedule {
 struct InFlight {
     on: Option<AttachmentId>,
     next: VecDeque<(AttachmentId, Vec<u8>)>,
+    found_anew: bool,
 }
 
 #[derive(Debug)]
@@ -135,6 +137,9 @@ impl Connections {
         if !serves.is_empty() {
             self.serves.entry(kept).or_default().append(&mut serves);
         }
+        if let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer)) {
+            schedule.not_before = now;
+        }
         self.due_now(now, DialTarget::Peer(peer));
         Some((Link::new(peer, attachment, kind, now), closed))
     }
@@ -145,6 +150,7 @@ impl Connections {
         now: Time,
         id: LinkId,
         link: &Link,
+        known: &Known,
         links: &Links,
     ) -> Option<NodeId> {
         if self.replaced.remove(&id) {
@@ -160,7 +166,13 @@ impl Connections {
                 self.back_off(now, target, None);
             }
         }
-        (!self.is_linked(links, link.peer)).then_some(link.peer)
+        if self.is_linked(links, link.peer) {
+            return None;
+        }
+        if known.is_found(link.peer) {
+            self.leave_first_dial_to_lower(now, link.peer);
+        }
+        Some(link.peer)
     }
 
     pub(super) fn dial_failed(
@@ -173,6 +185,7 @@ impl Connections {
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
         let rest = self.in_flight.remove(&target);
+        let found_anew = rest.as_ref().is_some_and(|dial| dial.found_anew);
         if let DialTarget::Peer(peer) = target
             && let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
             && let Some((attachment, addr)) = self.next_address(peer, &mut dial, known, links)
@@ -190,6 +203,9 @@ impl Connections {
             self.last_reached.remove(&id);
         }
         self.back_off(now, target, Some(why));
+        if found_anew {
+            self.shorten_backoff(now, target);
+        }
     }
 
     pub(super) fn attachment_changed(&mut self, now: Time) {
@@ -216,6 +232,19 @@ impl Connections {
                     self.due_now(now, DialTarget::Peer(peer));
                 }
             }
+        }
+    }
+
+    pub(super) fn found(&mut self, now: Time, peer: NodeId, found: Found, known: &Known) {
+        if matches!(found, Found::First) {
+            self.reselect(now, known);
+            self.leave_first_dial_to_lower(now, peer);
+        }
+        let target = DialTarget::Peer(peer);
+        if let Some(dial) = self.in_flight.get_mut(&target) {
+            dial.found_anew = true;
+        } else {
+            self.shorten_backoff(now, target);
         }
     }
 
@@ -258,13 +287,14 @@ impl Connections {
                 DialTarget::Peer(peer) => peer,
             };
             let mut heard: Vec<_> = self.dialable(peer, known, links).collect();
-            heard.sort_by_key(|(attachment, _, last_heard, preference)| {
-                (Reverse(*preference), Reverse(*last_heard), *attachment)
+            heard.sort_by_key(|(attachment, heard, preference)| {
+                (Reverse(*preference), Reverse(heard.last), *attachment)
             });
             let mut next: VecDeque<(AttachmentId, Vec<u8>)> = heard
                 .into_iter()
-                .flat_map(|(attachment, addrs, _, _)| {
-                    addrs
+                .flat_map(|(attachment, heard, _)| {
+                    heard
+                        .addrs
                         .as_slice()
                         .iter()
                         .map(move |addr| (attachment, addr.clone()))
@@ -283,6 +313,7 @@ impl Connections {
                 InFlight {
                     on: Some(attachment),
                     next,
+                    found_anew: false,
                 },
             );
         }
@@ -299,6 +330,7 @@ impl Connections {
     fn fresh(&self, next_attempt: Time) -> Schedule {
         Schedule {
             next_attempt,
+            not_before: Time::ZERO,
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
         }
@@ -333,7 +365,8 @@ impl Connections {
             let base = schedule.backoff_ms.max(floor).min(cap);
             let delay = self.rng.jittered(base);
             *schedule = Schedule {
-                next_attempt: now.plus_millis(delay),
+                next_attempt: now.plus_millis(delay).max(schedule.not_before),
+                not_before: schedule.not_before,
                 backoff_ms: base.saturating_mul(2).min(cap),
                 failed,
             };
@@ -342,8 +375,31 @@ impl Connections {
 
     fn due_now(&mut self, now: Time, target: DialTarget) {
         if let Some(schedule) = self.targets.get_mut(&target) {
-            schedule.next_attempt = now;
+            schedule.next_attempt = now.max(schedule.not_before);
             schedule.failed = None;
+        }
+    }
+
+    fn leave_first_dial_to_lower(&mut self, now: Time, peer: NodeId) {
+        if self.me < peer {
+            return;
+        }
+        let patience = self
+            .config
+            .select_hold_ms
+            .saturating_add(self.config.announce_interval_ms);
+        if let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer)) {
+            schedule.not_before = now.plus_millis(patience);
+            schedule.next_attempt = schedule.next_attempt.max(schedule.not_before);
+        }
+    }
+
+    fn shorten_backoff(&mut self, now: Time, target: DialTarget) {
+        let soon = now.plus_millis(self.config.backoff_min_ms);
+        if let Some(schedule) = self.targets.get_mut(&target)
+            && schedule.failed.is_some()
+        {
+            schedule.next_attempt = schedule.next_attempt.min(soon.max(schedule.not_before));
         }
     }
 
@@ -450,26 +506,27 @@ impl Connections {
         peer: NodeId,
         known: &'a Known,
         links: &'a Links,
-    ) -> impl Iterator<Item = (AttachmentId, &'a AddrList, Time, Preference)> + 'a {
+    ) -> impl Iterator<Item = (AttachmentId, &'a Heard, Preference)> + 'a {
         let to_peer = move || {
             self.linked(links)
                 .filter(move |(_, link)| link.peer == peer)
         };
         let floor = to_peer().map(|(_, link)| link.preference).max();
-        let first = floor.is_none()
-            && self.me < peer
-            && !self.last_reached.values().any(|reached| *reached == peer);
+        let unlinked =
+            floor.is_none() && !self.last_reached.values().any(|reached| *reached == peer);
         known
             .addresses(peer)
-            .filter_map(move |(attachment, addrs, last_heard)| {
+            .filter_map(move |(attachment, heard)| {
+                let first = unlinked && (self.me < peer || !heard.signed);
                 let preference = self
                     .attachments
                     .get(&attachment)
                     .copied()
                     .unwrap_or_default();
-                let preferred = floor.is_some_and(|floor| preference > floor)
+                let preferred = heard.signed
+                    && floor.is_some_and(|floor| preference > floor)
                     && !to_peer().any(|(_, link)| link.attachment == Some(attachment));
-                (first || preferred).then_some((attachment, addrs, last_heard, preference))
+                (first || preferred).then_some((attachment, heard, preference))
             })
     }
 

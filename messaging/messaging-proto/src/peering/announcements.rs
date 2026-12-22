@@ -14,9 +14,10 @@ use crate::time::Time;
 type PerAttachment = (NodeId, AttachmentId);
 
 #[derive(Debug, Clone)]
-struct Heard {
-    addrs: AddrList,
-    last_heard: Time,
+pub(super) struct Heard {
+    pub(super) addrs: AddrList,
+    pub(super) last: Time,
+    pub(super) signed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -157,27 +158,28 @@ impl Known {
         self.by_peer.keys()
     }
 
-    pub(super) fn addresses(
-        &self,
-        peer: NodeId,
-    ) -> impl Iterator<Item = (AttachmentId, &AddrList, Time)> {
+    pub(super) fn addresses(&self, peer: NodeId) -> impl Iterator<Item = (AttachmentId, &Heard)> {
         self.by_peer
             .get(&peer)
             .into_iter()
             .flatten()
             .filter(|(_, heard)| !heard.addrs.as_slice().is_empty())
-            .map(|(attachment, heard)| (*attachment, &heard.addrs, heard.last_heard))
+            .map(|(attachment, heard)| (*attachment, heard))
     }
 
     pub(super) fn is_addressed(&self, peer: NodeId) -> bool {
         self.addresses(peer).next().is_some()
     }
 
+    pub(super) fn is_found(&self, peer: NodeId) -> bool {
+        self.addresses(peer).any(|(_, heard)| !heard.signed)
+    }
+
     pub(super) fn latest_attachment(&self, peer: NodeId) -> Option<AttachmentId> {
         self.by_peer
             .get(&peer)?
             .iter()
-            .min_by_key(|(attachment, heard)| (Reverse(heard.last_heard), **attachment))
+            .min_by_key(|(attachment, heard)| (Reverse(heard.last), **attachment))
             .map(|(attachment, _)| *attachment)
     }
 }
@@ -187,6 +189,13 @@ pub(super) enum Accepted {
     NewPeer,
     GainedAddrs(NodeId),
     KnownPeer(NodeId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Found {
+    First,
+    OnNewAttachment,
+    AtNewAddrs,
 }
 
 #[derive(Debug)]
@@ -328,7 +337,8 @@ impl Announcements {
             attachment,
             Heard {
                 addrs,
-                last_heard: now,
+                last: now,
+                signed: true,
             },
         );
         let addressed = self.known.is_addressed(origin);
@@ -346,6 +356,51 @@ impl Announcements {
     }
 
     #[must_use]
+    pub(super) fn found(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        peer: NodeId,
+        addrs: AddrList,
+    ) -> Option<Found> {
+        if !self.attachments.contains_key(&attachment)
+            || peer == self.key.node_id()
+            || !self.members.contains(&peer)
+            || addrs.as_slice().is_empty()
+        {
+            return None;
+        }
+        let on = self.known.by_peer.entry(peer).or_default();
+        let first = on.values().all(|heard| heard.signed);
+        let Some(held) = on.get_mut(&attachment) else {
+            on.insert(
+                attachment,
+                Heard {
+                    addrs,
+                    last: now,
+                    signed: false,
+                },
+            );
+            return Some(if first {
+                Found::First
+            } else {
+                Found::OnNewAttachment
+            });
+        };
+        if held.signed {
+            return None;
+        }
+        held.last = now;
+        let before = std::mem::replace(&mut held.addrs, addrs);
+        let anew = held
+            .addrs
+            .as_slice()
+            .iter()
+            .any(|addr| !before.as_slice().contains(addr));
+        anew.then_some(Found::AtNewAddrs)
+    }
+
+    #[must_use]
     pub(super) fn expire_unlinked(&mut self, now: Time, peer: NodeId) -> bool {
         match self.known.by_peer.get_mut(&peer) {
             Some(heard) if heard.is_empty() => {
@@ -354,7 +409,7 @@ impl Announcements {
             }
             Some(heard) => {
                 for h in heard.values_mut() {
-                    h.last_heard = h.last_heard.max(now);
+                    h.last = h.last.max(now);
                 }
                 false
             }
@@ -403,7 +458,7 @@ impl Announcements {
             if linked(*peer) {
                 return true;
             }
-            heard.retain(|_, h| now.millis_since(h.last_heard) < expiry);
+            heard.retain(|_, h| now.millis_since(h.last) < expiry);
             !heard.is_empty()
         });
         self.known.by_peer.len() != before
@@ -416,7 +471,7 @@ impl Announcements {
             .iter()
             .filter(|(peer, _)| !linked(**peer))
             .flat_map(|(_, heard)| heard.values())
-            .map(|h| h.last_heard.plus_millis(self.config.expiry_ms))
+            .map(|h| h.last.plus_millis(self.config.expiry_ms))
             .chain(self.seen.values().filter_map(|seen| seen.give_back_due))
             .chain(announce)
             .min()
