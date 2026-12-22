@@ -236,12 +236,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn close_reply_scope(
         &mut self,
-        scope: &model::ResponseScope,
+        scope: model::ResponseScope,
         payload: Vec<u8>,
     ) -> Result<(), model::ReplyError> {
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
         let result = self
             .core
-            .close_reply_scope(self.clock.now(), scope, payload);
+            .close_reply_scope(self.clock.now(), scope, &payload);
         self.flush();
         result
     }
@@ -249,12 +250,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     fn set_reply_reservation(&mut self, bytes: usize) {
         self.core.set_reply_reservation(bytes);
     }
-    fn response_remaining(&self, handle: &model::ReplyHandle) -> Duration {
-        Duration::from_millis(
-            handle
-                .deadline_ms()
-                .saturating_sub(self.clock.now().as_millis()),
-        )
+
+    fn assign_reply(
+        &mut self,
+        handle: &model::ReplyHandle,
+        scope: model::ResponseScope,
+    ) -> Result<(), model::ReplyError> {
+        self.core.assign_reply(self.clock.now(), handle, scope)
     }
 
     fn respond(

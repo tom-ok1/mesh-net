@@ -1,33 +1,6 @@
-use model::{Messaging, ReplyError, ReplyHandle};
+use model::{Messaging, ReplyError, ReplyHandle, ResponseScope};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-
-#[derive(Debug)]
-pub struct ReplyLease(model::ResponseScope);
-
-impl Drop for ReplyLease {
-    fn drop(&mut self) {
-        self.0.revoke();
-    }
-}
-
-#[derive(Debug)]
-pub struct ReplyScope {
-    grants: model::ResponseScope,
-}
-
-impl ReplyScope {
-    #[must_use]
-    pub fn open() -> (Self, ReplyLease) {
-        let grants = model::ResponseScope::default();
-        let lease = ReplyLease(grants.clone());
-        (Self { grants }, lease)
-    }
-
-    pub fn close(self, node: &mut dyn Messaging, payload: Vec<u8>) -> Result<(), ReplyError> {
-        node.close_reply_scope(&self.grants, payload)
-    }
-}
 
 #[derive(Debug)]
 pub struct Responses {
@@ -47,63 +20,26 @@ impl Responses {
         self.rx.recv().await
     }
 
-    pub fn request(
-        &self,
-        node: &dyn Messaging,
-        event: model::IncomingEvent,
-        on_drop: Vec<u8>,
-    ) -> Option<Request> {
-        let model::Event::Request {
-            claimed,
-            channel,
-            token,
-            payload,
-            ..
-        } = event
-        else {
-            return None;
-        };
-        Some(Request {
-            source: claimed,
-            channel,
-            payload,
-            res: self.responder(node, token, on_drop),
-        })
-    }
-
     pub fn scoped(
         &self,
-        node: &dyn Messaging,
-        mut handle: ReplyHandle,
+        node: &mut dyn Messaging,
+        handle: ReplyHandle,
+        remaining: Duration,
         on_drop: Vec<u8>,
-        scope: &ReplyScope,
+        scope: ResponseScope,
     ) -> Result<Responder, ReplyError> {
-        handle.attach(&scope.grants)?;
-        Ok(self.responder(node, handle, on_drop))
-    }
-
-    fn responder(&self, node: &dyn Messaging, handle: ReplyHandle, on_drop: Vec<u8>) -> Responder {
-        let clock = crate::sys::Clock::start();
-        let budget = node.response_remaining(&handle);
-        Responder {
-            clock,
-            budget,
+        node.assign_reply(&handle, scope)?;
+        Ok(Responder {
+            clock: crate::sys::Clock::start(),
+            budget: remaining,
             tx: self.tx.clone(),
             pending: Some(Response {
                 handle,
                 content: on_drop,
                 ack: None,
             }),
-        }
+        })
     }
-}
-
-#[derive(Debug)]
-pub struct Request {
-    pub source: model::NodeId,
-    pub channel: Option<model::ChannelId>,
-    pub payload: Vec<u8>,
-    pub res: Responder,
 }
 
 #[derive(Debug)]

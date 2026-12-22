@@ -181,8 +181,8 @@ async fn a_route_known_before_coordination_starts_never_makes_a_running_task_los
     };
     tokio::time::timeout(Duration::from_secs(30), linked).await??;
 
-    let c = coordination_node::start_on(mesh_c)?;
-    let a = coordination_node::start_on(mesh_a)?;
+    let c = coordination_node::start_on(mesh_c);
+    let a = coordination_node::start_on(mesh_a);
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
@@ -228,8 +228,8 @@ async fn a_task_beyond_the_open_channel_limit_is_lost_at_once() -> TestResult {
             model::ChannelId::from_bytes(u128::try_from(n)?.to_le_bytes()),
         )?;
     }
-    let a = coordination_node::start_on(author)?;
-    let c = coordination_node::start_on(owner)?;
+    let a = coordination_node::start_on(author);
+    let c = coordination_node::start_on(owner);
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {

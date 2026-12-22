@@ -19,9 +19,7 @@ pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
 };
 pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig};
-pub use messaging_runtime::{
-    Notice, Notices, ReplyLease, ReplyScope, Request, Responder, Response, Responses, RuntimeConfig,
-};
+pub use messaging_runtime::{Notice, Notices, Responder, Response, Responses, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
     CandidateSource, CandidateState, ChannelId, Counters, DialFailure, IncomingEvent as Event,

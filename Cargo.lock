@@ -881,7 +881,6 @@ dependencies = [
  "messaging-wire",
  "model",
  "proptest",
- "sha2",
 ]
 
 [[package]]

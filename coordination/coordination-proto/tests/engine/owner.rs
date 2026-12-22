@@ -1,6 +1,6 @@
 use crate::common::*;
 use coordination_proto::{
-    AgentEvent, CallId, Delivery, Diagnostic, Fault, Output, TaskState,
+    AgentDecision, AgentEvent, CallId, Delivery, Diagnostic, Fault, Output, TaskState,
     protocol::{DONE, Request},
 };
 use model::{Event, ResponseToken};
@@ -11,7 +11,7 @@ fn malformed(
 ) -> Event<model::ReplyHandle> {
     Event::Request {
         claimed: node(claimed),
-        token: model::ReplyGrant::issue(ResponseToken::new(node(1), id(1), channel), u64::MAX).1,
+        token: model::ReplyHandle::new(ResponseToken::new(node(1), id(1), channel), u64::MAX),
         channel,
         remaining: ms(10),
         payload,
@@ -22,12 +22,8 @@ fn malformed(
 fn a_task_reaches_its_owner_and_its_end_reaches_the_author() {
     let mut author = starting().unwrap();
     let (mut owner, session) = served().unwrap();
-    let mut number = offer(&mut owner, 100).unwrap();
-    owner
-        .agent_reply(at(2), &session, &mut number, true)
-        .unwrap();
-    let admission = replied(&outputs(&mut owner));
-    answer(&mut author, 1, admission);
+    offer(&mut owner, 100).unwrap();
+    answer(&mut author, 1, decided(AgentDecision::Accept));
     assert_eq!(author.tasks()[0].state, TaskState::Pending);
     outputs(&mut author);
     assert_eq!(owner.task_timeout(), None);
@@ -64,19 +60,6 @@ fn a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offe
     assert_eq!(o.task_timeout(), None);
 }
 
-/// A second decision for a consumed offer cannot emit another response.
-#[test]
-fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 10).unwrap();
-    o.agent_reply(at(2), &s, &mut n, true).unwrap();
-    assert_eq!(o.agent_reply(at(3), &s, &mut n, true), Err(Fault::Missing));
-    let out = outputs(&mut o);
-    assert_eq!(out.len(), 1);
-    assert!(replied(&out).is_ok());
-    assert!(o.tasks().is_empty());
-}
-
 #[test]
 fn the_owner_checks_the_source_and_its_own_record() {
     let (mut o, _) = served().unwrap();
@@ -107,25 +90,20 @@ fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed(
 
 #[test]
 fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 20).unwrap();
+    let (mut o, _) = served().unwrap();
+    offer(&mut o, 20).unwrap();
     deliver(&mut o, 2, 3, &request(), 20).unwrap();
     let Some(Output::Agent {
-        event: AgentEvent::Start {
-            task,
-            request: mut other,
-        },
+        event: AgentEvent::Start(task),
+        reply,
         ..
     }) = o.poll_output()
     else {
         panic!()
     };
     assert_eq!(task.author, node(3));
-    assert_ne!(n, other);
-    o.agent_reply(at(3), &s, &mut other, false).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
-    o.agent_reply(at(4), &s, &mut n, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
+    assert_eq!(reply.token().claimed(), node(3));
+    assert_eq!(o.poll_output(), None);
 }
 
 #[test]
@@ -180,20 +158,13 @@ fn an_undecodable_request_is_answered_and_counted() {
     assert_eq!(o.counters().undecodable, 1);
 }
 
-/// Late acceptance times out once. The owner has no running job to complete.
+/// The offer says how long the agent has. Messaging expires the reply, not the engine.
 #[test]
 fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 10).unwrap();
-    assert_eq!(n.deadline(), at(11));
+    let (mut o, _) = served().unwrap();
+    assert_eq!(offer(&mut o, 10).unwrap(), ms(10));
     assert_eq!(o.task_timeout(), None);
-    o.handle_timeout(at(10));
-    assert_eq!(o.poll_output(), None);
     o.handle_timeout(at(11));
-    assert_eq!(o.agent_reply(at(11), &s, &mut n, true), Err(Fault::Timeout));
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
-    assert_eq!(o.agent_reply(at(11), &s, &mut n, true), Err(Fault::Missing));
-    o.handle_timeout(at(12));
     assert_eq!(o.poll_output(), None);
 }
 
@@ -266,16 +237,13 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
 
 #[test]
 fn what_messaging_reports_about_an_author_changes_nothing_at_the_owner() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 100).unwrap();
+    let (mut o, _) = served().unwrap();
+    offer(&mut o, 100).unwrap();
     for notice in [Event::Unreachable(node(1)), Event::Reachable(node(1))] {
         o.handle_event(at(2), notice);
         assert_eq!(o.poll_output(), None);
-        assert_eq!(n.deadline(), at(101));
         assert_eq!(o.task_timeout(), None);
     }
-    o.agent_reply(at(3), &s, &mut n, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
 }
 
 #[test]
@@ -313,22 +281,11 @@ fn a_lifetime_under_a_millisecond_is_not_zero() {
     assert_eq!(a.task_timeout(), Some(at(3)));
 }
 
-#[test]
-fn a_pending_task_past_its_deadline_is_neither_listed_nor_started() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 10).unwrap();
-    assert_eq!(o.agent_reply(at(11), &s, &mut n, true), Err(Fault::Timeout));
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
-    assert!(o.tasks().is_empty());
-}
-
 /// After publication expiry a fresh Start fails admission with Missing.
 #[test]
 fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 10).unwrap();
-    o.agent_reply(at(2), &s, &mut n, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
+    let (mut o, _) = served().unwrap();
+    offer(&mut o, 10).unwrap();
     deliver(&mut o, 60_000, 1, &request(), 10).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Missing));
     assert_eq!(o.counters().creates_dropped, 1);
@@ -352,31 +309,28 @@ fn early_done_is_refused_when_start_is_rejected() {
 #[test]
 fn disconnect_fails_pending_admission_and_revokes_the_reply() {
     let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 20).unwrap();
-    let refusal = o.agent_disconnected(at(5), &s).unwrap();
+    offer(&mut o, 20).unwrap();
+    o.agent_disconnected(at(5), &s);
     assert_eq!(
-        refusal,
-        prost::Message::encode_to_vec(&coordination_proto::protocol::Response::from(Err(
-            Fault::Unavailable
-        )))
+        o.poll_output(),
+        Some(Output::CloseReplies {
+            scope: s.scope(),
+            payload: AgentDecision::Unavailable.encode()
+        })
     );
+    assert_eq!(decided(AgentDecision::Unavailable), Err(Fault::Unavailable));
     let next = o
         .agent_connected(at(6), eid("e").unwrap(), vec![KIND])
         .unwrap();
-    assert_eq!(
-        o.agent_reply(at(6), &next, &mut n, true),
-        Err(Fault::Missing)
-    );
+    assert_ne!(next.scope(), s.scope());
     assert_eq!(o.task_timeout(), None);
 }
 
 #[test]
 fn reconnecting_an_agent_never_replays_accepted_work() {
     let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 20).unwrap();
-    o.agent_reply(at(2), &s, &mut n, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
-    assert!(o.agent_disconnected(at(3), &s).is_some());
+    offer(&mut o, 20).unwrap();
+    o.agent_disconnected(at(3), &s);
     outputs(&mut o);
     let next = o
         .agent_connected(at(4), eid("e").unwrap(), vec![KIND])
@@ -401,55 +355,29 @@ fn negative_done_receipts_fail_only_the_corresponding_report() {
             }]
         );
     }
-    let mut n = offer(&mut o, 20).unwrap();
-    o.agent_reply(at(2), &s, &mut n, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
-}
-
-#[test]
-fn delayed_failures_do_not_starve_requests() {
-    let (mut o, s) = served().unwrap();
-    let mut first = offer(&mut o, 100).unwrap();
-    let mut next = offer(&mut o, 100).unwrap();
-    o.agent_reply(at(2), &s, &mut next, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
-    o.agent_reply(at(3), &s, &mut first, false).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
+    offer(&mut o, 20).unwrap();
 }
 
 #[test]
 fn entity_expiry_blocks_new_starts_without_revoking_in_flight_admission() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 90_000).unwrap();
+    let (mut o, _) = served().unwrap();
+    offer(&mut o, 90_000).unwrap();
     o.handle_timeout(at(60_000));
-    outputs(&mut o);
-    o.agent_reply(at(60_001), &s, &mut n, true).unwrap();
-    assert!(replied(&outputs(&mut o)).is_ok());
+    assert!(
+        !outputs(&mut o)
+            .iter()
+            .any(|o| matches!(o, Output::CloseReplies { .. }))
+    );
     deliver(&mut o, 60_002, 1, &request(), 100).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Missing));
-}
-
-#[test]
-fn rejected_starts_are_never_handed_to_a_new_session() {
-    let (mut o, s) = served().unwrap();
-    let mut n = offer(&mut o, 10).unwrap();
-    o.agent_reply(at(2), &s, &mut n, false).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
-    assert!(o.agent_disconnected(at(3), &s).is_some());
-    outputs(&mut o);
-    o.agent_connected(at(4), eid("e").unwrap(), vec![KIND])
-        .unwrap();
-    assert_eq!(o.poll_output(), None);
-    assert!(o.tasks().is_empty());
 }
 
 #[test]
 fn a_replacement_can_finish_a_live_call_but_the_old_link_cannot_report() -> TestResult {
     let mut author = starting()?;
     let (mut owner, old) = served()?;
-    let mut request = offer(&mut owner, 100)?;
-    owner.agent_reply(at(2), &old, &mut request, true)?;
-    answer(&mut author, 1, replied(&outputs(&mut owner)));
+    offer(&mut owner, 100)?;
+    answer(&mut author, 1, decided(AgentDecision::Accept));
     outputs(&mut author);
     owner.agent_report(at(3), CallId(2), &old, report(RUNNING));
     let Some(Output::Notify { payload, .. }) = owner.poll_output() else {
@@ -465,11 +393,11 @@ fn a_replacement_can_finish_a_live_call_but_the_old_link_cannot_report() -> Test
     );
     assert_eq!(author.task(key()).unwrap().revision, 1);
     outputs(&mut author);
-    assert!(owner.agent_disconnected(at(4), &old).is_some());
+    owner.agent_disconnected(at(4), &old);
     outputs(&mut owner);
     let new = owner.agent_connected(at(5), eid("e")?, vec![KIND]).unwrap();
     assert_ne!(new, old);
-    assert!(owner.agent_disconnected(at(6), &old).is_none());
+    owner.agent_disconnected(at(6), &old);
     owner.agent_report(at(7), CallId(3), &old, report(SUCCESS));
     assert_eq!(
         outputs(&mut owner),

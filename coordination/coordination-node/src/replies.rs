@@ -2,7 +2,7 @@ use crate::{AgentDecision, AgentSessionId, Driver, Error, NodeId, TaskId, TaskVi
 use coordination_proto::AgentEvent as Offer;
 
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -47,51 +47,43 @@ impl AgentResponder {
 }
 
 impl Driver {
-    pub(super) fn offer(&mut self, session: &AgentSessionId, offer: Offer) {
-        let Some((sender, scope)) = self.agents.get(session) else {
+    pub(super) fn offer(
+        &mut self,
+        session: &AgentSessionId,
+        offer: Offer,
+        reply: model::ReplyHandle,
+        remaining: Duration,
+    ) {
+        let Some(sender) = self.agents.get(session) else {
             return;
         };
-        let mut deliver = |mut request: coordination_proto::AgentRequest| {
-            let handle = self
-                .engine
-                .delegate(self.clock.now(), session, &mut request)
-                .ok()?;
-            let res = self
-                .responses
-                .scoped(
-                    self.messaging.as_ref(),
-                    handle,
-                    AgentDecision::Unavailable.encode(),
-                    scope,
-                )
-                .ok()?;
-            let reply = AgentResponder { res };
-            match sender.try_reserve() {
-                Ok(permit) => Some((permit, reply)),
-                Err(mpsc::error::TrySendError::Full(())) => {
-                    reply.res.submit(AgentDecision::Busy.encode());
-                    None
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => None,
+        let permit = match sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(error) => {
+                let decision = match error {
+                    TrySendError::Full(()) => AgentDecision::Busy,
+                    TrySendError::Closed(()) => AgentDecision::Unavailable,
+                };
+                let _ = self.messaging.respond(reply, decision.encode());
+                return;
             }
         };
-        match offer {
-            Offer::Start { request, task } => {
-                if let Some((permit, reply)) = deliver(request) {
-                    self.traces.offered(&task);
-                    permit.send(AgentEvent::Start { task, reply });
-                }
+        let Ok(res) = self.responses.scoped(
+            self.messaging.as_mut(),
+            reply,
+            remaining,
+            AgentDecision::Unavailable.encode(),
+            session.scope(),
+        ) else {
+            return;
+        };
+        let reply = AgentResponder { res };
+        permit.send(match offer {
+            Offer::Start(task) => {
+                self.traces.offered(&task);
+                AgentEvent::Start { task, reply }
             }
-            Offer::Cancel {
-                request,
-                author,
-                id,
-            } => {
-                if let Some((permit, reply)) = deliver(request) {
-                    permit.send(AgentEvent::Cancel { author, id, reply });
-                }
-            }
-            _ => {}
-        }
+            Offer::Cancel { author, id } => AgentEvent::Cancel { author, id, reply },
+        });
     }
 }

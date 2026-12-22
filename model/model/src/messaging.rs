@@ -241,7 +241,11 @@ pub trait Messaging: Send {
 
     fn set_reply_reservation(&mut self, bytes: usize);
 
-    fn response_remaining(&self, handle: &crate::ReplyHandle) -> Duration;
+    fn assign_reply(
+        &mut self,
+        handle: &crate::ReplyHandle,
+        scope: crate::ResponseScope,
+    ) -> Result<(), crate::ReplyError>;
 
     fn respond(
         &mut self,
@@ -251,7 +255,7 @@ pub trait Messaging: Send {
 
     fn close_reply_scope(
         &mut self,
-        scope: &crate::ResponseScope,
+        scope: crate::ResponseScope,
         payload: Vec<u8>,
     ) -> Result<(), crate::ReplyError>;
 

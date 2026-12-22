@@ -245,7 +245,7 @@ impl Core {
                 token, remaining, ..
             } = &mut event
             {
-                let Ok(left) = self.node.check_reply(token, now) else {
+                let Ok(left) = self.node.reply_remaining(token, now) else {
                     continue;
                 };
                 *remaining = left;
@@ -288,15 +288,22 @@ impl Core {
         result
     }
 
+    pub fn assign_reply(
+        &mut self,
+        now: Time,
+        handle: &model::ReplyHandle,
+        scope: model::ResponseScope,
+    ) -> Result<(), model::ReplyError> {
+        self.node.assign_reply(now, handle, scope)
+    }
+
     pub fn close_reply_scope(
         &mut self,
         now: Time,
-        scope: &model::ResponseScope,
-        payload: Vec<u8>,
+        scope: model::ResponseScope,
+        payload: &Payload,
     ) -> Result<(), model::ReplyError> {
-        scope.revoke();
-        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
-        let result = self.node.close_reply_scope(now, scope, &payload);
+        let result = self.node.close_reply_scope(now, scope, payload);
         self.settle(now);
         result
     }

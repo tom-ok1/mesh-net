@@ -3,8 +3,8 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use coordination_proto::{
-    AgentEvent, AgentSessionId, CallId, Engine, EntityId, EntityKind, NewEntity, NewTask, Outcome,
-    Output, Report, TaskId, TaskKind, TaskState, Time,
+    AgentDecision, AgentEvent, AgentSessionId, CallId, Engine, EntityId, EntityKind, NewEntity,
+    NewTask, Outcome, Output, Report, TaskId, TaskKind, TaskState, Time,
 };
 use model::{Event as MessagingEvent, NodeId};
 use model::{RequestId, ResponseToken};
@@ -58,8 +58,8 @@ struct Model {
 }
 impl Model {
     fn new() -> Check<Self> {
-        let mut o = Engine::new(owner(), 0, [2; 32]);
-        let mut a = Engine::new(author(), 0, [1; 32]);
+        let mut o = Engine::new(owner(), 0);
+        let mut a = Engine::new(author(), 0);
         let entity = entity(600_000)?;
         let session = o
             .agent_connected(at(0), entity.id.clone(), vec![KIND])
@@ -98,31 +98,35 @@ impl Model {
     }
     fn agent(&mut self, event: AgentEvent, session: &AgentSessionId) -> Check {
         prop_assert_eq!(session, &self.session);
-        let mut request = match event {
-            AgentEvent::Start { task, request } => {
+        match event {
+            AgentEvent::Start(task) => {
                 self.offers += 1;
                 prop_assert_eq!(self.offers, 1);
                 prop_assert_eq!(task.author, author());
                 prop_assert_eq!(task.spec, [5]);
-                request
             }
-            AgentEvent::Cancel {
-                request,
-                author: src,
-                id,
-            } => {
+            AgentEvent::Cancel { author: src, id } => {
                 prop_assert_eq!(src, author());
                 prop_assert_eq!(id, TaskId::from_bytes([1; 16]));
                 prop_assert!(!self.cancelled);
                 self.cancelled = true;
-                request
             }
-            _ => return Err(TestCaseError::fail("unknown event")),
-        };
-        ok(self.o.agent_reply(at(1), session, &mut request, true))?;
+        }
         if self.cancelled {
             self.report(TaskState::Done(Outcome::Cancelled), vec![17]);
         }
+        Ok(())
+    }
+    fn respond(&mut self, reply: &model::ReplyHandle, payload: Vec<u8>) -> Check {
+        let request = reply.token().request();
+        let prev = self.answers.insert(
+            request.as_raw(),
+            MessagingEvent::Answered {
+                request,
+                payload: Some(payload),
+            },
+        );
+        prop_assert!(prev.is_none());
         Ok(())
     }
     fn progress(&mut self, v: &coordination_proto::TaskView) -> Check {
@@ -182,29 +186,26 @@ impl Model {
                         MessagingEvent::Request {
                             claimed,
                             channel: None,
-                            token: model::ReplyGrant::issue(
+                            token: model::ReplyHandle::new(
                                 ResponseToken::new(claimed, id, None),
                                 u64::MAX,
-                            )
-                            .1,
+                            ),
                             remaining: timeout,
                             payload,
                         },
                     );
                     prop_assert!(prev.is_none());
                 }
-                Output::Respond { token, payload } => {
-                    let request = token.token().request();
-                    let prev = self.answers.insert(
-                        request.as_raw(),
-                        MessagingEvent::Answered {
-                            request,
-                            payload: Some(payload),
-                        },
-                    );
-                    prop_assert!(prev.is_none());
+                Output::Respond { token, payload } => self.respond(&token, payload)?,
+                Output::Agent {
+                    event,
+                    session,
+                    reply,
+                    ..
+                } => {
+                    self.respond(&reply, AgentDecision::Accept.encode())?;
+                    self.agent(event, &session)?;
                 }
-                Output::Agent { event, session } => self.agent(event, &session)?,
                 Output::Notify {
                     call,
                     author: src,

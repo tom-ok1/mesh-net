@@ -16,28 +16,18 @@ use crate::AgentEvent;
 
 #[derive(Debug)]
 pub(crate) struct Release {
-    lease: Option<messaging_node::ReplyLease>,
     id: AgentSessionId,
     signal: mpsc::UnboundedSender<Signal>,
 }
 
 impl Release {
-    pub(crate) fn new(
-        id: AgentSessionId,
-        signal: mpsc::UnboundedSender<Signal>,
-        lease: messaging_node::ReplyLease,
-    ) -> Self {
-        Self {
-            id,
-            signal,
-            lease: Some(lease),
-        }
+    pub(crate) fn new(id: AgentSessionId, signal: mpsc::UnboundedSender<Signal>) -> Self {
+        Self { id, signal }
     }
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
-        drop(self.lease.take());
         drop(self.signal.send(Signal::Agent(self.id.clone())));
     }
 }

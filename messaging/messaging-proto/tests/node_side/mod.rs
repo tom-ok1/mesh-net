@@ -244,7 +244,7 @@ impl NodeSide {
         let handle = self
             .replies
             .remove(&token)
-            .unwrap_or_else(|| model::ReplyGrant::issue(token, u64::MAX).1);
+            .unwrap_or_else(|| model::ReplyHandle::new(token, u64::MAX));
         self.core.respond(now, handle, payload)
     }
 

@@ -379,16 +379,6 @@ fn a_publish_a_creation_and_an_update_one_byte_over_fail_too_large() {
 }
 
 #[test]
-fn two_seeds_give_different_task_ids() {
-    let (_, first) = served().unwrap();
-    let mut e = coordination_proto::Engine::new(node(2), 1000, [3; 32]);
-    let other = e
-        .agent_connected(at(0), eid("e").unwrap(), vec![KIND])
-        .unwrap();
-    assert_ne!(first, other);
-}
-
-#[test]
 fn a_task_needs_a_record_of_its_assignee_from_a_subscription() {
     let mut e = engine(1);
     let entity = eid("e").unwrap();
@@ -413,7 +403,7 @@ fn a_local_task_opens_no_channel_and_sends_nothing() {
     let (q, _) = take(&mut e, 1).unwrap();
     deliver(&mut e, 1, 2, &q, 100).unwrap();
     assert!(
-        matches!(e.poll_output(),Some(Output::Agent{session,event:coordination_proto::AgentEvent::Start{task,..}})if session==s && task.author==node(2))
+        matches!(e.poll_output(),Some(Output::Agent{session,event:coordination_proto::AgentEvent::Start(task), ..})if session==s && task.author==node(2))
     );
     assert_eq!(e.poll_output(), None);
 }
@@ -534,31 +524,6 @@ fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ac
         assert!(e.tasks().is_empty());
     }
     Ok(())
-}
-
-#[test]
-fn queue_delivery_is_not_acceptance_and_only_the_delivered_session_can_decide() {
-    let (mut owner, session) = served().unwrap();
-    let mut request = offer(&mut owner, 100).unwrap();
-    let other = owner
-        .agent_connected(at(1), eid("other").unwrap(), vec![KIND])
-        .unwrap();
-    assert_eq!(
-        owner.agent_reply(at(2), &other, &mut request, true),
-        Err(Fault::Forbidden)
-    );
-    assert!(outputs(&mut owner).is_empty());
-    owner
-        .agent_reply(at(3), &session, &mut request, false)
-        .unwrap();
-    let out = outputs(&mut owner);
-    assert_eq!(out.len(), 1);
-    assert_eq!(replied(&out), Err(Fault::Rejected));
-    assert_eq!(
-        owner.agent_reply(at(4), &session, &mut request, true),
-        Err(Fault::Missing)
-    );
-    assert!(outputs(&mut owner).is_empty());
 }
 
 #[test]

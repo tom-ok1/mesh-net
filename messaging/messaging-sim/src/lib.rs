@@ -1151,16 +1151,25 @@ impl Sim {
         Ok(())
     }
 
+    pub fn assign_reply(
+        &mut self,
+        at: usize,
+        handle: &messaging_proto::ReplyHandle,
+        scope: messaging_proto::ResponseScope,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        Ok(self.node_mut(at)?.assign_reply(now, handle, scope)?)
+    }
+
     pub fn close_reply_scope(
         &mut self,
         at: usize,
-        scope: &messaging_proto::ResponseScope,
+        scope: messaging_proto::ResponseScope,
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = Payload::new(payload.to_vec())?;
         let now = self.now;
-        let result = self
-            .node_mut(at)?
-            .close_reply_scope(now, scope, payload.to_vec());
+        let result = self.node_mut(at)?.close_reply_scope(now, scope, &payload);
         self.drain(at);
         Ok(result?)
     }

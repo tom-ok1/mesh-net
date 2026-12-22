@@ -12,7 +12,7 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
         .ok_or("missing server")?;
     assert_eq!(e.agent_for(&id, KIND), Some(&first));
     assert!(e.agent_connected(at(1), id.clone(), vec![KIND]).is_none());
-    assert!(e.agent_disconnected(at(2), &first).is_some());
+    e.agent_disconnected(at(2), &first);
     assert!(e.agent_for(&id, KIND).is_none());
     let mut author = engine(1);
     for (topic, bytes) in published(&mut e) {
@@ -23,7 +23,7 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
         .agent_connected(at(3), id.clone(), vec![KIND])
         .ok_or("missing replacement")?;
     assert_ne!(first, second);
-    assert!(e.agent_disconnected(at(4), &first).is_none());
+    e.agent_disconnected(at(4), &first);
     assert!(outputs(&mut e).is_empty());
     assert_eq!(e.agent_for(&id, KIND), Some(&second));
     assert!(
@@ -58,7 +58,7 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
         })
     );
     notify(&mut task, 2, &update(1, 1)).unwrap();
-    assert!(e.agent_disconnected(at(6), &second).is_some());
+    e.agent_disconnected(at(6), &second);
     assert!(e.agent_for(&id, KIND).is_none());
     assert_eq!(task.task(key()).unwrap().state, RUNNING);
     Ok(())

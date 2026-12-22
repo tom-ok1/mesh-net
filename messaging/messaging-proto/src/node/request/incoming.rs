@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{ChannelStamp, Data, MAX_PAYLOAD_LEN, NodeId, RequestId, ResponseToken};
 
-use model::{ReplyError, ReplyGrant, ReplyHandle};
-use sha2::{Digest, Sha256};
+use model::{ReplyError, ReplyHandle, ResponseScope};
 
 use crate::message::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS};
 use crate::time::Time;
@@ -28,14 +27,13 @@ impl From<ResponseToken> for Key {
 #[derive(Debug)]
 struct Entry {
     channel: Option<ChannelStamp>,
-    fingerprint: [u8; 32],
     reply: Reply,
 }
 
 #[derive(Debug)]
 enum Reply {
     Pending {
-        grant: ReplyGrant,
+        scope: Option<ResponseScope>,
         request_bytes: usize,
         reservation: usize,
     },
@@ -110,13 +108,10 @@ impl IncomingRequests {
         };
         let bytes = data.payload.as_bytes();
         if let Some(entry) = self.entries.get(&key) {
-            if let Reply::Answered(response) = &entry.reply
-                && entry.channel == data.channel
-                && entry.fingerprint == <[u8; 32]>::from(Sha256::digest(bytes))
-            {
-                return Receipt::Replay(response.clone());
-            }
-            return Receipt::Suppress;
+            return match &entry.reply {
+                Reply::Answered(response) => Receipt::Replay(response.clone()),
+                Reply::Pending { .. } | Reply::Revoked => Receipt::Suppress,
+            };
         }
         let reservation = self.reservation.unwrap_or(MAX_PAYLOAD_LEN);
         if self.entries.len() >= MAX_PENDING_REQUESTS
@@ -130,39 +125,36 @@ impl IncomingRequests {
         self.request_bytes += bytes.len();
         self.response_bytes += reservation;
         let token = ResponseToken::new(data.src, id, data.channel.map(|stamp| stamp.id));
-        let (grant, handle) = ReplyGrant::issue(token, deadline.as_millis());
         self.entries.insert(
             key,
             Entry {
                 channel: data.channel,
-                fingerprint: Sha256::digest(bytes).into(),
                 reply: Reply::Pending {
-                    grant,
+                    scope: None,
                     request_bytes: bytes.len(),
                     reservation,
                 },
             },
         );
-        Receipt::First(handle)
+        Receipt::First(ReplyHandle::new(token, deadline.as_millis()))
     }
 
-    pub(super) fn grant(&self, token: ResponseToken) -> Result<&ReplyGrant, ReplyError> {
-        let entry = self.entries.get(&token.into()).ok_or(ReplyError::Expired)?;
-        match &entry.reply {
-            Reply::Pending { grant, .. } => Ok(grant),
-            _ => Err(ReplyError::Unavailable),
+    pub(super) fn scope_mut(&mut self, token: ResponseToken) -> Option<&mut Option<ResponseScope>> {
+        match &mut self.entries.get_mut(&token.into())?.reply {
+            Reply::Pending { scope, .. } => Some(scope),
+            Reply::Answered(_) | Reply::Revoked => None,
         }
     }
 
-    pub(super) fn outstanding<'a>(
-        &'a self,
-        scope: &'a model::ResponseScope,
-    ) -> impl Iterator<Item = ResponseToken> + 'a {
+    pub(super) fn outstanding(
+        &self,
+        closing: ResponseScope,
+    ) -> impl Iterator<Item = ResponseToken> + '_ {
         self.entries.iter().filter_map(move |(key, entry)| {
-            let Reply::Pending { grant, .. } = &entry.reply else {
+            let Reply::Pending { scope, .. } = &entry.reply else {
                 return None;
             };
-            grant.belongs_to(scope).then(|| {
+            (*scope == Some(closing)).then(|| {
                 ResponseToken::new(key.source, key.id, entry.channel.map(|stamp| stamp.id))
             })
         })

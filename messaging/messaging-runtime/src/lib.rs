@@ -1,5 +1,5 @@
 mod responder;
-pub use responder::{ReplyLease, ReplyScope, Request, Responder, Response, Responses};
+pub use responder::{Responder, Response, Responses};
 mod runtime;
 mod sys;
 

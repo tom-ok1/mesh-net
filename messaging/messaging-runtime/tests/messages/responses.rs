@@ -1,6 +1,6 @@
 use super::{Duration, Event, Mesh, QUIET_PROTO, TestResult, mesh_of};
-use messaging_runtime::{ReplyScope, Responses};
-use model::ReplyError;
+use messaging_runtime::Responses;
+use model::ResponseScope;
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Action {
     Queue,
@@ -39,13 +39,15 @@ async fn response_commit_matches_first_terminal_action() -> TestResult {
         } = mesh_of(1, &[], QUIET_PROTO)?;
         let node = running.nodes[0].as_mut();
         let id = node.request(ids[0], None, vec![1], Duration::from_secs(1))?;
-        let Event::Request { token, .. } = node.next().await? else {
+        let Event::Request {
+            token, remaining, ..
+        } = node.next().await?
+        else {
             return Err("missing request".into());
         };
-        let (scope, lease) = ReplyScope::open();
-        let mut current = Some((scope, lease));
+        let mut scope = ResponseScope::from_raw(1);
         let mut responses = Responses::default();
-        let res = responses.scoped(node, token, vec![0], &current.as_ref().unwrap().0)?;
+        let res = responses.scoped(node, token, remaining, vec![0], scope)?;
         let mut send = Box::pin(res.send(vec![1]));
         let mut outcome = None;
         for step in &trace {
@@ -62,12 +64,8 @@ async fn response_commit_matches_first_terminal_action() -> TestResult {
                     assert_eq!(send.as_mut().await, result, "{trace:?}");
                     assert_eq!(result.is_ok(), outcome.is_none(), "{trace:?}");
                 }
-                Close => {
-                    let (scope, lease) = current.take().unwrap();
-                    drop(lease);
-                    scope.close(node, vec![0])?;
-                }
-                Reopen => current = Some(ReplyScope::open()),
+                Close => node.close_reply_scope(scope, vec![0])?,
+                Reopen => scope = ResponseScope::from_raw(2),
                 Deadline => tokio::time::advance(Duration::from_secs(1)).await,
             }
             if outcome.is_none() && matches!(step, Commit | Close | Deadline) {
@@ -95,37 +93,6 @@ async fn response_commit_matches_first_terminal_action() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-async fn queued_reply_is_revoked_before_driver_observes_disconnect() -> TestResult {
-    let Mesh {
-        mut running, ids, ..
-    } = mesh_of(1, &[], QUIET_PROTO)?;
-    let node = running.nodes[0].as_mut();
-    let id = node.request(ids[0], None, vec![1], Duration::from_secs(1))?;
-    let Event::Request { token, .. } = node.next().await? else {
-        return Err("missing request".into());
-    };
-    let (scope, lease) = ReplyScope::open();
-    let mut responses = Responses::default();
-    responses
-        .scoped(node, token, vec![0], &scope)?
-        .submit(vec![1]);
-    drop(lease);
-    assert_eq!(
-        responses.recv().await.unwrap().commit(node),
-        Err(ReplyError::Unavailable)
-    );
-    scope.close(node, vec![0])?;
-    assert_eq!(
-        node.next().await?,
-        Event::Answered {
-            request: id,
-            payload: Some(vec![0])
-        }
-    );
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
 async fn abandoning_a_local_request_before_poll_suppresses_the_offer() -> TestResult {
     let Mesh {
         mut running, ids, ..
@@ -137,6 +104,24 @@ async fn abandoning_a_local_request_before_poll_suppresses_the_offer() -> TestRe
         tokio::time::timeout(Duration::from_millis(1), node.next())
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_is_not_assigned_to_a_scope_after_its_deadline() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh_of(1, &[], QUIET_PROTO)?;
+    let node = running.nodes[0].as_mut();
+    node.request(ids[0], None, vec![1], Duration::from_secs(1))?;
+    let Event::Request { token, .. } = node.next().await? else {
+        return Err("missing request".into());
+    };
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        node.assign_reply(&token, ResponseScope::from_raw(1)),
+        Err(model::ReplyError::Expired)
     );
     Ok(())
 }

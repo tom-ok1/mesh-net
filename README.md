@@ -99,8 +99,8 @@ reuse an ID. Messaging suppresses retransmissions within a bounded
 in-memory window. Coordination reserves the maximum encoded decision size
 per incoming request. Request bytes, response bytes and entry counts remain
 bounded across the node. Committing a response frees the request body budget.
-Until the original deadline, the node keeps a fingerprint to identify matching
-retries and replays the cached response. Saturation can delay other agents
+Until the original deadline, the node recognizes a retry by its source and
+request ID and replays the cached response. Saturation can delay other agents
 until a retry. The admin counter `incoming_requests_full` counts copies refused
 at these limits.
 

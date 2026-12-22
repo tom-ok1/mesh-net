@@ -26,7 +26,7 @@ struct Pending {
 #[derive(Debug)]
 enum Delivery {
     Local {
-        grant: model::ReplyGrant,
+        scope: Option<model::ResponseScope>,
         bytes: usize,
     },
     Remote {
@@ -197,11 +197,11 @@ impl Node {
             let stamp = channel.map(|c| self.next_stamp(c));
             let delivery = if dst == self.node_id() {
                 let token = ResponseToken::new(dst, id, channel);
-                let (grant, handle) = model::ReplyGrant::issue(token, deadline.as_millis());
                 if deadline > now {
+                    let handle = model::ReplyHandle::new(token, deadline.as_millis());
                     self.offer_request(handle, stamp, None, payload);
                 }
-                Delivery::Local { grant, bytes }
+                Delivery::Local { scope: None, bytes }
             } else {
                 Delivery::Remote {
                     attempt: Attempt::Unrouted { sent: false },

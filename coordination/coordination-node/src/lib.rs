@@ -24,7 +24,7 @@ use coordination_proto::{AgentSessionId, Engine, Output, Report};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
-    RecordTextError, RuntimeConfig, StartError as MessagingStartError, public_key,
+    RecordTextError, RuntimeConfig, StartError, public_key,
 };
 use model::IncomingEvent as MessagingEvent;
 pub use model::{
@@ -52,9 +52,9 @@ const EVENT_QUEUE: usize = 1_024;
 #[non_exhaustive]
 pub enum Error {
     Publish(PublishError),
-    Create(CreateError),
     Subscribe(SubscribeError),
     Task(Fault),
+    Create(CreateError),
     Body(BodyError),
     AlreadyServed,
     Stopped,
@@ -64,9 +64,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Publish(e) => e.fmt(f),
-            Error::Create(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
             Error::Body(e) => e.fmt(f),
+            Error::Create(e) => e.fmt(f),
             Error::Task(e) => write!(f, "task request failed: {e:?}"),
             Error::AlreadyServed => f.write_str("this node already serves the entity"),
             Error::Stopped => f.write_str("the coordination node has stopped"),
@@ -75,31 +75,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum StartError {
-    Messaging(MessagingStartError),
-    Random(getrandom::Error),
-}
-
-impl fmt::Display for StartError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StartError::Messaging(e) => e.fmt(f),
-            StartError::Random(e) => write!(f, "could not read the OS random source: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for StartError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            StartError::Messaging(e) => Some(e),
-            StartError::Random(e) => Some(e),
-        }
-    }
-}
 
 #[derive(Debug)]
 pub struct SeedError(getrandom::Error);
@@ -153,12 +128,12 @@ impl Runner {
 }
 
 pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
-    let (started, local_addr) = messaging_node::start(mesh, quic).map_err(StartError::Messaging)?;
+    let (started, local_addr) = messaging_node::start(mesh, quic)?;
     let StartedOn {
         node_id,
         handle,
         runner,
-    } = start_on(started.node)?;
+    } = start_on(started.node);
     Ok(Started {
         node_id,
         local_addr,
@@ -168,13 +143,13 @@ pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError>
     })
 }
 
-pub fn start_on(mut messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
+#[must_use]
+pub fn start_on(mut messaging: Box<dyn Messaging>) -> StartedOn {
     messaging.set_reply_reservation(coordination_proto::protocol::Response::max_encoded_len());
     let node_id = messaging.node_id();
     let tasks = TaskRuntime::default();
-    let seed = sys::os_seed().map_err(StartError::Random)?;
     let (clock, epoch) = Clock::start();
-    let engine = Engine::new(node_id, epoch, seed);
+    let engine = Engine::new(node_id, epoch);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (signal, signals) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
@@ -194,11 +169,11 @@ pub fn start_on(mut messaging: Box<dyn Messaging>) -> Result<StartedOn, StartErr
         };
         driver.run(inbox, signals).await
     };
-    Ok(StartedOn {
+    StartedOn {
         node_id,
         handle: CoordinationHandle { commands, node_id },
         runner: Runner(Box::pin(runner.instrument(coordination))),
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -668,7 +643,7 @@ struct Driver {
     responses: messaging_node::Responses,
     events: broadcast::Sender<Event>,
     signal: mpsc::UnboundedSender<Signal>,
-    agents: BTreeMap<AgentSessionId, (mpsc::Sender<AgentEvent>, messaging_node::ReplyScope)>,
+    agents: BTreeMap<AgentSessionId, mpsc::Sender<AgentEvent>>,
     traces: Traces,
 }
 
@@ -684,8 +659,8 @@ impl Driver {
             let input = if commands_first {
                 tokio::select! {
                     biased;
-                    Some(signal) = signals.recv() => Input::Signal(signal),
                     Some(response) = self.responses.recv() => Input::Response(response),
+                    Some(signal) = signals.recv() => Input::Signal(signal),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     command = inbox.recv() => Input::Command(command),
                     event = self.messaging.next() => Input::Mesh(event),
@@ -693,8 +668,8 @@ impl Driver {
             } else {
                 tokio::select! {
                     biased;
-                    Some(signal) = signals.recv() => Input::Signal(signal),
                     Some(response) = self.responses.recv() => Input::Response(response),
+                    Some(signal) = signals.recv() => Input::Signal(signal),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     event = self.messaging.next() => Input::Mesh(event),
                     command = inbox.recv() => Input::Command(command),
@@ -718,6 +693,8 @@ impl Driver {
                     });
                 }
                 Input::Response(response) => {
+                    self.drain_signals(&mut signals);
+                    self.flush();
                     let _ = response.commit(self.messaging.as_mut());
                 }
                 Input::Mesh(event) => {
@@ -748,12 +725,8 @@ impl Driver {
         match signal {
             Signal::Subscription(pattern) => self.engine.unsubscribe(&pattern),
             Signal::Agent(session) => {
-                if let Some((_, scope)) = self.agents.remove(&session)
-                    && let Some(payload) =
-                        self.engine.agent_disconnected(self.clock.now(), &session)
-                {
-                    let _ = scope.close(self.messaging.as_mut(), payload);
-                }
+                self.agents.remove(&session);
+                self.engine.agent_disconnected(self.clock.now(), &session);
             }
         }
     }
@@ -769,11 +742,10 @@ impl Driver {
             .agent_connected(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::channel(COMMAND_QUEUE);
-        let (scope, lease) = messaging_node::ReplyScope::open();
-        self.agents.insert(session.clone(), (offers, scope));
+        self.agents.insert(session.clone(), offers);
 
         Ok(OpenedAgent {
-            release: Release::new(session.clone(), self.signal.clone(), lease),
+            release: Release::new(session.clone(), self.signal.clone()),
             session,
             offers: received,
         })
@@ -887,7 +859,15 @@ impl Driver {
                     self.engine
                         .feedback_sent(call, self.messaging.notify(author, None, payload));
                 }
-                Output::Agent { session, event } => self.offer(&session, event),
+                Output::Agent {
+                    session,
+                    event,
+                    reply,
+                    remaining,
+                } => self.offer(&session, event, reply, remaining),
+                Output::CloseReplies { scope, payload } => {
+                    let _ = self.messaging.close_reply_scope(scope, payload);
+                }
                 Output::Request {
                     tag,
                     payload,

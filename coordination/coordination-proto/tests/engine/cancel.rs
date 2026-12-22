@@ -1,21 +1,15 @@
 use crate::common::*;
 use coordination_proto::{
-    AgentEvent, CallId, Fault, Output, TaskKey,
+    AgentDecision, AgentEvent, CallId, Fault, Output, TaskKey,
     protocol::{CANCEL, Request},
 };
 use model::Event;
-fn cancel_request(
-    o: &mut coordination_proto::Engine,
-    s: &coordination_proto::AgentSessionId,
-) -> TestResult<Request> {
-    let mut n = offer(o, 100)?;
-    o.agent_reply(at(2), s, &mut n, true)?;
-    replied(&outputs(o))?;
-    Ok(Request {
+fn cancel_request() -> Request {
+    Request {
         op: CANCEL,
         spec: vec![],
         ..request()
-    })
+    }
 }
 
 #[test]
@@ -117,26 +111,12 @@ fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_can
     );
 }
 
-/// An expired Cancel offer consumes the reply and returns Timeout.
+/// A Cancel that arrives with no time left is refused and leaves nothing behind.
 #[test]
 fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered()
  {
-    let (mut o, s) = served().unwrap();
-    let q = cancel_request(&mut o, &s).unwrap();
-    deliver(&mut o, 3, 1, &q, 10).unwrap();
-    let Some(Output::Agent {
-        event: AgentEvent::Cancel { mut request, .. },
-        ..
-    }) = o.poll_output()
-    else {
-        panic!("missing cancel")
-    };
-    assert_eq!(request.deadline(), at(13));
-    o.handle_timeout(at(13));
-    assert_eq!(
-        o.agent_reply(at(13), &s, &mut request, true),
-        Err(Fault::Timeout)
-    );
+    let (mut o, _) = served().unwrap();
+    deliver(&mut o, 3, 1, &cancel_request(), 0).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
     assert!(o.tasks().is_empty());
     offer(&mut o, 10).unwrap();
@@ -185,8 +165,8 @@ fn a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown() {
 
 #[test]
 fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
-    let (mut o, s) = served().unwrap();
-    let mut q = cancel_request(&mut o, &s).unwrap();
+    let (mut o, _) = served().unwrap();
+    let mut q = cancel_request();
     q.entity = "absent".into();
     deliver(&mut o, 3, 1, &q, 20).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Unavailable));
@@ -197,33 +177,18 @@ fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
 #[test]
 fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task()
  {
-    let (mut o, s) = served().unwrap();
-    let q = cancel_request(&mut o, &s).unwrap();
-    let mut fresh = coordination_proto::Engine::new(node(2), 200, [12; 32]);
+    let q = cancel_request();
+    let mut fresh = coordination_proto::Engine::new(node(2), 200);
     deliver(&mut fresh, 3, 1, &q, 20).unwrap();
     assert_eq!(replied(&outputs(&mut fresh)), Err(Fault::Unavailable));
     let current = fresh
         .agent_connected(at(4), eid("e").unwrap(), vec![KIND])
         .unwrap();
     deliver(&mut fresh, 5, 1, &q, 20).unwrap();
-    let Some(Output::Agent {
-        session,
-        event:
-            AgentEvent::Cancel {
-                author,
-                id,
-                mut request,
-            },
-    }) = fresh.poll_output()
-    else {
-        panic!()
-    };
-    assert_eq!(session, current);
-    assert_eq!((author, id), (node(1), key().id));
-    fresh
-        .agent_reply(at(6), &current, &mut request, false)
-        .unwrap();
-    assert_eq!(replied(&outputs(&mut fresh)), Err(Fault::Rejected));
+    assert_eq!(
+        asked_to_cancel(&mut fresh).unwrap(),
+        (current, node(1), key().id)
+    );
     assert_eq!(fresh.counters().cancels_dropped, 1);
 }
 
@@ -231,45 +196,17 @@ fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes
 #[test]
 fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_stops_the_task() {
     let (mut o, s) = served().unwrap();
-    let q = cancel_request(&mut o, &s).unwrap();
-    deliver(&mut o, 60_001, 1, &q, 50).unwrap();
-    let Some(Output::Agent {
-        session,
-        event: AgentEvent::Cancel { mut request, .. },
-    }) = o.poll_output()
-    else {
-        panic!()
-    };
-    assert_eq!(session, s);
-    o.agent_reply(at(60_002), &s, &mut request, true).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Ok(()));
+    deliver(&mut o, 60_001, 1, &cancel_request(), 50).unwrap();
+    assert_eq!(asked_to_cancel(&mut o).unwrap(), (s, node(1), key().id));
 }
 
 /// A delivered request can be answered only once. Messaging suppresses copies.
 #[test]
 fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arrive() {
     let (mut o, s) = served().unwrap();
-    let q = cancel_request(&mut o, &s).unwrap();
-    deliver(&mut o, 3, 1, &q, 10).unwrap();
-    let Some(Output::Agent {
-        event:
-            AgentEvent::Cancel {
-                mut request,
-                author,
-                id,
-            },
-        ..
-    }) = o.poll_output()
-    else {
-        panic!()
-    };
-    assert_eq!((author, id), (node(1), key().id));
-    o.agent_reply(at(4), &s, &mut request, true).unwrap();
-    assert_eq!(
-        o.agent_reply(at(5), &s, &mut request, true),
-        Err(Fault::Missing)
-    );
-    assert_eq!(outputs(&mut o).len(), 1);
+    deliver(&mut o, 3, 1, &cancel_request(), 10).unwrap();
+    assert_eq!(asked_to_cancel(&mut o).unwrap(), (s, node(1), key().id));
+    assert_eq!(o.poll_output(), None);
 }
 
 #[test]
@@ -292,23 +229,9 @@ fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() {
 #[test]
 fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() {
     let (mut o, s) = served().unwrap();
-    let q = cancel_request(&mut o, &s).unwrap();
-    deliver(&mut o, 3, 3, &q, 10).unwrap();
-    let Some(Output::Agent {
-        event:
-            AgentEvent::Cancel {
-                author,
-                mut request,
-                ..
-            },
-        ..
-    }) = o.poll_output()
-    else {
-        panic!()
-    };
-    assert_eq!(author, node(3));
-    o.agent_reply(at(4), &s, &mut request, false).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
+    deliver(&mut o, 3, 3, &cancel_request(), 10).unwrap();
+    assert_eq!(asked_to_cancel(&mut o).unwrap(), (s, node(3), key().id));
+    assert_eq!(decided(AgentDecision::Reject), Err(Fault::Rejected));
 }
 
 #[test]
@@ -354,20 +277,18 @@ fn a_lost_task_can_be_cancelled() {
 
 #[test]
 fn a_task_this_node_authored_and_owns_is_cancelled_here() {
-    let (mut e, s) = served().unwrap();
+    let (mut e, _) = served().unwrap();
     e.start(at(0), CallId(1), node(2), key().id, task().unwrap());
     let (q, _) = take(&mut e, 1).unwrap();
     deliver(&mut e, 1, 2, &q, 10).unwrap();
     let Some(Output::Agent {
-        event: AgentEvent::Start { mut request, .. },
+        event: AgentEvent::Start(_),
         ..
     }) = e.poll_output()
     else {
         panic!()
     };
-    e.agent_reply(at(2), &s, &mut request, true).unwrap();
-    let reply = replied(&outputs(&mut e));
-    answer(&mut e, 1, reply);
+    answer(&mut e, 1, decided(AgentDecision::Accept));
     outputs(&mut e);
     e.cancel(at(3), CallId(2), key());
     let (q, _) = take(&mut e, 2).unwrap();

@@ -5,7 +5,7 @@ mod message;
 mod messaging;
 mod reply;
 mod topic;
-pub use reply::{ReplyError, ReplyGrant, ReplyHandle, ResponseScope};
+pub use reply::{ReplyError, ReplyHandle, ResponseScope};
 
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};

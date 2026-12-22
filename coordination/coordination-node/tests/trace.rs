@@ -67,7 +67,7 @@ fn start(
 ) -> TestResult<StartedOn> {
     Ok(coordination_node::start_on(mesh_node(
         air, seed, trust, dial,
-    )?)?)
+    )?))
 }
 
 /// The messaging node of [`start`], without coordination.
@@ -1274,10 +1274,7 @@ mod link_local {
             };
             quic.interface_preference = interface_preference;
             let (started, local_addr) = messaging_node::start(&config, quic)?;
-            Ok((
-                coordination_node::start_on(started.node)?,
-                local_addr.port(),
-            ))
+            Ok((coordination_node::start_on(started.node), local_addr.port()))
         };
         let (h, h_port) = node(SH, Vec::new(), ranking(&interface))?;
         let h_runner = h.runner.run();

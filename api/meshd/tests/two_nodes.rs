@@ -153,9 +153,9 @@ where
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
     let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
-    let a = coordination_node::start_on(a.node)?;
+    let a = coordination_node::start_on(a.node);
     let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
-    let b = coordination_node::start_on(b.node)?;
+    let b = coordination_node::start_on(b.node);
     let a_sockets = meshd::Sockets {
         mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,
         admin: meshd::Socket::bind(dir.join("a-admin.sock"), meshd::Access::Owner)?,
@@ -1506,7 +1506,7 @@ async fn malformed_task_id_is_rejected_before_waiting_for_an_entity() -> TestRes
     let issuer = issuer();
     let members = vec![issuer.issue(MESH, NodeId::from_raw(1), public_key(seed), 1)?];
     let config = MeshConfig::new(seed, MESH, issuer.public_key(), members);
-    let a = coordination_node::start_on(start_with_static(&config, vec![], air.radio(1).0)?.node)?;
+    let a = coordination_node::start_on(start_with_static(&config, vec![], air.radio(1).0)?.node);
     let service = meshd::MeshService::new(a.handle);
     let req = pb::RunTaskRequest {
         task_id: vec![1; 15],

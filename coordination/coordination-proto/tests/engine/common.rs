@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use coordination_proto::{
-    AgentEvent, AgentSessionId, CallId, Diagnostic, Engine, EntityId, EntityKind, Fault, NewEntity,
-    NewTask, Outcome, Output, Report, TaskId, TaskKey, TaskKind, TaskState, Time,
+    AgentDecision, AgentEvent, AgentSessionId, CallId, Diagnostic, Engine, EntityId, EntityKind,
+    Fault, NewEntity, NewTask, Outcome, Output, Report, TaskId, TaskKey, TaskKind, TaskState, Time,
     protocol::{DONE, FEEDBACK, RUN, Request, Response},
 };
 use model::{NodeId, Pattern, Topic};
@@ -80,7 +80,7 @@ pub(crate) fn diagnostics(out: &[Output]) -> Vec<Diagnostic> {
 }
 
 pub(crate) fn bare(n: u8) -> Engine {
-    Engine::new(node(n), 1000, [n; 32])
+    Engine::new(node(n), 1000)
 }
 
 pub(crate) fn pattern(s: &str) -> TestResult<Pattern> {
@@ -148,7 +148,7 @@ pub(crate) fn deliver(e: &mut Engine, now: u64, from: u8, q: &Request, budget: u
         Event::Request {
             claimed,
             channel: None,
-            token: model::ReplyGrant::issue(ResponseToken::new(claimed, id(now), None), u64::MAX).1,
+            token: model::ReplyHandle::new(ResponseToken::new(claimed, id(now), None), u64::MAX),
             remaining: ms(budget),
             payload: q.encode_packet()?,
         },
@@ -237,10 +237,28 @@ pub(crate) fn served() -> TestResult<(Engine, AgentSessionId)> {
         .ok_or("busy")?;
     Ok((e, session))
 }
-pub(crate) fn offer(e: &mut Engine, budget: u64) -> TestResult<coordination_proto::AgentRequest> {
+/// What the agent's decision carries back to the caller, encoded as the driver does.
+pub(crate) fn decided(decision: AgentDecision) -> Result<(), Fault> {
+    Response::decode(decision.encode().as_slice())
+        .map_err(|_| Fault::Invalid)?
+        .result()
+}
+pub(crate) fn asked_to_cancel(e: &mut Engine) -> TestResult<(AgentSessionId, NodeId, TaskId)> {
+    match e.poll_output() {
+        Some(Output::Agent {
+            session,
+            event: AgentEvent::Cancel { author, id },
+            ..
+        }) => Ok((session, author, id)),
+        other => Err(format!("no cancel: {other:?}").into()),
+    }
+}
+/// Offers a Start to the agent and returns how long the agent has to decide.
+pub(crate) fn offer(e: &mut Engine, budget: u64) -> TestResult<Duration> {
     deliver(e, 1, 1, &request(), budget)?;
     let Some(Output::Agent {
-        event: AgentEvent::Start { task, request },
+        event: AgentEvent::Start(task),
+        remaining,
         ..
     }) = e.poll_output()
     else {
@@ -251,7 +269,7 @@ pub(crate) fn offer(e: &mut Engine, budget: u64) -> TestResult<coordination_prot
     assert_eq!(task.state, TaskState::Pending);
     assert_eq!(task.spec, b"go");
     assert_eq!(e.poll_output(), None);
-    Ok(request)
+    Ok(remaining)
 }
 pub(crate) fn report(state: TaskState) -> Report {
     Report {

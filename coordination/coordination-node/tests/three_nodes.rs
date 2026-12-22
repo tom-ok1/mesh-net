@@ -84,7 +84,7 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
+    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node);
     Ok((node, station))
 }
 
@@ -430,7 +430,7 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
     let air = Air::new();
     let (transport, _) = air.radio(63);
     let mesh = start_with_static(&config([63; 32], &[]), Vec::new(), transport)?;
-    let node = coordination_node::start_on(mesh.node)?;
+    let node = coordination_node::start_on(mesh.node);
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
     Ok(())

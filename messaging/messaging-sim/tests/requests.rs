@@ -999,7 +999,7 @@ fn a_response_to_an_untrusted_node_fails_at_once() -> TestResult {
     let (mut sim, _) = line(61, 2)?;
     let stranger = NodeId::from_raw(0xab);
     let token = ResponseToken::new(stranger, RequestId::from_raw(1), None);
-    let (_, untrusted) = model::ReplyGrant::issue(token, u64::MAX);
+    let untrusted = model::ReplyHandle::new(token, u64::MAX);
     let err = sim.respond(0, untrusted, b"no").err().ok_or("accepted")?;
     assert_eq!(
         err.downcast_ref::<messaging_proto::ReplyError>(),
@@ -1302,17 +1302,21 @@ fn abandoning_a_local_request_before_poll_suppresses_the_offer()
 }
 
 #[test]
-fn closing_a_scope_with_an_oversized_fallback_still_revokes_its_handles() -> TestResult {
+fn closing_a_scope_answers_its_requests_and_revokes_their_handles() -> TestResult {
     let mut sim = Sim::new(86, 1, Config::default())?;
-    sim.request(0, 0, None, b"local", 500)?;
-    let Some(Event::Request { mut token, .. }) = sim.poll_event(0) else {
+    let id = sim.request(0, 0, None, b"local", 500)?;
+    let Some(Event::Request { token, .. }) = sim.poll_event(0) else {
         return Err("missing offer".into());
     };
-    let scope = model::ResponseScope::default();
-    token.attach(&scope)?;
-    assert!(
-        sim.close_reply_scope(0, &scope, &vec![0; model::MAX_PAYLOAD_LEN + 1])
-            .is_err()
+    let scope = model::ResponseScope::from_raw(1);
+    sim.assign_reply(0, &token, scope)?;
+    sim.close_reply_scope(0, scope, b"closed")?;
+    assert_eq!(
+        sim.poll_event(0),
+        Some(Event::Answered {
+            request: id,
+            payload: Some(b"closed".to_vec())
+        })
     );
     let error = sim
         .respond(0, token, b"late")

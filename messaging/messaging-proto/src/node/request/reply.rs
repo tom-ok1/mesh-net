@@ -1,42 +1,45 @@
 use super::{Class, Data, Delivery, Node, Payload, ResponseToken, Time};
-use model::{ReplyError, ReplyHandle};
+use model::{ReplyError, ReplyHandle, ResponseScope};
 use std::time::Duration;
 
 impl Node {
-    pub(crate) fn check_reply(
-        &self,
+    fn scope_mut(&mut self, token: ResponseToken) -> Option<&mut Option<ResponseScope>> {
+        if token.claimed() != self.node_id() {
+            return self.incoming.scope_mut(token);
+        }
+        match &mut self.requests.pending.get_mut(&token.request())?.delivery {
+            Delivery::Local { scope, .. } => Some(scope),
+            Delivery::Remote { .. } => None,
+        }
+    }
+
+    pub(crate) fn reply_remaining(
+        &mut self,
         handle: &ReplyHandle,
         now: Time,
     ) -> Result<Duration, ReplyError> {
-        if handle.is_revoked() {
-            return Err(ReplyError::Unavailable);
-        }
-        let token = handle.token();
-        self.check_trusted(token.claimed())
+        self.check_trusted(handle.token().claimed())
             .map_err(|_| ReplyError::Unavailable)?;
-        let grant = if token.claimed() == self.node_id() {
-            let pending = self
-                .requests
-                .pending
-                .get(&token.request())
-                .ok_or(ReplyError::Expired)?;
-            let Delivery::Local { grant, .. } = &pending.delivery else {
-                return Err(ReplyError::Unavailable);
-            };
-            grant
-        } else {
-            self.incoming.grant(token)?
-        };
-        if !grant.issued(handle) {
-            return Err(ReplyError::Unavailable);
-        }
-        let remaining = handle
-            .deadline_ms()
-            .saturating_sub(now.max(self.latest).as_millis());
-        if remaining == 0 {
+        let now = now.max(self.latest).as_millis();
+        let left = handle.deadline_ms().saturating_sub(now);
+        if left == 0 {
             return Err(ReplyError::Expired);
         }
-        Ok(Duration::from_millis(remaining))
+        self.scope_mut(handle.token())
+            .ok_or(ReplyError::Unavailable)?;
+        Ok(Duration::from_millis(left))
+    }
+
+    pub(crate) fn assign_reply(
+        &mut self,
+        now: Time,
+        handle: &ReplyHandle,
+        scope: ResponseScope,
+    ) -> Result<(), ReplyError> {
+        self.reply_remaining(handle, now)?;
+        let slot = self.scope_mut(handle.token());
+        *slot.ok_or(ReplyError::Unavailable)? = Some(scope);
+        Ok(())
     }
 
     pub(crate) fn respond(
@@ -47,10 +50,8 @@ impl Node {
     ) -> Result<(), ReplyError> {
         self.at(now);
         self.expire(self.latest);
-        self.check_reply(&handle, now)?;
-        let token = handle.token();
-        drop(handle);
-        self.commit_reply(token, payload)
+        self.reply_remaining(&handle, now)?;
+        self.commit_reply(handle.into_token(), payload)
     }
 
     fn commit_reply(&mut self, token: ResponseToken, payload: Payload) -> Result<(), ReplyError> {
@@ -86,7 +87,7 @@ impl Node {
     pub(crate) fn close_reply_scope(
         &mut self,
         now: Time,
-        scope: &model::ResponseScope,
+        closing: ResponseScope,
         payload: &Payload,
     ) -> Result<(), ReplyError> {
         self.at(now);
@@ -95,9 +96,11 @@ impl Node {
             .requests
             .pending
             .iter()
-            .filter(|(_, p)| matches!(&p.delivery, Delivery::Local { grant, .. } if grant.belongs_to(scope)))
+            .filter(|(_, p)| {
+                matches!(&p.delivery, Delivery::Local { scope, .. } if *scope == Some(closing))
+            })
             .map(|(id, p)| ResponseToken::new(p.dst, *id, p.stamp.map(|stamp| stamp.id)));
-        let tokens: Vec<_> = self.incoming.outstanding(scope).chain(local).collect();
+        let tokens: Vec<_> = self.incoming.outstanding(closing).chain(local).collect();
         let mut result = Ok(());
         for token in tokens {
             result = result.and(self.commit_reply(token, payload.clone()));

@@ -8,7 +8,7 @@ use model::Event as MessagingEvent;
 use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 mod agents;
 use agents::Agents;
-pub use agents::{AgentEvent, AgentRequest, AgentSessionId};
+pub use agents::{AgentEvent, AgentSessionId};
 mod effects;
 use effects::Effects;
 pub use effects::{Counters, Event, Output};
@@ -193,12 +193,12 @@ impl fmt::Debug for Engine {
 }
 impl Engine {
     #[must_use]
-    pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
+    pub fn new(me: NodeId, wall_clock_ms: u64) -> Self {
         Self {
             me,
             entities: Entities::new(me, wall_clock_ms),
             tasks: Tasks::new(me),
-            agents: Agents::new(seed),
+            agents: Agents::default(),
             effects: Effects::default(),
         }
     }
@@ -235,17 +235,7 @@ impl Engine {
                     && claimed == token.token().claimed()
                     && let Some(q) = protocol::Request::decode_packet(&payload)
                 {
-                    let op = q.op;
-                    let mut response = Some(token);
-                    if let Err(err) = q
-                        .incoming(claimed, self.me)
-                        .and_then(|input| self.route(now, remaining, &mut response, input))
-                    {
-                        self.effects.tally.task_drop(op);
-                        if let Some(token) = response {
-                            self.effects.reply(token, Err(err));
-                        }
-                    }
+                    self.request(now, claimed, remaining, token, q);
                 } else {
                     self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Request,
@@ -283,82 +273,76 @@ impl Engine {
         }
     }
 
-    fn route(
+    fn request(
         &mut self,
         now: Time,
+        claimed: NodeId,
         remaining: Duration,
-        response: &mut Option<model::ReplyHandle>,
-        input: protocol::Incoming,
-    ) -> Result<(), Fault> {
+        reply: model::ReplyHandle,
+        q: protocol::Request,
+    ) {
         use protocol::Incoming;
-        let author = response.as_ref().ok_or(Fault::Missing)?.token().claimed();
-        if remaining.is_zero() {
-            return Err(Fault::Timeout);
-        }
-        let deadline = now.plus_millis(millis(remaining).min(tasks::HOUR));
-        let (session, event) = match input {
-            Incoming::Done(q) => {
-                self.tasks
-                    .author
-                    .report(&mut self.effects, now, author, q, response.take());
-                return Ok(());
+        let op = q.op;
+        let offer = match q.incoming(claimed, self.me) {
+            Ok(_) if remaining.is_zero() => Err(Fault::Timeout),
+            Ok(Incoming::Done(q)) => {
+                let author = &mut self.tasks.author;
+                author.report(&mut self.effects, now, claimed, q, Some(reply));
+                return;
             }
-            Incoming::Start(create) => {
-                self.entities.validate_create(now, &create)?;
-                let session = self
-                    .agents
-                    .agent_for(&create.assignee, create.kind)
-                    .ok_or(Fault::Unavailable)?;
-                let session = session.clone();
-                let request = AgentRequest {
-                    session: session.clone(),
-                    token: response.take(),
-                    deadline,
-                };
-                (
-                    session,
-                    AgentEvent::Start {
-                        request,
-                        task: TaskView {
-                            id: create.task,
-                            author,
-                            owner: self.me,
-                            assignee: create.assignee,
-                            kind: create.kind,
-                            spec: create.spec,
-                            state: TaskState::Pending,
-                            detail: vec![],
-                            cancel_requested: false,
-                            revision: 0,
-                        },
-                    },
-                )
-            }
-            Incoming::Cancel { entity, kind, id } => {
-                let session = self
-                    .agents
-                    .agent_for(&entity, kind)
-                    .ok_or(Fault::Unavailable)?;
-                let session = session.clone();
-                let request = AgentRequest {
-                    session: session.clone(),
-                    token: response.take(),
-                    deadline,
-                };
+            Ok(Incoming::Start(create)) => self.offer_start(now, create),
+            Ok(Incoming::Cancel { entity, kind, id }) => self.agent(&entity, kind).map(|session| {
                 (
                     session,
                     AgentEvent::Cancel {
-                        request,
-                        author,
+                        author: claimed,
                         id,
                     },
                 )
-            }
+            }),
+            Err(fault) => Err(fault),
         };
-        self.effects
-            .outputs
-            .push_back(Output::Agent { session, event });
-        Ok(())
+        match offer {
+            Ok((session, event)) => self.effects.outputs.push_back(Output::Agent {
+                session,
+                event,
+                reply,
+                remaining,
+            }),
+            Err(fault) => {
+                self.effects.tally.task_drop(op);
+                self.effects.reply(reply, Err(fault));
+            }
+        }
+    }
+
+    fn agent(&self, entity: &EntityId, kind: TaskKind) -> Result<AgentSessionId, Fault> {
+        self.agents
+            .agent_for(entity, kind)
+            .cloned()
+            .ok_or(Fault::Unavailable)
+    }
+
+    fn offer_start(
+        &self,
+        now: Time,
+        create: Create,
+    ) -> Result<(AgentSessionId, AgentEvent), Fault> {
+        self.entities.validate_create(now, &create)?;
+        let session = self.agent(&create.assignee, create.kind)?;
+        let task = TaskView {
+            id: create.task,
+            author: create.author,
+            owner: self.me,
+            assignee: create.assignee,
+            kind: create.kind,
+            spec: create.spec,
+            state: TaskState::Pending,
+            detail: vec![],
+            cancel_requested: false,
+            revision: 0,
+        };
+        Ok((session, AgentEvent::Start(task)))
     }
 
     pub fn poll_output(&mut self) -> Option<Output> {
@@ -455,11 +439,16 @@ impl Engine {
         self.publish_entity(now, entity)
     }
 
-    pub fn agent_disconnected(&mut self, now: Time, session: &AgentSessionId) -> Option<Vec<u8>> {
-        let id = self.agents.close(session)?;
+    pub fn agent_disconnected(&mut self, now: Time, session: &AgentSessionId) {
+        let Some(id) = self.agents.close(session) else {
+            return;
+        };
+        self.effects.outputs.push_back(Output::CloseReplies {
+            scope: session.scope(),
+            payload: AgentDecision::Unavailable.encode(),
+        });
         self.entities
             .clear_capabilities(&mut self.effects, now, &id);
-        Some(AgentDecision::Unavailable.encode())
     }
 }
 
@@ -507,40 +496,6 @@ impl Engine {
     }
     pub fn cancel(&mut self, now: Time, call: CallId, key: TaskKey) {
         self.tasks.author.cancel(&mut self.effects, now, call, key);
-    }
-    pub fn agent_reply(
-        &mut self,
-        now: Time,
-        session: &AgentSessionId,
-        request: &mut AgentRequest,
-        decision: impl Into<AgentDecision>,
-    ) -> Result<(), Fault> {
-        let token = self.delegate(now, session, request)?;
-        let payload = decision.into().encode();
-        self.effects
-            .outputs
-            .push_back(Output::Respond { token, payload });
-        Ok(())
-    }
-
-    pub fn delegate(
-        &mut self,
-        now: Time,
-        session: &AgentSessionId,
-        request: &mut AgentRequest,
-    ) -> Result<model::ReplyHandle, Fault> {
-        if !self.agents.current(&request.session) {
-            return Err(Fault::Missing);
-        }
-        if request.session != *session {
-            return Err(Fault::Forbidden);
-        }
-        let token = request.token.take().ok_or(Fault::Missing)?;
-        if now >= request.deadline() {
-            self.effects.reply(token, Err(Fault::Timeout));
-            return Err(Fault::Timeout);
-        }
-        Ok(token)
     }
     pub fn feedback_sent(&mut self, call: CallId, result: Result<(), model::RequestError>) {
         self.effects.delivered(

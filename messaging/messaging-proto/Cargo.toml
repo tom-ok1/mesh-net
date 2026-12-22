@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 model.workspace = true
-sha2.workspace = true
 messaging-wire.workspace = true
 messaging-identity.workspace = true
 

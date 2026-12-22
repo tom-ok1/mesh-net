@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
-use super::{PublishError, TaskView, Time};
+use super::{PublishError, TaskView};
 use crate::types::{EntityId, TaskId, TaskKind};
-use model::ReplyHandle;
+use model::ResponseScope;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentSessionId {
@@ -11,18 +10,17 @@ pub struct AgentSessionId {
     generation: u64,
 }
 
+impl AgentSessionId {
+    #[must_use]
+    pub fn scope(&self) -> ResponseScope {
+        ResponseScope::from_raw(self.generation)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum AgentEvent {
-    Start {
-        task: TaskView,
-        request: AgentRequest,
-    },
-    Cancel {
-        author: model::NodeId,
-        id: TaskId,
-        request: AgentRequest,
-    },
+    Start(TaskView),
+    Cancel { author: model::NodeId, id: TaskId },
 }
 
 #[derive(Debug, Clone)]
@@ -31,33 +29,12 @@ struct Registration {
     kinds: Vec<TaskKind>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 pub(super) struct Agents {
     active: BTreeMap<EntityId, Registration>,
     generation: u64,
 }
-#[derive(Debug, PartialEq, Eq)]
-pub struct AgentRequest {
-    pub(super) session: AgentSessionId,
-    pub(super) token: Option<ReplyHandle>,
-    pub(super) deadline: Time,
-}
-impl AgentRequest {
-    #[must_use]
-    pub fn deadline(&self) -> Time {
-        self.deadline
-    }
-}
 impl Agents {
-    pub(super) fn new(seed: [u8; 32]) -> Self {
-        let mut generation = DefaultHasher::new();
-        seed.hash(&mut generation);
-        Self {
-            active: BTreeMap::new(),
-            generation: generation.finish(),
-        }
-    }
-
     pub(super) fn contains(&self, entity: &EntityId) -> bool {
         self.active.contains_key(entity)
     }
@@ -85,7 +62,7 @@ impl Agents {
         if self.contains(&entity) {
             return None;
         }
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = self.generation.saturating_add(1);
         let id = AgentSessionId {
             entity: entity.clone(),
             generation: self.generation,

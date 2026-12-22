@@ -1,6 +1,3 @@
-//! Examples keep historical scenario names. Task IDs travel in the request,
-//! responses replace receipts and sequences order feedback.
-
 use coordination_proto::protocol::{CANCEL, Fault, RUN, Request, Response};
 use prost::Message as _;
 use std::error::Error;
@@ -16,7 +13,7 @@ use model::{Event as MessagingEvent, NodeId, RequestId, ResponseToken, Topic};
 
 #[test]
 fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Box<dyn Error>> {
-    let mut engine = Engine::new(NodeId::from_raw(1), 1, [9; 32]);
+    let mut engine = Engine::new(NodeId::from_raw(1), 1);
     engine.publish_entity(
         Time::ZERO,
         NewEntity {
@@ -49,7 +46,7 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
         Time::ZERO,
         MessagingEvent::Request {
             claimed: me,
-            token: model::ReplyGrant::issue(token, u64::MAX).1,
+            token: model::ReplyHandle::new(token, u64::MAX),
             channel: None,
             remaining: Duration::from_secs(1),
             payload: q.encode_packet()?,
@@ -58,15 +55,17 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
     assert!(matches!(engine.poll_output(), Some(Output::Publish { .. })));
     assert!(matches!(engine.poll_output(), Some(Output::Event(_))));
     let Some(Output::Agent {
-        event: coordination_proto::AgentEvent::Start { task, mut request },
+        event: coordination_proto::AgentEvent::Start(task),
+        session: offered,
+        reply,
         ..
     }) = engine.poll_output()
     else {
         return Err("no start".into());
     };
     assert_eq!(task.spec, b"start");
-    engine.agent_reply(Time::ZERO, &session, &mut request, true)?;
-    assert!(matches!(engine.poll_output(),Some(Output::Respond{token:t,..})if token==t.token()));
+    assert_eq!(offered, session);
+    assert_eq!(reply.token(), token);
     assert!(engine.poll_output().is_none());
     Ok(())
 }
@@ -181,23 +180,8 @@ fn not_newer_and_owned_elsewhere_are_different_entity_drops() {
 }
 
 #[test]
-fn invalid_and_not_published_are_different_create_drops() {
-    assert_ne!(Fault::Invalid, Fault::Missing);
-}
-
-#[test]
-fn invalid_and_other_owner_are_different_cancel_drops() {
-    assert_ne!(Fault::Invalid, Fault::Forbidden);
-}
-
-#[test]
-fn not_owner_and_unknown_task_are_different_status_drops() {
-    assert_ne!(Fault::Forbidden, Fault::Missing);
-}
-
-#[test]
 fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
-    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000);
     let sender = NodeId::from_raw(2);
     let token = ResponseToken::new(sender, RequestId::from_raw(3), None);
     engine.handle_event(
@@ -205,7 +189,7 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
         MessagingEvent::Request {
             claimed: sender,
             channel: None,
-            token: model::ReplyGrant::issue(token, u64::MAX).1,
+            token: model::ReplyHandle::new(token, u64::MAX),
             remaining: Duration::from_secs(1),
             payload: b"not a message".to_vec(),
         },
@@ -225,7 +209,7 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
 
 #[test]
 fn an_undecodable_notification_leaves_as_a_diagnostic_naming_its_sender_and_is_counted() {
-    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000);
     let sender = NodeId::from_raw(2);
     engine.handle_event(
         Time::ZERO,
@@ -295,7 +279,7 @@ fn a_create_request_tag_orders_before_the_done_tag_of_the_same_task() {
 #[test]
 fn a_published_entity_takes_its_version_from_the_wall_clock_and_queues_a_publish()
 -> Result<(), Box<dyn Error>> {
-    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000);
     let record = engine.publish_entity(
         Time::ZERO,
         NewEntity {

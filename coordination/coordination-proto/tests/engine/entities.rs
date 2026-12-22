@@ -21,11 +21,10 @@ fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> 
             claimed: node(2),
             channel,
             remaining: ms(1),
-            token: model::ReplyGrant::issue(
+            token: model::ReplyHandle::new(
                 model::ResponseToken::new(node(2), model::RequestId::from_raw(1), channel),
                 u64::MAX,
-            )
-            .1,
+            ),
             payload: entity.clone(),
         },
     );
@@ -189,7 +188,7 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
         .unwrap();
     deliver(&mut e, 3, 1, &request(), 10_000).unwrap();
     assert!(
-        matches!(e.poll_output(),Some(Output::Agent{session:agent,event:coordination_proto::AgentEvent::Start{task,..}}) if agent==session && task.state==TaskState::Pending)
+        matches!(e.poll_output(),Some(Output::Agent{session:agent,event:coordination_proto::AgentEvent::Start(task), ..}) if agent==session && task.state==TaskState::Pending)
     );
 }
 

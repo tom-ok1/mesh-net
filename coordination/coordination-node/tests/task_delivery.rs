@@ -37,7 +37,7 @@ async fn driver_counts_an_undecodable_request() {
         messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)
             .unwrap()
             .node;
-    let started = start_on(receiver).unwrap();
+    let started = start_on(receiver);
     let drive = async {
         while !sender.status().reachable.contains(&node(2)) {
             sender.next().await.unwrap();
@@ -66,7 +66,7 @@ fn new_node() -> Result<(Air, StartedOn), Box<dyn std::error::Error>> {
     let air = Air::new();
     let (a, _) = air.radio(1);
     let m = messaging_node::start_with_static(&members::mesh_config([1; 32], &[]), vec![], a)?.node;
-    Ok((air, start_on(m)?))
+    Ok((air, start_on(m)))
 }
 fn new_task(assignee: EntityId, lifetime: Duration) -> NewTask {
     NewTask {
@@ -495,11 +495,11 @@ fn connected_pair() -> Result<(Air, StartedOn, StartedOn), Box<dyn std::error::E
     let a = start_on(
         messaging_node::start_with_static(&members::mesh_config([1; 32], &[[2; 32]]), vec![2], a)?
             .node,
-    )?;
+    );
     let b = start_on(
         messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)?
             .node,
-    )?;
+    );
     Ok((air, a, b))
 }
 

@@ -32,8 +32,7 @@ where
     let air = Air::new();
     let (transport, _) = air.radio(usize::from(seed));
     let config = members::mesh_config([seed; 32], &[]);
-    let node =
-        coordination_node::start_on(start_with_static(&config, Vec::new(), transport)?.node)?;
+    let node = coordination_node::start_on(start_with_static(&config, Vec::new(), transport)?.node);
     assert_eq!(node.node_id, members::id([seed; 32]));
     let handle = node.handle.clone();
     let runner = node.runner.run();
@@ -492,6 +491,37 @@ async fn closing_serve_before_commit_revokes_a_queued_decision() -> TestResult {
         let (next, accepted) =
             tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
         assert_eq!(next?.id, accepted?.id);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_one_entitys_server_leaves_the_offers_of_another() -> TestResult {
+    on_one_node(97, |m| async move {
+        let (pump, valve) = (EntityId::new("pump")?, EntityId::new("valve")?);
+        let mut closing = m.serve_raw(&pump, vec![FILL]).await?;
+        closing.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut staying = m.serve_raw(&valve, vec![FILL]).await?;
+        staying.publish(PUMP, LIFETIME, vec![]).await?;
+        let decide = async {
+            let refused = closing.next().await.ok_or("no offer for the pump")?;
+            let Some(AgentEvent::Start { reply, .. }) = staying.next().await else {
+                return Err("no offer for the valve".into());
+            };
+            drop(closing);
+            m.counters().await?;
+            drop(refused);
+            Ok::<_, Box<dyn std::error::Error>>(reply.accept().await)
+        };
+        let (gone, kept, decision) = tokio::join!(
+            m.create_task_raw(fill(&pump)),
+            m.create_task_raw(fill(&valve)),
+            decide
+        );
+        assert_eq!(gone.map(|t| t.id), Err(Error::Task(Fault::Unavailable)));
+        assert_eq!(decision?, Ok(()));
+        assert_eq!(kept?.assignee, valve);
         Ok(())
     })
     .await

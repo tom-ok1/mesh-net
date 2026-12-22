@@ -25,6 +25,10 @@ pub enum Output {
         token: model::ReplyHandle,
         payload: Vec<u8>,
     },
+    CloseReplies {
+        scope: model::ResponseScope,
+        payload: Vec<u8>,
+    },
     Answer {
         call: CallId,
         result: Result<TaskView, Fault>,
@@ -46,6 +50,8 @@ pub enum Output {
     Agent {
         session: AgentSessionId,
         event: AgentEvent,
+        reply: model::ReplyHandle,
+        remaining: Duration,
     },
     Notify {
         call: CallId,
