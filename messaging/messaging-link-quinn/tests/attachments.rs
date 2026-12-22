@@ -723,11 +723,42 @@ async fn beside(
     Ok((transport, attachments))
 }
 
+#[tokio::test]
+async fn a_beacon_that_never_ends_a_rescan_keeps_no_interface_from_being_followed() -> TestResult {
+    let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
+    let fault = Fault::new(Asked::Rescan, false);
+    let (_transport, attachments) = beside(&fault, &told, &host).await?;
+    for _ in 0..3 {
+        timeout(PATIENCE, attachments.rescan()).await??;
+        quiet(&attachments).await?;
+    }
+    assert_eq!(fault.asked().len(), 1, "asked again before it answered");
+    host.lose("wlan0");
+    timeout(PATIENCE, attachments.rescan()).await??;
+    assert_eq!(
+        next(&attachments).await?,
+        BeaconEvent::AttachmentDown { attachment: WLAN }
+    );
+    host.lose("wwan0");
+    timeout(PATIENCE, attachments.rescan()).await??;
+    assert_eq!(
+        next(&attachments).await?,
+        BeaconEvent::AttachmentDown { attachment: WWAN }
+    );
+    quiet(&attachments).await?;
+    assert_eq!(
+        Arc::strong_count(&fault),
+        2,
+        "the test and the maker hold it: a beacon outlived its interface"
+    );
+    Ok(())
+}
+
 /// It is asked once for each rescan, not again and again, and what is wrong is said once.
 #[tokio::test]
 async fn a_beacon_that_always_fails_is_reported_once_and_asked_at_the_pace_of_the_rescans()
 -> TestResult {
-    for of in [Asked::Recv] {
+    for of in [Asked::Rescan, Asked::Recv] {
         let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
         let fault = Fault::new(of, true);
         let (_transport, attachments) = beside(&fault, &told, &host).await?;

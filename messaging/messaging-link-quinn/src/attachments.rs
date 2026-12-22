@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::StreamExt;
 use futures_util::future::AbortHandle;
-use futures_util::stream::{Abortable, BoxStream, SelectAll, unfold};
+use futures_util::stream::{Abortable, BoxStream, SelectAll, select_all, unfold};
 use messaging_link::{
     AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NetworkName, NodeId,
 };
@@ -21,19 +21,21 @@ const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Duty {
+    Look,
     Hear,
 }
 
 impl fmt::Display for Duty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Look => "look again",
             Self::Hear => "hear of peers",
         })
     }
 }
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
-type Working = Abortable<BoxStream<'static, Done>>;
+type Working = Abortable<SelectAll<BoxStream<'static, Done>>>;
 
 pub struct Attachments {
     endpoints: Arc<Endpoints>,
@@ -279,8 +281,11 @@ impl State {
         };
         let (rescans, _) = watch::channel(());
         let (working, aborted) = AbortHandle::new_pair();
-        let heard = hear(id, Arc::clone(&beacon), rescans.subscribe());
-        self.started.push(Abortable::new(heard, aborted));
+        let duties = select_all([
+            look(id, Arc::clone(&beacon), rescans.subscribe()),
+            hear(id, Arc::clone(&beacon), rescans.subscribe()),
+        ]);
+        self.started.push(Abortable::new(duties, aborted));
         Some(Running {
             rescans,
             beacon,
@@ -333,6 +338,19 @@ fn place(on: &Attached) -> String {
 
 fn not_discovered(on: &Attached, error: &dyn fmt::Display) -> String {
     format!("no discovery {}: {error}", place(on))
+}
+
+fn look(
+    id: AttachmentId,
+    beacon: Arc<dyn AnyBeacon>,
+    rescans: watch::Receiver<()>,
+) -> BoxStream<'static, Done> {
+    unfold((beacon, rescans), move |(beacon, mut rescans)| async move {
+        rescans.changed().await.ok()?;
+        let looked = beacon.look().await;
+        Some(((id, Duty::Look, looked.map(|()| None)), (beacon, rescans)))
+    })
+    .boxed()
 }
 
 fn hear(
@@ -412,18 +430,8 @@ impl Beacon for Attachments {
             }
             Err(error) => vec![format!("cannot list the interfaces: {error}")],
         };
-        let beacons: Vec<_> = {
-            let state = self.state();
-            state.look_again(&mut problems);
-            let running = state.up.values().filter_map(|up| up.beacon.as_ref());
-            running.map(|running| Arc::clone(&running.beacon)).collect()
-        };
-        for beacon in beacons {
-            if let Err(error) = beacon.look().await {
-                problems.push(error.to_string());
-            }
-        }
         let mut state = self.state();
+        state.look_again(&mut problems);
         if state.reported == problems {
             return Ok(());
         }

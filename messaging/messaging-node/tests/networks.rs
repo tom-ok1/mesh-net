@@ -353,7 +353,7 @@ async fn until(running: &mut Running, what: &str, there: impl Fn() -> bool) -> T
 /// beacon goes with its interface, whatever it is in the middle of.
 #[tokio::test]
 async fn a_faulty_discovery_on_one_network_changes_nothing_on_another() -> TestResult {
-    for fault in [Asked::Recv] {
+    for fault in [Asked::Rescan, Asked::Recv] {
         for fails in [false, true] {
             let host = TwoInterfaces {
                 down: Arc::new(Mutex::new(Some("wlan0"))),
