@@ -1,4 +1,6 @@
-use messaging_sim::{Config, Event, PeeringConfig, Reception, Sim};
+use messaging_sim::{
+    Config, Event, MediumKind, Network, NetworkName, PeeringConfig, Reception, Sim,
+};
 use std::num::NonZeroU64;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -68,7 +70,8 @@ fn slow_contacts_and_brief_gaps_preserve_their_routes() -> Result {
 fn a_broken_middle_hop_is_withdrawn_upstream() -> Result {
     let mut s = Sim::with_peering(80, 5, config(true), PeeringConfig::default())?;
     let primary = s.connect(0, 1);
-    let cut = s.connect(1, 4);
+    // On a network of its own, a static address is dialed again though a detour is up.
+    let cut = s.connect_on(1, 4, NetworkName::new("own")?);
     let secondary = s.connect(0, 2);
     s.connect(2, 3);
     s.connect(3, 4);
@@ -166,10 +169,12 @@ fn one_way_blackout_invalidates_both_directions_then_restores_the_same_link() ->
 }
 
 #[test]
-fn a_silent_preferred_transport_does_not_withdraw_its_parallel_peer() -> Result {
-    let mut s = Sim::with_peering(94, 2, config(true), PeeringConfig::default())?;
+fn a_silent_cheaper_transport_does_not_withdraw_its_parallel_peer() -> Result {
+    let cheap = Network::new("cheap", 1, MediumKind::Cable)?;
+    let peering = PeeringConfig::default();
+    let mut s = Sim::with_fleet(94, 2, config(true), peering, std::slice::from_ref(&cheap))?;
     let backup = s.connect(0, 1);
-    let preferred = s.connect_with_preference(0, 1, messaging_sim::Preference::from_raw(1));
+    let preferred = s.connect_on(0, 1, cheap.name);
     s.run_for(6000)?;
     let dst = s.id(1).ok_or("dst")?;
     assert_eq!(s.next_hop(0, &dst), Some(preferred));

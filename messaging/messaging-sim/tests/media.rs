@@ -1,0 +1,373 @@
+//! That the simulator reproduces several networks as they are: who hears whom, what an
+//! address means, how long each crossing takes in each direction, what a silence, a
+//! detached interface, a lost power and a dial that no one answers look like to a node.
+use std::num::NonZeroU64;
+
+use messaging_proto::{CandidateSource, CandidateState, DialFailure};
+use messaging_sim::{Config, Event, MediumKind, Network, Path, PeeringConfig, Sim, Time};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const DEAD_MS: u64 = 4_000;
+const HELLO_MS: u64 = 1_000;
+/// How long a dial that no one answers takes to fail.
+const DIAL_FAILS_AFTER_MS: u64 = 18_000;
+
+fn sim(seed: u64, n: usize, networks: &[Network]) -> TestResult<Sim> {
+    let peering = PeeringConfig::default();
+    Sim::with_fleet(seed, n, Config::default(), peering, networks)
+}
+
+/// `n` nodes attached to one network of `kind`, seeded by node 0 where nothing else
+/// makes them meet.
+fn on_one(seed: u64, n: usize, kind: MediumKind, path: Option<Path>) -> TestResult<Sim> {
+    let seeds = (kind == MediumKind::Routed).then_some(0);
+    let network = Network::new("only", 10, kind)?.seeded_by(seeds);
+    let mut sim = sim(seed, n, &[network])?;
+    if let Some(path) = path {
+        sim.set_path(0, path);
+    }
+    for node in 0..n {
+        sim.attach(node, 0);
+    }
+    Ok(sim)
+}
+
+fn arrivals(sim: &Sim, node: usize) -> Vec<Time> {
+    sim.events(node)
+        .iter()
+        .filter(|(_, event)| matches!(event, Event::Notification { .. }))
+        .map(|(at, _)| *at)
+        .collect()
+}
+
+fn has_link(sim: &Sim, node: usize) -> bool {
+    sim.node(node)
+        .is_some_and(|core| !core.links(sim.now()).is_empty())
+}
+
+/// Every announcement and every route a node has comes from a network, so two nodes on
+/// two networks of one fleet, each with the other's configured, never meet.
+#[test]
+fn nodes_on_different_networks_never_meet_and_a_routed_one_needs_an_address() -> TestResult {
+    for seed in 0..5 {
+        let networks = [
+            Network::new("lan-a", 10, MediumKind::Switched)?,
+            Network::new("lan-b", 10, MediumKind::Switched)?,
+        ];
+        let mut apart = sim(seed, 2, &networks)?;
+        apart.attach(0, 0);
+        apart.attach(1, 1);
+        apart.run_for(30_000)?;
+        assert_eq!((apart.dial_attempts(0, 1), apart.links_created()), (0, 0));
+
+        for (kind, seeds, linked) in [
+            (MediumKind::Switched, vec![], 1),
+            (MediumKind::Routed, vec![], 0),
+            (MediumKind::Routed, vec![1], 1),
+        ] {
+            let network = Network::new("net", 10, kind)?.seeded_by(seeds.clone());
+            let mut sim = sim(seed, 2, &[network])?;
+            sim.attach(0, 0);
+            sim.attach(1, 0);
+            sim.run_for(30_000)?;
+            let links = sim.links_between(0, 1).len();
+            assert_eq!(links, linked, "seed {seed}, {kind:?}, seeds {seeds:?}");
+            let knows = sim.node(0).map(|core| core.known().count());
+            assert_eq!(
+                knows,
+                Some(linked),
+                "seed {seed}, {kind:?}, seeds {seeds:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Two networks give the same private address to different nodes. The seed of `wan-a`
+/// is the address of node 0 there and of node 2 on `wan-b`: node 1, on both, reaches
+/// node 0 by it and never node 2.
+#[test]
+fn one_address_on_two_networks_is_two_nodes() -> TestResult {
+    for seed in 0..5 {
+        let networks = [
+            Network::new("wan-a", 10, MediumKind::Routed)?.seeded_by([0]),
+            Network::new("wan-b", 10, MediumKind::Routed)?,
+        ];
+        let mut sim = sim(seed, 3, &networks)?;
+        assert_eq!(sim.address(0, 0), sim.address(2, 1));
+        assert_ne!(sim.address(0, 0), sim.address(0, 1));
+        for (node, medium) in [(0, 0), (1, 0), (1, 1), (2, 1)] {
+            sim.attach(node, medium);
+        }
+        sim.run_for(30_000)?;
+        assert_eq!(sim.links_between(0, 1).len(), 1, "seed {seed}");
+        assert_eq!(sim.dial_attempts(1, 2), 0, "seed {seed}");
+        assert!(sim.linked_peers(2).is_empty(), "seed {seed}");
+    }
+    Ok(())
+}
+
+/// While a network is silent two nodes come to hold each other's address. The addresses
+/// the others learnt now reach the wrong node, whose key is not the one expected, so no
+/// such dial links; the seed, now node 2, tells the new ones and all link again.
+#[test]
+fn an_address_given_to_another_node_reaches_that_node() -> TestResult {
+    for seed in 0..5 {
+        let mut sim = on_one(seed, 4, MediumKind::Routed, None)?;
+        sim.run_for(60_000)?;
+        sim.check_links_maximal()?;
+        let [zero, two] = [0, 2].map(|node| sim.address(node, 0));
+        sim.silence_medium(0, true);
+        sim.run_for(10_000)?;
+        assert!(sim.up_links().is_empty());
+        sim.exchange_addresses(0, 0, 2);
+        assert_eq!([sim.address(2, 0), sim.address(0, 0)], [zero, two]);
+        sim.silence_medium(0, false);
+        sim.run_for(5_000)?;
+        let refused = (0..4).any(|node| {
+            sim.node(node).is_some_and(|core| {
+                core.peering(sim.now())
+                    .iter()
+                    .any(|candidate| candidate.last_failure == Some(DialFailure::Untrusted))
+            })
+        });
+        assert!(refused, "seed {seed}: no stale address was dialed");
+        sim.run_for(120_000)?;
+        sim.check_links_maximal()?;
+        sim.check_converged()?;
+    }
+    Ok(())
+}
+
+/// A crossing takes the latency of its direction, and its jitter at most on top; frames
+/// of one lane never overtake each other.
+#[test]
+fn each_direction_has_its_own_latency_and_jitter() -> TestResult {
+    let mut sim = on_one(1, 2, MediumKind::Switched, Some(Path::new(40, 0, 0)?))?;
+    sim.set_path_from(0, 0, 1, Path::new(300, 50, 0)?);
+    sim.run_for(30_000)?;
+    for (from, to, least, most) in [(0, 1, 300, 350), (1, 0, 40, 40)] {
+        let before = arrivals(&sim, to).len();
+        let mut took = Vec::new();
+        for _ in 0..40 {
+            let sent = sim.now();
+            sim.notify(from, to, None, b"x")?;
+            sim.run_for(1_000)?;
+            took.push((sent, arrivals(&sim, to)));
+        }
+        let took: Vec<u64> = took
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (sent, at))| Some(at.get(before + k)?.millis_since(*sent)))
+            .collect();
+        assert_eq!(took.len(), 40);
+        assert!(
+            took.iter().all(|ms| (least..=most).contains(ms)),
+            "{took:?}"
+        );
+        let varies = took.windows(2).any(|pair| pair[0] != pair[1]);
+        assert_eq!(varies, most > least, "{took:?}");
+    }
+    let before = arrivals(&sim, 1).len();
+    for k in 0..200_u8 {
+        sim.notify(0, 1, None, &[k])?;
+        sim.run_for(1)?;
+    }
+    sim.run_for(1_000)?;
+    let order: Vec<u8> = sim
+        .events(1)
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::Notification { payload, .. } => payload.first().copied(),
+            _ => None,
+        })
+        .skip(before)
+        .collect();
+    assert_eq!(order, (0..200).collect::<Vec<u8>>());
+    Ok(())
+}
+
+/// A link is reliable, as QUIC is: what the path loses arrives late, after a
+/// retransmission, and a direction that loses everything carries nothing.
+#[test]
+fn a_loss_delays_what_a_link_carries_and_a_deaf_direction_ends_it() -> TestResult {
+    let mut sim = on_one(2, 2, MediumKind::Switched, Some(Path::new(50, 0, 0)?))?;
+    sim.run_for(30_000)?;
+    sim.set_path_from(0, 0, 1, Path::new(50, 0, 100)?);
+    let mut late = 0;
+    for k in 1..=200 {
+        let sent = sim.now();
+        sim.notify(0, 1, None, b"x")?;
+        sim.run_for(3_000)?;
+        let arrived = arrivals(&sim, 1);
+        assert_eq!(arrived.len(), k, "a frame was lost for good or came twice");
+        let took = arrived.last().ok_or("no arrival")?.millis_since(sent);
+        assert!(took == 50 || took >= 350, "took {took} ms");
+        late += usize::from(took > 50);
+    }
+    assert!((8..=40).contains(&late), "{late} of 200 were late");
+    sim.set_path_from(0, 0, 1, Path::new(50, 0, 1_000)?);
+    sim.run_for(DEAD_MS + 2 * HELLO_MS)?;
+    assert!(sim.links_between(0, 1).is_empty());
+    Ok(())
+}
+
+/// What a node sends on a network shares the rate of its uplink there, whichever peer
+/// it is for; what it receives does not wait for it.
+#[test]
+fn the_links_of_a_node_on_a_network_share_its_uplink() -> TestResult {
+    let payload = [0_u8; 1_000];
+    let mut last = Vec::new();
+    for receivers in [1, 4] {
+        let mut sim = on_one(4, 5, MediumKind::Switched, Some(Path::new(5, 0, 0)?))?;
+        sim.run_for(20_000)?;
+        sim.set_uplink(0, 0, NonZeroU64::new(10_000).ok_or("rate")?);
+        let sent = sim.now();
+        for k in 0..20 {
+            sim.notify(0, 1 + k % receivers, None, &payload)?;
+        }
+        sim.notify(1, 0, None, b"back")?;
+        sim.run_for(10_000)?;
+        let back = arrivals(&sim, 0);
+        assert_eq!(
+            back.first().map(|at| at.millis_since(sent)),
+            Some(5),
+            "what came back waited"
+        );
+        let all: Vec<u64> = (1..5)
+            .flat_map(|node| arrivals(&sim, node))
+            .map(|at| at.millis_since(sent))
+            .collect();
+        assert_eq!(all.len(), 20);
+        last.push(all.into_iter().max().unwrap_or_default());
+    }
+    for ms in &last {
+        assert!((2_000..2_500).contains(ms), "20 kB at 10 kB/s took {ms} ms");
+    }
+    Ok(())
+}
+
+/// A silent network is noticed by its Hellos alone, at both ends, and neither end tells
+/// the other; a detached interface is noticed at once by its node and by its Hellos at
+/// the other end.
+#[test]
+fn a_silence_is_noticed_by_hellos_and_a_detached_interface_at_once() -> TestResult {
+    for seed in 0..10 {
+        let mut sim = on_one(seed, 2, MediumKind::Switched, None)?;
+        sim.run_for(10_000)?;
+        assert!(has_link(&sim, 0) && has_link(&sim, 1));
+        sim.silence_medium(0, true);
+        sim.run_for(DEAD_MS - HELLO_MS - 100)?;
+        assert!(has_link(&sim, 0) && has_link(&sim, 1), "seed {seed}");
+        sim.run_for(3 * HELLO_MS)?;
+        assert!(!has_link(&sim, 0) && !has_link(&sim, 1), "seed {seed}");
+
+        sim.silence_medium(0, false);
+        sim.run_for(DIAL_FAILS_AFTER_MS + 10_000)?;
+        assert!(has_link(&sim, 0) && has_link(&sim, 1), "seed {seed}");
+        sim.detach(0, 0);
+        assert!(!has_link(&sim, 0), "seed {seed}: 0 lost its interface");
+        sim.run_for(DEAD_MS - HELLO_MS - 100)?;
+        assert!(has_link(&sim, 1), "seed {seed}: no one told 1");
+        sim.run_for(3 * HELLO_MS)?;
+        assert!(!has_link(&sim, 1), "seed {seed}");
+    }
+    Ok(())
+}
+
+/// A node that loses power tells no one; one that stops says so to its peers.
+#[test]
+fn a_node_that_loses_power_is_missed_and_one_that_stops_says_so() -> TestResult {
+    for (powered_off, there_after_a_crossing) in [(true, true), (false, false)] {
+        let mut sim = on_one(5, 2, MediumKind::Switched, Some(Path::new(300, 0, 0)?))?;
+        sim.run_for(20_000)?;
+        assert!(has_link(&sim, 1));
+        if powered_off {
+            sim.lose_power(0);
+        } else {
+            sim.crash(0);
+        }
+        sim.run_for(299)?;
+        assert!(has_link(&sim, 1), "word of it crossed in less than 300 ms");
+        sim.run_for(2)?;
+        assert_eq!(has_link(&sim, 1), there_after_a_crossing);
+        sim.run_for(DEAD_MS + 2 * HELLO_MS)?;
+        assert!(!has_link(&sim, 1));
+        sim.revive(0)?;
+        sim.run_for(DIAL_FAILS_AFTER_MS + 30_000)?;
+        assert_eq!(sim.links_between(0, 1).len(), 1);
+    }
+    Ok(())
+}
+
+/// The state of the static address of a node.
+fn seed_of(sim: &Sim, node: usize) -> TestResult<CandidateState> {
+    let core = sim.node(node).ok_or("no node")?;
+    let found = core
+        .peering(sim.now())
+        .into_iter()
+        .find(|candidate| matches!(candidate.source, CandidateSource::Static { .. }));
+    Ok(found.ok_or("no static address")?.state)
+}
+
+/// A dial into silence fails 18 s after it began, as QUIC gives up; one that is heard
+/// again meanwhile is answered when it sends its first packet again. On a satellite the
+/// acceptor has the link three crossings after the dial, the dialer four.
+#[test]
+fn a_dial_takes_the_crossings_of_a_handshake_and_a_dial_into_silence_18_s() -> TestResult {
+    let far = Path::new(300, 0, 0)?;
+    let network = Network::new("only", 10, MediumKind::Routed)?.seeded_by([0]);
+    let start = |silent: bool| -> TestResult<Sim> {
+        let mut sim = sim(6, 2, std::slice::from_ref(&network))?;
+        sim.set_path(0, far);
+        sim.attach(0, 0);
+        sim.run_for(10)?;
+        sim.silence_medium(0, silent);
+        sim.attach(1, 0);
+        Ok(sim)
+    };
+    let mut answered = start(false)?;
+    let until = |sim: &mut Sim, node: usize| -> TestResult<u64> {
+        while !has_link(sim, node) {
+            sim.run_for(1)?;
+            assert!(sim.now().as_millis() < 60_000, "node {node} has no link");
+        }
+        Ok(sim.now().as_millis())
+    };
+    while answered.dial_attempts(0, 1) == 0 {
+        answered.run_for(1)?;
+        assert!(answered.now().as_millis() < 60_000, "no dial");
+    }
+    let began = answered.now().as_millis();
+    let (at_acceptor, at_dialer) = (until(&mut answered, 0)?, until(&mut answered, 1)?);
+    assert_eq!((at_acceptor - began, at_dialer - began), (900, 1_200));
+
+    let mut unanswered = start(true)?;
+    while !matches!(seed_of(&unanswered, 1)?, CandidateState::Dialing) {
+        unanswered.run_for(1)?;
+        assert!(unanswered.now().as_millis() < 60_000, "no dial");
+    }
+    unanswered.run_for(DIAL_FAILS_AFTER_MS - 100)?;
+    assert_eq!(seed_of(&unanswered, 1)?, CandidateState::Dialing);
+    unanswered.run_for(200)?;
+    assert_ne!(seed_of(&unanswered, 1)?, CandidateState::Dialing);
+
+    let mut heard_again = start(true)?;
+    heard_again.run_for(1_000)?;
+    heard_again.silence_medium(0, false);
+    heard_again.run_for(5_000)?;
+    assert!(has_link(&heard_again, 1));
+    Ok(())
+}
+
+/// Every node has the same seeds, so a seed has its own address: the dial reaches its
+/// own key, links to no one and is not made again while its attachments stay.
+#[test]
+fn a_seed_that_dials_its_own_address_makes_no_link_and_does_not_dial_again() -> TestResult {
+    let mut sim = on_one(7, 1, MediumKind::Routed, None)?;
+    sim.run_for(120_000)?;
+    assert!(!has_link(&sim, 0));
+    assert_eq!(sim.dial_attempts(0, 0), 1);
+    Ok(())
+}

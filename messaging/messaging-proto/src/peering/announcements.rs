@@ -684,16 +684,17 @@ impl Announcements {
         let config = self.config;
         let before = (self.known.announced.len(), self.known.found.len());
         self.known.announced.retain(|peer, on| {
-            if linked(*peer) {
+            let fresh = |heard: &Heard| now.millis_since(heard.last) < config.expiry_ms;
+            if (!on.is_empty() && on.values().all(fresh)) || linked(*peer) {
                 return true;
             }
-            on.retain(|_, heard| now.millis_since(heard.last) < config.expiry_ms);
+            on.retain(|_, heard| fresh(heard));
             !on.is_empty()
         });
         self.known.found.retain(|peer, on| {
             on.retain(|source, finding| {
-                (*source != Source::Statement && linked(*peer))
-                    || now < finding.expires_at(*source, &config)
+                now < finding.expires_at(*source, &config)
+                    || (*source != Source::Statement && linked(*peer))
             });
             !on.is_empty()
         });
@@ -702,24 +703,25 @@ impl Announcements {
 
     pub(super) fn poll_timeout(&self, linked: impl Fn(PeerOn) -> bool) -> Option<Time> {
         let announce = (!self.known.attachments.is_empty()).then_some(self.pacing.next_announce);
-        let announced = self
-            .known
-            .announced
-            .iter()
-            .filter(|(peer, _)| !linked(**peer))
-            .flat_map(|(_, on)| on.values())
-            .map(|heard| heard.last.plus_millis(self.config.expiry_ms));
-        let found = self.known.found.iter().flat_map(|(peer, on)| {
-            let held = linked(*peer);
-            on.iter()
-                .filter(move |(source, _)| !held || **source == Source::Statement)
-                .map(|(source, finding)| finding.expires_at(*source, &self.config))
+        let give_back = self.seen.values().filter_map(|seen| seen.give_back_due);
+        let announced = self.known.announced.iter().flat_map(|(peer, on)| {
+            on.values()
+                .map(|heard| (*peer, heard.last.plus_millis(self.config.expiry_ms), true))
         });
-        announced
-            .chain(found)
-            .chain(self.seen.values().filter_map(|seen| seen.give_back_due))
-            .chain(announce)
-            .min()
+        let found = self.known.found.iter().flat_map(|(peer, on)| {
+            on.iter().map(|(source, finding)| {
+                let a_link_holds_it = *source != Source::Statement;
+                let expires_at = finding.expires_at(*source, &self.config);
+                (*peer, expires_at, a_link_holds_it)
+            })
+        });
+        let mut next = give_back.chain(announce).min();
+        for (peer, expires_at, a_link_holds_it) in announced.chain(found) {
+            if next.is_none_or(|next| expires_at < next) && !(a_link_holds_it && linked(peer)) {
+                next = Some(expires_at);
+            }
+        }
+        next
     }
 
     fn may_check(&mut self, now: Time, key: PerAttachment) -> bool {
