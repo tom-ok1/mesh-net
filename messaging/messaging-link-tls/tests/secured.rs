@@ -227,6 +227,23 @@ async fn an_acceptor_whose_key_the_dialer_holds_no_record_of_is_untrusted() {
 }
 
 #[tokio::test]
+async fn a_dial_meant_for_another_member_gives_neither_end_a_link() {
+    let net = Arc::new(Net::default());
+    let a = node(&net, 1, &[1, 2, 3]).unwrap();
+    let b = node(&net, 2, &[1, 2, 3]).unwrap();
+    let (meant, there) = (peer(3), peer(2));
+    tokio::select! {
+        dialed = a.connect_to(&2, &meant) => {
+            assert_eq!(dialed.unwrap_err().kind(), LinkErrorKind::Untrusted);
+        }
+        accepted = b.accept() => panic!("accepted a dial meant for 3: {:?}", accepted.map(|l| l.peer)),
+    }
+    let (dialed, accepted) = tokio::join!(a.connect_to(&2, &there), b.accept());
+    assert_eq!(dialed.unwrap().peer, there);
+    assert_eq!(accepted.unwrap().peer, peer(1));
+}
+
+#[tokio::test]
 async fn bytes_injected_by_the_channel_end_the_link() {
     let net = Arc::new(Net::default());
     let (a, mut b) = linked(&net).await.unwrap();

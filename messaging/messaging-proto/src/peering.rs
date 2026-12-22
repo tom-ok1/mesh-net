@@ -260,6 +260,22 @@ impl Peering {
         self.dial_due(now, links);
     }
 
+    pub(crate) fn found(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        peer: NodeId,
+        addrs: AddrList,
+        links: &Links,
+    ) {
+        let Some(found) = self.announcements.found(now, attachment, peer, addrs) else {
+            return;
+        };
+        self.connections
+            .found(now, peer, found, self.announcements.known(), links);
+        self.dial_due(now, links);
+    }
+
     #[must_use]
     pub(crate) fn link_up(
         &mut self,
@@ -292,7 +308,10 @@ impl Peering {
     }
 
     pub(crate) fn link_down(&mut self, now: Time, id: LinkId, link: &Link, links: &Links) {
-        if let Some(peer) = self.connections.link_down(now, id, link, links) {
+        if let Some(peer) =
+            self.connections
+                .link_down(now, id, link, self.announcements.known(), links)
+        {
             if self.announcements.expire_unlinked(now, peer) {
                 self.connections.reselect(now, self.announcements.known());
             }

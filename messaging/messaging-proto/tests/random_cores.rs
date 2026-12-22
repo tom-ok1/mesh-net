@@ -1292,7 +1292,16 @@ impl World {
                 self.connect(i, Target::Untrusted, attachment, LinkKind::Accepted)
             }
             85 => self.add_static(i),
-            86..=87 => {
+            86 => {
+                let attachment = self.rng.pick(&ATTACHMENTS)?;
+                let to = self.rng.index(self.nodes.len());
+                let peer = self.ids.get(to).copied()?;
+                self.core(i)?
+                    .peer_found(now, attachment, peer, addrs(to, attachment));
+                self.record(i, &format!("found {peer:?} on {attachment:?}"));
+                self.drain(i)
+            }
+            87 => {
                 self.core(i)?.handle_timeout(now);
                 self.record(i, "early handle_timeout");
                 self.drain(i)

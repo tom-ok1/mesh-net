@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 
-pub use model::{AttachmentId, LinkSample, Preference};
+pub use model::{AttachmentId, LinkSample, NodeId, Preference};
 
 pub const MAX_MESSAGE_LEN: usize = 65_535;
 
@@ -157,6 +157,12 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         addr: &Self::Addr,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
+
+    fn connect_to(
+        &self,
+        addr: &Self::Addr,
+        peer: &PeerKey,
+    ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
 }
 
 pub trait RawTransport: Send + Sync + 'static {
@@ -180,6 +186,11 @@ pub enum BeaconEvent {
     Datagram {
         attachment: AttachmentId,
         bytes: Vec<u8>,
+    },
+    PeerFound {
+        attachment: AttachmentId,
+        peer: NodeId,
+        addrs: Vec<Vec<u8>>,
     },
     AttachmentUp {
         attachment: AttachmentId,

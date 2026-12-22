@@ -1667,3 +1667,33 @@ fn a_peer_a_dead_static_address_reached_is_dialed_when_discovered_until_the_addr
     );
     Ok(())
 }
+
+#[test]
+fn the_higher_id_forgets_the_failure_of_an_upgrade_once_it_hears_the_peer_again() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(low);
+    let at = Time::from_millis;
+    let mut d = peering_side(high, &[1, 2])?;
+    d.attachment_up_with(
+        Time::ZERO,
+        ATTACHMENT2,
+        Preference::from_raw(1),
+        addrs("me")?,
+    );
+    d.receive(at(10), ATTACHMENT2, &announcement(low, 5, "signed")?);
+    assert!(d.link_up(at(20), link(1), peer, Some(ATTACHMENT), LinkKind::Accepted));
+    d.handle_timeout(at(20));
+    assert_eq!(dials(&drain(&mut d)).len(), 1);
+    d.dial_failed(at(30), DialTarget::Peer(peer));
+    d.link_down(at(40), link(1));
+    let failed = |d: &PeeringSide, now| {
+        d.core
+            .peering(now)
+            .iter()
+            .any(|candidate| candidate.last_failure.is_some())
+    };
+    assert!(failed(&d, at(40)));
+    d.receive(at(3_000), ATTACHMENT2, &announcement(low, 6, "signed")?);
+    assert!(!failed(&d, at(3_000)));
+    Ok(())
+}
