@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use messaging_proto::{
     CandidateSource, CandidateState, Config, Core, DialFailure, LinkId, LinkInfo, LinkOrigin,
-    PeerCandidate, PeeringConfig, Route,
+    PeerCandidate, PeeringConfig, Route, Topology,
 };
 use messaging_sim::{NetworkName, Sim, Violation};
 use messaging_wire::NodeId;
@@ -29,6 +29,14 @@ const FAST: Config = Config {
 const SETTLE_MS: u64 = 3_000;
 const OUTLIVE_LSAS_MS: u64 = 8_000;
 const SEEDS: std::ops::Range<u64> = 0..10;
+
+/// Every node links to each it hears, up to the limit.
+fn up_to_the_limit() -> PeeringConfig {
+    PeeringConfig {
+        topology: Topology::Fixed,
+        ..PeeringConfig::default()
+    }
+}
 
 fn at<T>(seed: u64, r: Result<T, impl std::fmt::Display>) -> Result<T, String> {
     r.map_err(|e| format!("seed {seed}: {e}"))
@@ -352,7 +360,7 @@ fn a_static_address_whose_handshake_fails_for_a_key_says_so() -> Result<(), Stri
 fn a_dial_held_back_by_the_neighbour_limit_says_whose_limit() -> Result<(), String> {
     let peering = PeeringConfig {
         max_neighbors: 1,
-        ..PeeringConfig::default()
+        ..up_to_the_limit()
     };
     for seed in SEEDS {
         per_seed(seed, || {
@@ -398,7 +406,7 @@ fn a_peer_heard_but_unreachable_waits_at_the_dialer_and_is_left_to_it_by_the_oth
 -> Result<(), String> {
     for seed in SEEDS {
         per_seed(seed, || {
-            let mut sim = Sim::on_segment(seed, 2, Config::default(), PeeringConfig::default())?;
+            let mut sim = Sim::on_segment(seed, 2, Config::default(), up_to_the_limit())?;
             sim.block_unicast(0, 1);
             let (low, high) = if id(&sim, 0)? < id(&sim, 1)? {
                 (0, 1)

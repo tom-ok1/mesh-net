@@ -12,6 +12,7 @@ use std::ops::Range;
 use messaging_proto::Topology;
 use messaging_sim::{
     Config, Event, MediumKind, Network, NetworkName, Path, PeeringConfig, Sim, SplitMix64, Time,
+    Violation,
 };
 use messaging_wire::Topic;
 
@@ -58,10 +59,22 @@ fn attach(sim: &mut Sim, nodes: impl IntoIterator<Item = usize>, medium: usize) 
     }
 }
 
+/// Runs until every node holds the same statements and every route is the cheapest: at
+/// most `ms`, and then what the statement of a link that came up at the end takes, its
+/// hold-down and a few crossings.
 fn settled(sim: &mut Sim, ms: u64) -> TestResult {
     sim.run_for(ms)?;
-    sim.run_until_lsa_quiet(5_000)?;
-    sim.check_converged()?;
+    routed(sim, Sim::check_converged)
+}
+
+fn routed(sim: &mut Sim, also: impl Fn(&Sim) -> Result<(), Violation>) -> TestResult {
+    for _ in 0..30 {
+        if also(sim).is_ok() && sim.check_routes().is_ok() {
+            return Ok(());
+        }
+        sim.run_for(100)?;
+    }
+    also(sim)?;
     Ok(sim.check_routes()?)
 }
 
@@ -418,8 +431,7 @@ fn s5_thirty_nodes_need_two_seeds_only_to_join() -> TestResult {
         }
         sim.run_for(30_000)?;
         each_network_joins_all_of_its_nodes(&sim, &networks);
-        sim.run_until_lsa_quiet(5_000)?;
-        sim.check_routes()?;
+        routed(&mut sim, |_| Ok(()))?;
         every_pair_is_heard(&mut sim, 1, 2_000)?;
 
         sim.silence_medium(0, true);
@@ -748,72 +760,94 @@ fn messages_arrive_while_nodes_move(topology: Topology) -> TestResult {
     Ok(())
 }
 
-/// How long after node 0 loses the lan it shares with node 2 a message to node 2 goes
-/// back and forth between nodes 0 and 1, probed every 10 ms; `stated_before` is how long
-/// before that node 0 stated a change of its subscriptions.
+/// What node 0 did in the second before it lost its lan, while it holds down what it has
+/// to state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    Nothing,
+    Statement,
+    StatementAndLoss,
+}
+
+/// How long after node 0 loses the lan it shares with node 2 the messages between them
+/// go back and forth between nodes 0 and 1, one sent every 10 ms.
 ///
 /// Node 1 has a dear link to node 2 of its own and sends over node 0 until it hears that
 /// node 0 lost its cheap one. Node 0 knows at once and sends over node 1.
-fn goes_back_and_forth_for(seed: u64, stated_before: Option<u64>) -> TestResult<u64> {
+fn goes_back_and_forth_for(seed: u64, before: Before) -> TestResult<u64> {
     let networks = [
         Network::new("lan", 10, MediumKind::Switched)?,
         Network::new("radio", 10, MediumKind::Switched)?,
         Network::new("cellular", 100, MediumKind::Routed)?.seeded_by([2]),
+        Network::new("spare", 10, MediumKind::Switched)?,
     ];
-    let mut sim = fleet(seed, 3, false, Topology::Adaptive, &networks)?;
+    let mut sim = fleet(seed, 4, false, Topology::Adaptive, &networks)?;
     sim.set_path(2, Path::new(40, 0, 0)?);
-    for (medium, nodes) in [[0, 2], [0, 1], [1, 2]].into_iter().enumerate() {
+    for (medium, nodes) in [[0, 2], [0, 1], [1, 2], [0, 3]].into_iter().enumerate() {
         attach(&mut sim, nodes, medium);
     }
     settled(&mut sim, 60_000 + seed * 100)?;
-    if let Some(ms) = stated_before {
+    if before != Before::Nothing {
         sim.subscribe(0, "t".parse()?)?;
-        sim.run_for(ms)?;
+        sim.run_for(50)?;
     }
+    if before == Before::StatementAndLoss {
+        sim.detach(0, 3);
+    }
+    sim.run_for(50)?;
     sim.detach(0, 0);
-    let mut longest = 0;
     for probe in 0..200_u8 {
         sim.notify(0, 2, None, &[probe])?;
         sim.run_for(10)?;
     }
     sim.run_for(2_000)?;
+    let mut until = 0;
     for probe in 0..200_u8 {
-        let hops = hops(&sim, &[probe]).len();
-        if hops > 2 {
-            longest = u64::from(probe) * 10 + 10;
+        if hops(&sim, &[probe]).len() > 2 {
+            until = (u64::from(probe) + 1) * 10;
         } else {
-            assert_eq!(heard(&sim, 2, &[probe]).len(), 1, "probe {probe} was lost");
+            let copies = heard(&sim, 2, &[probe]).len();
+            assert_eq!(copies, 1, "{before:?}, seed {seed}: probe {probe} was lost");
         }
     }
-    Ok(longest)
+    Ok(until)
 }
 
-/// Until its peer hears that a node lost a link, the two may send a message back and
-/// forth. That ends when the statement crosses, a few ms, unless the node stated
-/// something else less than a hold-down ago: then it ends with the hold-down.
+/// A node that lost a link routes around it at once, over a neighbour that may still
+/// route over it. That ends as soon as its statement of the loss has crossed, within
+/// 30 ms here, also when it stated something else just before; of two losses in one
+/// hold-down the second is stated only when it ends, and until then messages go back
+/// and forth.
 #[test]
-fn a_message_goes_back_and_forth_no_longer_than_the_hold_down_of_a_statement() -> TestResult {
+fn a_loss_is_stated_before_messages_go_round_unless_it_is_the_second_in_a_hold_down() -> TestResult
+{
     let hold_down = config(false).lsa_holddown_ms;
     for seed in SEEDS {
-        let [unhindered, held] = [None, Some(100)].map(|ms| goes_back_and_forth_for(seed, ms));
-        let (unhindered, held) = (unhindered?, held?);
-        report!("a message went back and forth for {unhindered} ms, {held} ms in a hold-down");
-        assert!(unhindered <= 50, "seed {seed}: {unhindered} ms");
-        assert!(held <= hold_down + 50, "seed {seed}: {held} ms");
+        for (before, at_most_ms) in [
+            (Before::Nothing, 30),
+            (Before::Statement, 30),
+            (Before::StatementAndLoss, hold_down),
+        ] {
+            let ms = goes_back_and_forth_for(seed, before)?;
+            report!("back and forth for {ms} ms after {before:?}, seed {seed}");
+            assert!(ms <= at_most_ms, "{before:?}, seed {seed}: {ms} ms");
+        }
     }
     Ok(())
 }
 
+#[derive(Debug)]
 struct Settled {
     after_ms: u64,
     links: BTreeMap<NetworkName, usize>,
     control_bytes_per_s: BTreeMap<NetworkName, u64>,
+    statements: u64,
 }
 
 /// A hundred nodes on every one of `networks`: how long until the links of each join
-/// all of them and every node knows every other, then a minute of quiet.
+/// all of them and every node knows every other, then what a minute at rest costs.
 fn hundred_on(seed: u64, networks: &[Network]) -> TestResult<Settled> {
-    let mut sim = fleet(seed, 100, true, Topology::Adaptive, networks)?;
+    let mut sim = fleet(seed, 100, false, Topology::Adaptive, networks)?;
     for (medium, network) in networks.iter().enumerate() {
         if network.kind == MediumKind::Routed {
             sim.set_path(medium, Path::new(40, 5, 0)?);
@@ -830,14 +864,15 @@ fn hundred_on(seed: u64, networks: &[Network]) -> TestResult<Settled> {
         assert!(sim.now().as_millis() < 300_000, "not settled in 300 s");
     }
     let after_ms = sim.now().as_millis();
-    sim.run_for(120_000)?;
+    sim.run_for(60_000)?;
     let control = |sim: &Sim| -> Vec<u64> {
         (0..networks.len())
             .map(|medium| sim.load(medium).control_bytes)
             .collect()
     };
-    let before = control(&sim);
+    let (before, stated) = (control(&sim), sim.lsa_originations());
     sim.run_for(60_000)?;
+    let statements = sim.lsa_originations() - stated;
     let control_bytes_per_s = networks
         .iter()
         .zip(control(&sim).iter().zip(&before))
@@ -855,44 +890,33 @@ fn hundred_on(seed: u64, networks: &[Network]) -> TestResult<Settled> {
         })
         .collect();
     each_network_joins_all_of_its_nodes(&sim, networks);
-    sim.run_until_lsa_quiet(5_000)?;
-    sim.check_converged()?;
-    sim.check_routes()?;
+    settled(&mut sim, 0)?;
     every_pair_is_heard(&mut sim, 0, 2_000)?;
     no_dial_left_its_networks(&sim);
     Ok(Settled {
         after_ms,
         links,
         control_bytes_per_s,
+        statements,
     })
 }
 
 /// S7. A hundred nodes on two networks: each network is joined by its own links, as
-/// many as it needs alone, and the control traffic is at most that of both networks
-/// apart and a half more.
+/// many as it needs alone, within half a minute; at rest a node states no more than its
+/// refreshes, and the control traffic is at most that of the networks apart and a half
+/// more.
 #[test]
 fn hundred_nodes_on_two_networks_pay_for_each_what_it_costs_alone() -> TestResult {
     let networks = lan_and_wan()?;
     let mut alone = 0;
     for network in &networks {
         let one = hundred_on(0, std::slice::from_ref(network))?;
-        report!(
-            "S7 {} alone: settled after {} ms, links {:?}, control B/s {:?}",
-            network.name,
-            one.after_ms,
-            one.links,
-            one.control_bytes_per_s
-        );
+        report!("S7 {} alone: {one:?}", network.name);
         alone += one.control_bytes_per_s.values().sum::<u64>();
     }
     let both = hundred_on(0, &networks)?;
     let total: u64 = both.control_bytes_per_s.values().sum();
-    report!(
-        "S7 both: settled after {} ms, links {:?}, control B/s {:?}",
-        both.after_ms,
-        both.links,
-        both.control_bytes_per_s
-    );
+    report!("S7 both: {both:?}");
     for (network, links) in &both.links {
         assert!((100..1_000).contains(links), "{network}: {links} links");
     }
