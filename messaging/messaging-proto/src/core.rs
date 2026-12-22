@@ -462,7 +462,7 @@ impl Core {
             if self.node.take_rerouted() {
                 self.peering.rerouted(now, &self.node.surroundings());
             }
-            if !self.take_peering_outputs(now) && !drained {
+            if !self.take_peering_outputs(now) && !drained && !self.node.state_changes(now) {
                 return;
             }
         }

@@ -168,6 +168,28 @@ fn an_attachment_that_goes_down_ends_its_links_and_no_others() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn an_attachment_that_takes_several_links_with_it_is_one_statement() -> TestResult {
+    let members = seeds_ascending(4);
+    let mut d = peering_side(members[0], &members)?;
+    for (raw, peer) in (1..).zip(&members[1..]) {
+        let way = Some(ATTACHMENT);
+        assert!(d.link_up(Time::ZERO, link(raw), id(*peer), way, LinkKind::Accepted));
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    let own_seq = |d: &PeeringSide| {
+        let me = d.core.node_id();
+        let own = d.core.lsdb().find(|body| body.origin == me);
+        own.map(|own| own.seq)
+    };
+    let before = own_seq(&d).ok_or("no statement")?;
+    assert_eq!(stated(&d)[&DEFAULT].1.len(), 3);
+    d.attachment_down(at(10), ATTACHMENT);
+    assert_eq!(stated(&d), BTreeMap::new());
+    assert_eq!(own_seq(&d), Some(before + 1));
+    Ok(())
+}
+
 /// The transport says which network a link is on. A dial for one network that came up
 /// on another is not the link it was made for, and does not replace the one there.
 #[test]

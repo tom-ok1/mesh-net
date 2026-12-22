@@ -97,6 +97,30 @@ struct Entry {
 }
 
 #[derive(Debug)]
+struct Restating {
+    last_originated: Time,
+    pending: bool,
+    changed: bool,
+    hastened: bool,
+}
+
+impl Restating {
+    fn new(now: Time) -> Self {
+        Self {
+            last_originated: now,
+            pending: false,
+            changed: false,
+            hastened: false,
+        }
+    }
+
+    fn change(&mut self) {
+        self.pending = true;
+        self.changed = true;
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Node {
     key: Arc<NodeKey>,
     members: Membership,
@@ -111,8 +135,7 @@ pub(crate) struct Node {
     next_hello: Time,
     refresh: Refresh,
     next_refresh: Time,
-    last_originated: Time,
-    origination_pending: bool,
+    restating: Restating,
     publish_seq: u64,
     held: BTreeSet<Pattern>,
     seen: BTreeMap<NodeId, SeenWindow>,
@@ -220,8 +243,7 @@ impl Node {
             routes: BTreeMap::new(),
             next_hello: now.plus_millis(config.heartbeat_ms()),
             next_refresh: now,
-            last_originated: now,
-            origination_pending: false,
+            restating: Restating::new(now),
             publish_seq: started_ms.saturating_mul(1000),
             held: BTreeSet::new(),
             seen: BTreeMap::new(),
@@ -290,7 +312,7 @@ impl Node {
         }
         self.at(now);
         self.attached = attached;
-        self.restate(now);
+        self.restate();
         self.settle();
     }
 
@@ -311,7 +333,7 @@ impl Node {
         if let Some((ended, peers)) = ended {
             let resend = ended.carried_lsa.then_some(ended.peer);
             self.forget_link(ended);
-            self.after_adjacency_change(now, peers);
+            self.after_adjacency_change(peers);
             if let Some(peer) = resend {
                 self.send_lsdb(now, peer);
             }
@@ -365,7 +387,7 @@ impl Node {
         }
         self.at(now);
         self.held.insert(pattern);
-        self.restate(now);
+        self.restate();
         self.settle();
         Ok(())
     }
@@ -373,7 +395,7 @@ impl Node {
     pub(crate) fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
         self.at(now);
         if self.held.remove(pattern) {
-            self.restate(now);
+            self.restate();
         }
         self.settle();
     }
@@ -420,16 +442,16 @@ impl Node {
             self.links.owe_hellos();
             self.next_hello = now.plus_millis(period);
         }
-        self.after_adjacency_change(now, peers);
+        self.after_adjacency_change(peers);
         for peer in ended_peers {
             self.send_lsdb(now, peer);
         }
 
-        let due = self.origination_pending && now >= self.holddown_ends();
+        let due = self.restating.pending && now >= self.holddown_ends();
         if due && self.config.fast_contacts && !self.statement_changed() {
-            self.origination_pending = false;
+            self.restating.pending = false;
         }
-        if now >= self.next_refresh || (due && self.origination_pending) {
+        if now >= self.next_refresh || (due && self.restating.pending) {
             self.originate(now);
         }
 
@@ -456,7 +478,7 @@ impl Node {
 
     fn after_input(&mut self, now: Time) {
         loop {
-            self.end_overfull(now);
+            self.end_overfull();
             self.expire(now);
             self.report_reachability(now);
             if self.overfull.is_empty() {
@@ -475,7 +497,7 @@ impl Node {
         self.latest = self.latest.max(now);
     }
 
-    fn end_overfull(&mut self, now: Time) {
+    fn end_overfull(&mut self) {
         while let Some(peer) = self.overfull.pop_first() {
             let mut peers = Peers::Same;
             for link in self.links.links_to(peer) {
@@ -490,7 +512,7 @@ impl Node {
                 });
                 peers = peers.max(changed);
             }
-            self.after_adjacency_change(now, peers);
+            self.after_adjacency_change(peers);
         }
     }
 
@@ -562,7 +584,7 @@ impl Node {
             .iter()
             .filter(|(origin, _)| **origin != me)
             .map(|(_, entry)| entry.expires_at);
-        let holddown = self.origination_pending.then(|| self.holddown_ends());
+        let holddown = self.restating.pending.then(|| self.holddown_ends());
         let forget = self.seen.values().map(SeenWindow::expires_at);
         dead.chain(expiry)
             .chain(holddown)
@@ -639,7 +661,7 @@ impl Node {
         {
             self.send_lsdb(now, peer);
         }
-        self.after_adjacency_change(now, heard.peers);
+        self.after_adjacency_change(heard.peers);
     }
 
     fn send_lsdb(&mut self, now: Time, peer: NodeId) {
@@ -809,27 +831,49 @@ impl Node {
         });
     }
 
-    fn after_adjacency_change(&mut self, now: Time, peers: Peers) {
-        if peers == Peers::Same {
-            return;
-        }
-        if now >= self.holddown_ends() {
-            self.originate(now);
-        } else {
-            self.origination_pending = true;
+    fn after_adjacency_change(&mut self, peers: Peers) {
+        if peers == Peers::Changed {
+            self.restating.change();
             self.recompute_routes();
         }
     }
 
-    fn restate(&mut self, now: Time) {
-        if !self.statement_changed() {
-            return;
+    fn restate(&mut self) {
+        if self.statement_changed() {
+            self.restating.change();
+        }
+    }
+
+    pub(crate) fn state_changes(&mut self, now: Time) -> bool {
+        if !std::mem::take(&mut self.restating.changed) {
+            return false;
         }
         if now >= self.holddown_ends() {
             self.originate(now);
+        } else if !self.restating.hastened && self.has_worse_edges_than_stated() {
+            self.restating.hastened = true;
+            self.state(now);
         } else {
-            self.origination_pending = true;
+            return false;
         }
+        self.after_input(now);
+        true
+    }
+
+    fn has_worse_edges_than_stated(&self) -> bool {
+        let Some(entry) = self.lsdb.get(&self.node_id()) else {
+            return false;
+        };
+        let networks = self.networks();
+        entry.lsa.body().networks.iter().any(|(name, stated)| {
+            let now = networks.get(name);
+            stated.neighbors.as_slice().iter().any(|peer| {
+                now.is_none_or(|now| {
+                    !now.neighbors.contains(peer)
+                        || (now.neighbors.degraded(*peer) && !stated.neighbors.degraded(*peer))
+                })
+            })
+        })
     }
 
     fn advertised(&self) -> Subscriptions {
@@ -837,7 +881,8 @@ impl Node {
     }
 
     fn holddown_ends(&self) -> Time {
-        self.last_originated
+        self.restating
+            .last_originated
             .plus_millis(self.config.lsa_holddown_ms)
     }
 
@@ -886,6 +931,14 @@ impl Node {
     }
 
     fn originate(&mut self, now: Time) {
+        if self.links.up_peers().next().is_some() {
+            self.restating.last_originated = now;
+        }
+        self.restating.hastened = false;
+        self.state(now);
+    }
+
+    fn state(&mut self, now: Time) {
         let seq = self.seq.advance();
         let networks = self.networks();
         let lsa = self.key.sign_lsa(
@@ -907,10 +960,8 @@ impl Node {
                 now.plus_millis(self.config.lsa_refresh_ms)
             };
         self.lsdb.insert(self.node_id(), entry);
-        if self.links.up_peers().next().is_some() {
-            self.last_originated = now;
-        }
-        self.origination_pending = false;
+        self.restating.pending = false;
+        self.restating.changed = false;
         self.recompute_routes();
     }
 

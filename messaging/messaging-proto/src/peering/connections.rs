@@ -175,7 +175,7 @@ impl Connections {
             if schedule.next_attempt <= now
                 && !self.in_flight.contains_key(&target)
                 && !self.is_linked(links, peer)
-                && !self.dialable(peer, known, links).is_empty()
+                && self.is_dialable(peer, known, links)
             {
                 crowd.candidates.push(Candidate {
                     peer: peer.peer,
@@ -677,7 +677,11 @@ impl Connections {
     }
 
     fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
-        self.held(target, known, links).is_none()
+        let passed_over = self.adaptive.as_ref().is_some_and(|adaptive| match target {
+            DialTarget::Static(_) => false,
+            DialTarget::Peer(peer) => !adaptive.selects(peer),
+        });
+        !passed_over && self.held(target, known, links).is_none()
     }
 
     fn held(&self, target: DialTarget, known: &Known, links: &Links) -> Option<CandidateState> {
@@ -691,7 +695,7 @@ impl Connections {
         if self.is_linked(links, peer) {
             return Some(CandidateState::Linked);
         }
-        if self.dialable(peer, known, links).is_empty() {
+        if !self.is_dialable(peer, known, links) {
             return Some(
                 if !self.initiates(peer.peer) || self.is_left_to_a_seed(peer) {
                     CandidateState::NotSelected
@@ -741,11 +745,18 @@ impl Connections {
         dial.next.pop_front()
     }
 
+    fn is_dialable(&self, peer: PeerOn, known: &Known, links: &Links) -> bool {
+        (known.is_found(peer) || (self.initiates(peer.peer) && known.announced_an_address(peer)))
+            && !self.is_linked(links, peer)
+            && !self.is_left_to_a_seed(peer)
+    }
+
     fn dialable(&self, peer: PeerOn, known: &Known, links: &Links) -> VecDeque<Address> {
-        if self.is_linked(links, peer) || self.is_left_to_a_seed(peer) {
-            return VecDeque::new();
+        if self.is_dialable(peer, known, links) {
+            known.addresses(peer, self.initiates(peer.peer))
+        } else {
+            VecDeque::new()
         }
-        known.addresses(peer, self.initiates(peer.peer))
     }
 
     fn linked<'a>(&'a self, links: &'a Links) -> impl Iterator<Item = (LinkId, &'a Link)> {
