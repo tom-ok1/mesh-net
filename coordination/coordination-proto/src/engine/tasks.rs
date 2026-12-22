@@ -54,10 +54,10 @@ pub(super) struct Tasks {
     waiting: BTreeMap<RequestId, Operation>,
 }
 impl Tasks {
-    pub(super) fn new(me: NodeId) -> Self {
+    pub(super) fn new(me: NodeId, wall_clock_ms: u64) -> Self {
         Self {
             author: author::Author::default(),
-            owner: owner::Owner::new(me),
+            owner: owner::Owner::new(me, wall_clock_ms),
             waiting: BTreeMap::new(),
         }
     }

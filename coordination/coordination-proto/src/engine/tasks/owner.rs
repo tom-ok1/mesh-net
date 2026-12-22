@@ -11,8 +11,11 @@ pub(in crate::engine) struct Owner {
     sequence: u64,
 }
 impl Owner {
-    pub(super) fn new(me: NodeId) -> Self {
-        Self { me, sequence: 0 }
+    pub(super) fn new(me: NodeId, wall_clock_ms: u64) -> Self {
+        Self {
+            me,
+            sequence: wall_clock_ms.saturating_mul(1000),
+        }
     }
 
     pub(in crate::engine) fn report(

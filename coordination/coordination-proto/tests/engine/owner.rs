@@ -171,6 +171,7 @@ fn an_offer_says_how_long_the_agent_has_and_sets_no_timer() {
 #[test]
 fn the_owner_notifies_each_change_while_running_and_requests_done_once() {
     let (mut o, s) = served().unwrap();
+    let mut newest = None;
     for i in 1..=3 {
         o.agent_report(at(i), CallId(i), &s, report(RUNNING));
         let Some(Output::Notify {
@@ -183,7 +184,8 @@ fn the_owner_notifies_each_change_while_running_and_requests_done_once() {
         };
         assert_eq!(author, node(1));
         let q = Request::decode_packet(&payload).unwrap();
-        assert_eq!(q.sequence, i);
+        assert_eq!(q.sequence, newest.map_or(q.sequence, |n: u64| n + 1));
+        newest = Some(q.sequence);
         assert_eq!(q.task_state(), Ok(RUNNING));
         assert_eq!(q.spec, [42]);
         assert_eq!(call, CallId(i));
@@ -198,7 +200,10 @@ fn the_owner_notifies_each_change_while_running_and_requests_done_once() {
         );
     }
     o.agent_report(at(4), CallId(4), &s, report(SUCCESS));
-    assert_eq!(take(&mut o, 4).unwrap().0.sequence, 4);
+    assert_eq!(
+        Some(take(&mut o, 4).unwrap().0.sequence),
+        newest.map(|n| n + 1)
+    );
     assert!(outputs(&mut o).is_empty());
 }
 
@@ -391,7 +396,7 @@ fn a_replacement_can_finish_a_live_call_but_the_old_link_cannot_report() -> Test
             payload,
         },
     );
-    assert_eq!(author.task(key()).unwrap().revision, 1);
+    let progress = author.task(key()).unwrap().revision;
     outputs(&mut author);
     owner.agent_disconnected(at(4), &old);
     outputs(&mut owner);
@@ -411,7 +416,7 @@ fn a_replacement_can_finish_a_live_call_but_the_old_link_cannot_report() -> Test
     deliver(&mut author, 9, 2, &done, 90_000)?;
     let out = outputs(&mut author);
     assert!(
-        matches!(out.first(),Some(Output::Progress{result:Ok(view),terminal:true,..}) if view.state==SUCCESS && view.revision==2),
+        matches!(out.first(),Some(Output::Progress{result:Ok(view),terminal:true,..}) if view.state==SUCCESS && view.revision==progress+1),
         "{out:?}"
     );
     answer_at(&mut owner, 10, 4, replied(&out));
@@ -422,5 +427,43 @@ fn a_replacement_can_finish_a_live_call_but_the_old_link_cannot_report() -> Test
             result: Ok(())
         }]
     );
+    Ok(())
+}
+
+#[test]
+fn a_restarted_owner_can_finish_a_call_that_reported_progress() -> TestResult {
+    let mut author = active()?;
+    let mut finish = Err(Fault::Missing);
+    for (wall, state) in [(5_000, RUNNING), (5_001, SUCCESS)] {
+        let mut owner = coordination_proto::Engine::new(node(2), wall);
+        let session = owner
+            .agent_connected(at(0), eid("e")?, vec![KIND])
+            .ok_or("no session")?;
+        for call in 1..=3 {
+            owner.agent_report(at(1), CallId(call), &session, report(state));
+            match owner.poll_output() {
+                Some(Output::Notify { payload, .. }) => author.handle_event(
+                    at(1),
+                    Event::Notification {
+                        claimed: node(2),
+                        channel: None,
+                        payload,
+                    },
+                ),
+                Some(Output::Request { payload, .. }) => {
+                    let done = Request::decode_packet(&payload).ok_or("not a task message")?;
+                    outputs(&mut author);
+                    deliver(&mut author, 2, 2, &done, 100)?;
+                    finish = replied(&outputs(&mut author));
+                }
+                other => return Err(format!("unexpected {other:?}").into()),
+            }
+            if state == SUCCESS {
+                break;
+            }
+        }
+    }
+    assert_eq!(finish, Ok(()));
+    assert!(author.tasks().is_empty());
     Ok(())
 }

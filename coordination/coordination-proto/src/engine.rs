@@ -177,7 +177,7 @@ impl Engine {
         Self {
             me,
             entities: Entities::new(me, wall_clock_ms),
-            tasks: Tasks::new(me),
+            tasks: Tasks::new(me, wall_clock_ms),
             agents: Agents::default(),
             effects: Effects::default(),
         }
