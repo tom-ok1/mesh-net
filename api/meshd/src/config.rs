@@ -81,6 +81,7 @@ struct ProtocolSection {
     default_ttl: Option<u8>,
     link_message_bytes: Option<usize>,
     link_publish_bytes: Option<usize>,
+    fast_contacts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -267,6 +268,7 @@ impl File {
             default_ttl,
             link_message_bytes,
             link_publish_bytes,
+            fast_contacts,
         } = &mut config;
         let protocol = &self.protocol;
         set(hello_interval_ms, protocol.hello_interval_ms);
@@ -278,6 +280,7 @@ impl File {
         set(default_ttl, protocol.default_ttl);
         set(link_message_bytes, protocol.link_message_bytes);
         set(link_publish_bytes, protocol.link_publish_bytes);
+        set(fast_contacts, protocol.fast_contacts);
         config
     }
 
@@ -458,6 +461,23 @@ mod tests {
 
     fn issuer_key() -> [u8; 32] {
         bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
+    }
+
+    #[test]
+    fn fast_contacts_are_off_until_asked_for() {
+        let asked = format!("{NODE}[protocol]\nfast_contacts = true\n");
+        assert!(
+            !resolved(Layer::default(), NODE)
+                .unwrap()
+                .protocol
+                .fast_contacts
+        );
+        assert!(
+            resolved(Layer::default(), &asked)
+                .unwrap()
+                .protocol
+                .fast_contacts
+        );
     }
 
     #[test]

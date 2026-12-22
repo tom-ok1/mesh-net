@@ -248,6 +248,7 @@ fn protocol(rng: &mut Rng) -> Config {
         default_ttl,
         link_message_bytes: rng.pick(&message_bytes).unwrap_or(LINK_MESSAGE_BYTES),
         link_publish_bytes: rng.pick(&publish_bytes).unwrap_or(LINK_PUBLISH_BYTES),
+        fast_contacts: rng.chance(50),
     }
 }
 

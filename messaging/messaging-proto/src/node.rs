@@ -3,6 +3,7 @@ mod lane;
 mod links;
 mod pull;
 mod queue;
+mod refresh;
 mod request;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -23,6 +24,7 @@ use self::lane::Rank;
 use self::links::{Ended, Peers};
 pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
+use self::refresh::Refresh;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::{Diagnostic, MessageClass, Tally, Unroutable};
@@ -96,6 +98,7 @@ pub(crate) struct Node {
     seq: OwnSeq,
     routes: BTreeMap<NodeId, NodeId>,
     next_hello: Time,
+    refresh: Refresh,
     next_refresh: Time,
     last_originated: Time,
     origination_pending: bool,
@@ -108,6 +111,7 @@ pub(crate) struct Node {
     next_number: u64,
     runs: BTreeMap<NodeId, u64>,
     reported: BTreeSet<NodeId>,
+    routes_dirty: bool,
     tally: Tally,
     burst: usize,
     latest: Time,
@@ -151,6 +155,7 @@ impl Node {
         now: Time,
     ) -> Self {
         let mut node = Self {
+            refresh: Refresh::new(config, key.node_id(), now, started_ms),
             key,
             members,
             config,
@@ -159,7 +164,7 @@ impl Node {
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
-            next_hello: now.plus_millis(config.hello_interval_ms),
+            next_hello: now.plus_millis(config.heartbeat_ms()),
             next_refresh: now,
             last_originated: now,
             origination_pending: false,
@@ -172,6 +177,7 @@ impl Node {
             next_number: 1,
             runs: BTreeMap::new(),
             reported: BTreeSet::new(),
+            routes_dirty: false,
             tally: Tally::default(),
             burst: 0,
             latest: now,
@@ -325,17 +331,24 @@ impl Node {
                 reason: CloseReason::Dead,
             });
         }
+        if now >= self.next_hello {
+            let period = self.config.heartbeat_ms();
+            if self.config.fast_contacts {
+                peers = peers.max(self.links.review_contacts(now, period.saturating_mul(4)));
+            }
+            self.links.owe_hellos();
+            self.next_hello = now.plus_millis(period);
+        }
         self.after_adjacency_change(now, peers);
         for peer in ended_peers {
             self.send_lsdb(now, peer);
         }
 
-        if now >= self.next_hello {
-            self.links.owe_hellos();
-            self.next_hello = now.plus_millis(self.config.hello_interval_ms);
+        let due = self.origination_pending && now >= self.holddown_ends();
+        if due && self.config.fast_contacts && !self.statement_changed() {
+            self.origination_pending = false;
         }
-
-        if now >= self.next_refresh || (self.origination_pending && now >= self.holddown_ends()) {
+        if now >= self.next_refresh || (due && self.origination_pending) {
             self.originate(now);
         }
 
@@ -735,9 +748,30 @@ impl Node {
             .plus_millis(self.config.lsa_holddown_ms)
     }
 
+    fn statement_changed(&self) -> bool {
+        self.lsdb.get(&self.node_id()).is_none_or(|entry| {
+            let body = entry.lsa.body();
+            body.neighbors != self.neighbors() || body.subscriptions != self.advertised()
+        })
+    }
+
+    fn neighbors(&self) -> NeighborList {
+        let mut neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
+        if self.config.fast_contacts {
+            for peer in self
+                .links
+                .up_peers()
+                .filter(|peer| self.links.quality(*peer) == Some(links::Quality::Degraded))
+            {
+                neighbors.mark_degraded(peer);
+            }
+        }
+        neighbors
+    }
+
     fn originate(&mut self, now: Time) {
         let seq = self.seq.advance();
-        let neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
+        let neighbors = self.neighbors();
         let lsa = self.key.sign_lsa(
             seq,
             self.run.as_raw(),
@@ -750,8 +784,13 @@ impl Node {
             lsa,
         };
         self.flood(now, &entry, None);
+        self.next_refresh =
+            if self.config.fast_contacts && now >= self.next_refresh && !self.statement_changed() {
+                self.refresh.next(now)
+            } else {
+                now.plus_millis(self.config.lsa_refresh_ms)
+            };
         self.lsdb.insert(self.node_id(), entry);
-        self.next_refresh = now.plus_millis(self.config.lsa_refresh_ms);
         self.last_originated = now;
         self.origination_pending = false;
         self.recompute_routes();
@@ -796,10 +835,12 @@ impl Node {
     }
 
     fn recompute_routes(&mut self) {
+        self.routes_dirty = true;
         self.routes = spf::first_hops(
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
             |peer| self.links.is_up(*peer),
+            self.config.fast_contacts.then_some(&self.routes),
         );
     }
 

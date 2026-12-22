@@ -18,6 +18,7 @@ const TIGHT: Config = Config {
     default_ttl: 64,
     link_message_bytes: 1_500,
     link_publish_bytes: 1_500,
+    fast_contacts: false,
 };
 
 const PEERING: PeeringConfig = PeeringConfig {

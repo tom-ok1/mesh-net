@@ -24,6 +24,7 @@ const FAST: Config = Config {
     default_ttl: 32,
     link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
     link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 const SETTLE_MS: u64 = 3_000;
 const OUTLIVE_LSAS_MS: u64 = 8_000;

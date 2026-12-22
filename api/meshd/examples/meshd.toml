@@ -124,6 +124,17 @@ link_message_bytes = 4194304
 # The most bytes of publishes that may wait for one peer, whichever of its links
 # takes them; beyond it the one that waited longest is dropped.
 link_publish_bytes = 1048576
+# For nodes that move. With true a link says Hello every tenth of
+# hello_interval_ms, but no more often than every 50 ms unless that interval is
+# shorter. After four of those periods without a word the node routes around the
+# link, and closes it only after dead_interval_ms. A link that loses Hellos is
+# announced as poor, and routes prefer up to four good hops to one poor one.
+# A route keeps its next hop while no shorter one exists, and unchanged
+# statements are renewed at moments spread between the nodes. It costs more
+# traffic. A node from before this setting rejects the statements of a node that
+# has a poor link: upgrade every node, then turn it on on every node.
+# Until both ends of a link have it on, that link goes up and down.
+fast_contacts = false
 
 [link]
 # The most bytes a QUIC link holds that its peer has not acknowledged. The

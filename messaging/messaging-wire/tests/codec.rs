@@ -1188,3 +1188,81 @@ fn an_lsa_request_cut_short_or_with_a_trailing_byte_is_rejected() {
         DecodeErrorKind::TrailingBytes
     );
 }
+
+#[test]
+fn quality_bits_are_canonical_and_follow_sorted_neighbors() {
+    let Frame::Lsa(mut lsa) = lsa_frame((1..=9).rev().map(id).collect()).unwrap() else {
+        unreachable!()
+    };
+    lsa.body.neighbors.mark_degraded(id(2));
+    lsa.body.neighbors.mark_degraded(id(9));
+    assert!(lsa.body.neighbors.degraded(id(2)));
+    assert!(!lsa.body.neighbors.degraded(id(1)));
+    let frame = Frame::Lsa(lsa);
+    let mut bytes = frame.encode();
+    assert_eq!(Frame::decode(&bytes), Ok(frame));
+    let offset = NEIGHBORS_AT + 18;
+    assert_eq!(&bytes[offset..offset + 2], &[2, 1]);
+    bytes[offset + 1] = 2;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::NeighborsNotCanonical
+    );
+    bytes[offset] = 0;
+    bytes[offset + 1] = 0;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::NeighborsNotCanonical
+    );
+}
+
+#[test]
+fn largest_quality_map_fits_and_truncation_is_rejected() {
+    let ns: Vec<_> = (0..MAX_NEIGHBORS)
+        .map(|i| NodeId::from_raw(u16::try_from(i).unwrap()))
+        .collect();
+    let Frame::Lsa(mut lsa) = lsa_frame(ns.clone()).unwrap() else {
+        unreachable!()
+    };
+    lsa.body.subscriptions = Subscriptions::new(longest_patterns().unwrap()).unwrap();
+    for node in ns {
+        lsa.body.neighbors.mark_degraded(node);
+    }
+    let f = Frame::Lsa(lsa);
+    let bytes = f.encode();
+    assert_eq!(bytes.len(), 6363 + MAX_NEIGHBORS.div_ceil(8));
+    assert!(bytes.len() <= MAX_FRAME_LEN);
+    assert_eq!(Frame::decode(&bytes), Ok(f));
+    for n in 0..MAX_NEIGHBORS.div_ceil(8) {
+        let cut = NEIGHBORS_AT + MAX_NEIGHBORS * NodeId::LEN + n;
+        assert_eq!(
+            Frame::decode(&bytes[..cut]).unwrap_err().kind(),
+            DecodeErrorKind::Truncated
+        );
+    }
+    let mut too_many = bytes.clone();
+    let invalid = u16::try_from(MAX_NEIGHBORS + 1).unwrap() | (1 << 15);
+    too_many[NEIGHBORS_AT - 2..NEIGHBORS_AT].copy_from_slice(&invalid.to_be_bytes());
+    assert_eq!(
+        Frame::decode(&too_many).unwrap_err().kind(),
+        DecodeErrorKind::TooManyNeighbors
+    );
+}
+
+proptest! {
+    #[test]
+    fn marked_neighbors_survive_canonicalization(pairs in proptest::collection::vec((node_id(),any::<bool>()),0..100)){
+        let ns=pairs.iter().map(|(id,_)|*id).collect();
+        let Frame::Lsa(mut lsa)=lsa_frame(ns).unwrap() else {unreachable!()};
+        let degraded:std::collections::BTreeSet<_>=pairs.iter().filter_map(|(id,b)| b.then_some(*id)).collect();
+        for &id in &degraded {
+            lsa.body.neighbors.mark_degraded(id);
+        }
+        let bytes=Frame::Lsa(lsa).encode();
+        let Frame::Lsa(decoded)=Frame::decode(&bytes).unwrap() else {unreachable!()};
+        for (id,_) in pairs{
+            prop_assert_eq!(decoded.body.neighbors.degraded(id),degraded.contains(&id));
+        }
+        prop_assert_eq!(Frame::Lsa(decoded).encode(),bytes);
+    }
+}

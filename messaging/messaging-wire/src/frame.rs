@@ -79,7 +79,14 @@ impl LsaBody {
             .iter()
             .map(|p| 2 + p.as_bytes().len())
             .sum();
-        NodeId::LEN + 8 + 8 + 2 + self.neighbors.len() * NodeId::LEN + 1 + patterns
+        NodeId::LEN
+            + 8
+            + 8
+            + 2
+            + self.neighbors.len() * NodeId::LEN
+            + self.neighbors.mask().len()
+            + 1
+            + patterns
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -90,6 +97,7 @@ impl LsaBody {
         for id in self.neighbors.as_slice() {
             out.extend_from_slice(&id.to_be_bytes());
         }
+        out.extend_from_slice(self.neighbors.mask());
         out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
             out.push(kind_code(pattern.kind()));
@@ -102,7 +110,8 @@ impl LsaBody {
         let origin = NodeId::from_be_bytes(r.array()?);
         let seq = r.u64()?;
         let run = r.u64()?;
-        let count = r.u16()?;
+        let encoded = r.u16()?;
+        let count = encoded & !NeighborList::DEGRADATION_FLAG;
         if usize::from(count) > MAX_NEIGHBORS {
             return Err(DecodeError::new(DecodeErrorKind::TooManyNeighbors));
         }
@@ -114,12 +123,24 @@ impl LsaBody {
             }
             ids.push(id);
         }
+        let degraded = if encoded & NeighborList::DEGRADATION_FLAG == 0 {
+            Vec::new()
+        } else {
+            let mask = r.take(ids.len().div_ceil(8))?;
+            let tail = ids.len() % 8;
+            if mask.iter().all(|b| *b == 0)
+                || (tail != 0 && mask.last().is_some_and(|last| last >> tail != 0))
+            {
+                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
+            }
+            mask.to_vec()
+        };
         let subscriptions = decode_subscriptions(r)?;
         Ok(Self {
             origin,
             seq,
             run,
-            neighbors: NeighborList::from_canonical(ids, count),
+            neighbors: NeighborList::from_canonical(ids, count, degraded),
             subscriptions,
         })
     }

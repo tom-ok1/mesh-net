@@ -14,6 +14,7 @@ pub struct Config {
     pub default_ttl: u8,
     pub link_message_bytes: usize,
     pub link_publish_bytes: usize,
+    pub fast_contacts: bool,
 }
 
 impl Default for Config {
@@ -28,11 +29,21 @@ impl Default for Config {
             default_ttl: 64,
             link_message_bytes: LINK_MESSAGE_BYTES,
             link_publish_bytes: LINK_PUBLISH_BYTES,
+            fast_contacts: false,
         }
     }
 }
 
 impl Config {
+    pub(crate) fn heartbeat_ms(&self) -> u64 {
+        let base = self.hello_interval_ms;
+        if self.fast_contacts {
+            base.div_ceil(10).max(50).min(base)
+        } else {
+            base
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         let checks = [
             (
