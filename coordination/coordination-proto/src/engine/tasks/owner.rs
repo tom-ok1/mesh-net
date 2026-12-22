@@ -1,7 +1,7 @@
 use super::{
     CallId, Effects, EntityId, Fault, Operation, Output, Report, Request, RequestTag, RequestTrace,
     TaskKey, TaskState,
-    protocol::{DONE, FEEDBACK},
+    protocol::{DONE, FEEDBACK, state_code},
 };
 use model::NodeId;
 use std::time::Duration;
@@ -33,7 +33,7 @@ impl Owner {
             id: report.id.as_bytes().to_vec(),
             entity: entity.to_string(),
             kind: 0,
-            state: u32::from(crate::wire::state_code(report.state)),
+            state: state_code(report.state),
             spec: report.detail,
             sequence: self.sequence,
         };

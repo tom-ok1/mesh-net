@@ -3,7 +3,7 @@ use super::{
     PublishError, SubscribeError, TaskKind, Time, millis,
 };
 use crate::diagnostic::{Delivery, Diagnostic, EntityDrop};
-use crate::wire::{Entity, MAX_ACCEPTS, Message};
+use crate::wire::{Entity, MAX_ACCEPTS};
 use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 use std::collections::BTreeMap;
 
@@ -124,9 +124,7 @@ impl Entities {
             accepts: new.accepts,
             body: new.body,
         };
-        let payload = Message::Entity(entity.clone())
-            .encode()
-            .map_err(|_| PublishError::TooLarge)?;
+        let payload = entity.encode().map_err(|_| PublishError::TooLarge)?;
         self.next_version = self.next_version.saturating_add(1);
         let record = EntityRecord {
             id: new.id,
@@ -166,7 +164,7 @@ impl Entities {
             effects.diagnose(Diagnostic::Unsubscribed { entity: id, origin });
             return;
         }
-        let Ok(Message::Entity(entity)) = Message::decode(payload) else {
+        let Ok(entity) = Entity::decode(payload) else {
             effects.diagnose(undecodable);
             return;
         };

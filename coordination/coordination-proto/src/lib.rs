@@ -8,7 +8,7 @@ pub mod wire;
 
 pub use diagnostic::{Delivery, Diagnostic, EntityDrop};
 pub use engine::{
-    AgentDecision, AgentEvent, AgentRequest, AgentSessionId, CallId, CancelError, Counters,
+    AgentDecision, AgentEvent, AgentRequest, AgentSessionId, CallId, CancelError, Counters, Create,
     CreateError, Engine, EntityRecord, Event, Fault, NewEntity, NewTask, Output, PublishError,
     Report, RequestTag, RequestTrace, SubscribeError, TaskKey, TaskView,
 };

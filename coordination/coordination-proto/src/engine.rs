@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::diagnostic::{Delivery, Diagnostic};
 use crate::types::{EntityId, EntityKind, TaskId, TaskKind, TaskState, Time};
-use crate::wire::{Create, Entity};
+use crate::wire::Entity;
 use model::Event as MessagingEvent;
 use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 mod agents;
@@ -19,6 +19,16 @@ use tasks::Tasks;
 pub use tasks::{CallId, Fault, Report, RequestTag, RequestTrace, protocol};
 pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Create {
+    pub task: TaskId,
+    pub author: NodeId,
+    pub owner: NodeId,
+    pub assignee: EntityId,
+    pub kind: TaskKind,
+    pub spec: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

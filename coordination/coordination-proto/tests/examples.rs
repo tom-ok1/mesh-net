@@ -6,7 +6,7 @@ use prost::Message as _;
 use std::error::Error;
 use std::time::Duration;
 
-use coordination_proto::wire::Message;
+use coordination_proto::wire::Entity;
 use coordination_proto::{
     Accepts, BodyError, Cause, Delivery, Diagnostic, Engine, EntityDrop, EntityId, EntityKind,
     EntityType, InvalidEntityId, NewEntity, Outcome, Output, TaskId, TaskKind, TaskState, TaskType,
@@ -252,7 +252,7 @@ fn a_receipt_encodes_its_format_version_and_kind_first_and_decodes_back()
     let bytes = response.encode_to_vec();
     assert_eq!(bytes, [16, 1]);
     assert_eq!(Response::decode(bytes.as_slice())?, response);
-    assert!(Message::decode(&[4, 7]).is_err());
+    assert!(Entity::decode(&[4, 7]).is_err());
     Ok(())
 }
 
@@ -266,8 +266,10 @@ fn a_task_message_names_its_task() {
         ..Request::default()
     };
     assert_eq!(
-        Message::Create(q.create(NodeId::from_raw(1), NodeId::from_raw(2)).unwrap()).task(),
-        Some(task)
+        q.create(NodeId::from_raw(1), NodeId::from_raw(2))
+            .unwrap()
+            .task,
+        task
     );
 }
 

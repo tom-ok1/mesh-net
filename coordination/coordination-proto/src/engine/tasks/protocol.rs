@@ -1,5 +1,7 @@
 use super::{Create, EntityId, Message, NodeId, TaskId, TaskKind, TaskState};
 
+use crate::{Cause, Outcome};
+
 pub const PREFIX: &[u8] = b"rpc2";
 pub const FEEDBACK: u32 = 1;
 pub const RUN: u32 = 2;
@@ -57,10 +59,7 @@ impl Request {
     }
 
     pub fn task_state(&self) -> Result<TaskState, Fault> {
-        u8::try_from(self.state)
-            .ok()
-            .and_then(|s| crate::wire::state_from_code(s).ok())
-            .ok_or(Fault::Invalid)
+        state_from_code(self.state)
     }
     pub fn task_id(&self) -> Result<TaskId, Fault> {
         self.id
@@ -88,6 +87,34 @@ impl Request {
         Self::decode(bytes.strip_prefix(PREFIX)?).ok()
     }
 }
+
+pub(super) fn state_code(state: TaskState) -> u32 {
+    match state {
+        TaskState::Pending => 0,
+        TaskState::Running => 1,
+        TaskState::Done(Outcome::Ok) => 2,
+        TaskState::Done(Outcome::Failed(Cause::Application)) => 3,
+        TaskState::Done(Outcome::Failed(Cause::Expired)) => 4,
+        TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)) => 5,
+        TaskState::Done(Outcome::Cancelled) => 6,
+        TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)) => 7,
+    }
+}
+
+fn state_from_code(code: u32) -> Result<TaskState, Fault> {
+    Ok(match code {
+        0 => TaskState::Pending,
+        1 => TaskState::Running,
+        2 => TaskState::Done(Outcome::Ok),
+        3 => TaskState::Done(Outcome::Failed(Cause::Application)),
+        4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
+        5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
+        6 => TaskState::Done(Outcome::Cancelled),
+        7 => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
+        _ => return Err(Fault::Invalid),
+    })
+}
+
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Response {
     #[prost(bool, tag = "3")]

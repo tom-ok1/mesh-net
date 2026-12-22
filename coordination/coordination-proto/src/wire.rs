@@ -1,15 +1,15 @@
 use std::fmt;
 
-use model::{MAX_PAYLOAD_LEN, NodeId};
+use model::MAX_PAYLOAD_LEN;
 
-use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
+use crate::types::{EntityKind, TaskKind};
 
 pub const FORMAT_VERSION: u8 = 4;
 
 pub const MAX_ACCEPTS: usize = 255;
 
 const KIND_ENTITY: u8 = 1;
-const KIND_CREATE: u8 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
     pub kind: EntityKind,
@@ -18,22 +18,6 @@ pub struct Entity {
     pub lifetime_ms: u64,
     pub accepts: Vec<TaskKind>,
     pub body: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Create {
-    pub task: TaskId,
-    pub author: NodeId,
-    pub owner: NodeId,
-    pub assignee: EntityId,
-    pub kind: TaskKind,
-    pub spec: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Message {
-    Entity(Entity),
-    Create(Create),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,40 +60,23 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-impl Message {
+impl Entity {
     pub fn encode(&self) -> Result<Vec<u8>, TooLarge> {
         let mut w = Writer(vec![FORMAT_VERSION]);
-        match self {
-            Message::Entity(e) => {
-                w.u8(KIND_ENTITY);
-                w.u64(e.kind.as_raw());
-                w.u64(e.version);
-                w.u8(u8::from(e.live));
-                w.u64(e.lifetime_ms);
-                w.u8(u8::try_from(e.accepts.len()).map_err(|_| TooLarge)?);
-                for kind in &e.accepts {
-                    w.u64(kind.as_raw());
-                }
-                w.bytes(&e.body)?;
-            }
-            Message::Create(c) => {
-                w.u8(KIND_CREATE);
-                w.envelope(c.task, c.author, c.owner, &c.assignee, c.kind);
-                w.bytes(&c.spec)?;
-            }
+        w.u8(KIND_ENTITY);
+        w.u64(self.kind.as_raw());
+        w.u64(self.version);
+        w.u8(u8::from(self.live));
+        w.u64(self.lifetime_ms);
+        w.u8(u8::try_from(self.accepts.len()).map_err(|_| TooLarge)?);
+        for kind in &self.accepts {
+            w.u64(kind.as_raw());
         }
+        w.bytes(&self.body)?;
         if w.0.len() > MAX_PAYLOAD_LEN {
             return Err(TooLarge);
         }
         Ok(w.0)
-    }
-
-    #[must_use]
-    pub fn task(&self) -> Option<TaskId> {
-        match self {
-            Message::Entity(_) => None,
-            Message::Create(c) => Some(c.task),
-        }
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
@@ -121,72 +88,35 @@ impl Message {
         if version != FORMAT_VERSION {
             return Err(DecodeError::UnknownVersion(version));
         }
-        let message = match r.u8()? {
-            KIND_ENTITY => {
-                let kind = EntityKind::from_raw(r.u64()?);
-                let version = r.u64()?;
-                let live = match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(DecodeError::Invalid("live flag")),
-                };
-                let lifetime_ms = r.u64()?;
-                let count = r.u8()?;
-                let accepts = (0..count)
-                    .map(|_| r.u64().map(TaskKind::from_raw))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let body = r.bytes()?;
-                Message::Entity(Entity {
-                    kind,
-                    version,
-                    live,
-                    lifetime_ms,
-                    accepts,
-                    body,
-                })
-            }
-            KIND_CREATE => Message::Create(Create {
-                task: TaskId::from_bytes(r.array()?),
-                author: NodeId::from_be_bytes(r.array()?),
-                owner: NodeId::from_be_bytes(r.array()?),
-                assignee: r.entity_id()?,
-                kind: TaskKind::from_raw(r.u64()?),
-                spec: r.bytes()?,
-            }),
-            other => return Err(DecodeError::UnknownKind(other)),
+        let tag = r.u8()?;
+        if tag != KIND_ENTITY {
+            return Err(DecodeError::UnknownKind(tag));
+        }
+        let kind = EntityKind::from_raw(r.u64()?);
+        let version = r.u64()?;
+        let live = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(DecodeError::Invalid("live flag")),
         };
+        let lifetime_ms = r.u64()?;
+        let count = r.u8()?;
+        let accepts = (0..count)
+            .map(|_| r.u64().map(TaskKind::from_raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = r.bytes()?;
         if !r.0.is_empty() {
             return Err(DecodeError::TrailingBytes);
         }
-        Ok(message)
+        Ok(Self {
+            kind,
+            version,
+            live,
+            lifetime_ms,
+            accepts,
+            body,
+        })
     }
-}
-
-pub(crate) fn state_code(state: TaskState) -> u8 {
-    match state {
-        TaskState::Pending => 0,
-        TaskState::Running => 1,
-        TaskState::Done(Outcome::Ok) => 2,
-        TaskState::Done(Outcome::Failed(Cause::Application)) => 3,
-        TaskState::Done(Outcome::Failed(Cause::Expired)) => 4,
-        TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)) => 5,
-        TaskState::Done(Outcome::Cancelled) => 6,
-        TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)) => 7,
-    }
-}
-
-pub(crate) fn state_from_code(code: u8) -> Result<TaskState, DecodeError> {
-    Ok(match code {
-        0 => TaskState::Pending,
-        1 => TaskState::Running,
-        2 => TaskState::Done(Outcome::Ok),
-        3 => TaskState::Done(Outcome::Failed(Cause::Application)),
-        4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
-        5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
-        6 => TaskState::Done(Outcome::Cancelled),
-        7 => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-        _ => return Err(DecodeError::Invalid("task state")),
-    })
 }
 
 struct Writer(Vec<u8>);
@@ -202,27 +132,6 @@ impl Writer {
 
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_be_bytes());
-    }
-
-    fn envelope(
-        &mut self,
-        task: TaskId,
-        author: NodeId,
-        owner: NodeId,
-        assignee: &EntityId,
-        kind: TaskKind,
-    ) {
-        self.0.extend_from_slice(task.as_bytes());
-        self.0.extend_from_slice(&author.to_be_bytes());
-        self.0.extend_from_slice(&owner.to_be_bytes());
-        self.entity_id(assignee);
-        self.u64(kind.as_raw());
-    }
-
-    fn entity_id(&mut self, id: &EntityId) {
-        let bytes = id.as_str().as_bytes();
-        self.u8(u8::try_from(bytes.len()).unwrap_or(u8::MAX));
-        self.0.extend_from_slice(bytes);
     }
 
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), TooLarge> {
@@ -260,13 +169,6 @@ impl<'a> Reader<'a> {
         let (head, tail) = self.0.split_at_checked(len).ok_or(DecodeError::Truncated)?;
         self.0 = tail;
         Ok(head)
-    }
-
-    fn entity_id(&mut self) -> Result<EntityId, DecodeError> {
-        let len = self.u8()?;
-        let bytes = self.take(usize::from(len))?;
-        let text = std::str::from_utf8(bytes).map_err(|_| DecodeError::Invalid("entity id"))?;
-        EntityId::new(text).map_err(|_| DecodeError::Invalid("entity id"))
     }
 
     fn bytes(&mut self) -> Result<Vec<u8>, DecodeError> {

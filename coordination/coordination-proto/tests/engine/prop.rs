@@ -1,4 +1,4 @@
-use coordination_proto::wire::{Entity, Message};
+use coordination_proto::wire::Entity;
 use coordination_proto::{Cause, EntityKind, Event, Outcome, Output, TaskState};
 use model::NodeId;
 use proptest::prelude::*;
@@ -6,14 +6,14 @@ use proptest::prelude::*;
 use crate::common::*;
 
 fn entity_bytes(version: u64) -> TestResult<Vec<u8>> {
-    Ok(Message::Entity(Entity {
+    Ok(Entity {
         kind: EntityKind::from_raw(1),
         version,
         live: true,
         lifetime_ms: 1_000_000,
         accepts: Vec::new(),
         body: Vec::new(),
-    })
+    }
     .encode()?)
 }
 

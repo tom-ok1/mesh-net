@@ -19,7 +19,7 @@ use coordination_node::{
     Pattern, RuntimeError, StartedOn, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
     encode_body,
 };
-use coordination_proto::wire::{Entity, Message};
+use coordination_proto::wire::Entity;
 use coordination_proto::{
     Fault,
     protocol::{FEEDBACK, Request},
@@ -441,14 +441,14 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
             }
             .encode_packet()
         };
-        let entity = Message::Entity(Entity {
+        let entity = Entity {
             kind: PUMP,
             version: 1,
             live: true,
             lifetime_ms: 60_000,
             accepts: Vec::new(),
             body: mark.to_vec(),
-        })
+        }
         .encode()?;
         let (held, other, topic) = (forged(task.id)?, forged(unheld)?, id.topic().clone());
         let channel = model::ChannelId::from_bytes(*task.id.as_bytes());

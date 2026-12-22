@@ -1,4 +1,4 @@
-use coordination_proto::wire::Message;
+use coordination_proto::wire::Entity;
 use coordination_proto::{
     Accepts, Delivery, Diagnostic, Engine, EntityDrop, EntityKind, EntityType, Event, Output,
     PublishError, SubscribeError, TaskKind, TaskState, TaskType, accepts,
@@ -40,7 +40,7 @@ fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> 
     assert_eq!(author.entity(at(0), &eid("e")?), None);
     assert_eq!(author.counters().undecodable, 2);
 
-    let create = Message::Create(request().create(node(1), node(2))?).encode()?;
+    let create = request().encode_packet()?;
     owner.handle_published(at(1), node(1), &topic("another")?, &create);
     assert_eq!(owner.entity(at(1), &eid("another")?), None);
     assert_eq!(owner.counters().undecodable, 1);
@@ -255,9 +255,7 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
         return Err("expected one publish".into());
     };
     assert_eq!(t, &topic("drone-a")?);
-    let Message::Entity(entity) = Message::decode(payload)? else {
-        return Err("not an entity".into());
-    };
+    let entity = Entity::decode(payload)?;
     assert_eq!(entity.accepts, vec![KIND]);
 
     let mut reader = bare(1);
