@@ -80,8 +80,8 @@ message NodeStatus {
   repeated uint32 reachable = 3;
   // The nodes whose link state this node holds, itself among them.
   repeated uint32 known = 4;
-  // The nodes discovery knows on some interface, or linked; empty with discovery
-  // off.
+  // The nodes discovery found on some network, those the link state gives an
+  // address of on a network this node is on, and those linked.
   repeated uint32 discovered = 5;
   // The patterns the node subscribes to on the mesh now.
   uint64 subscriptions = 6;
@@ -340,7 +340,7 @@ enum DialFailure {
 }
 
 // A peer this node may link to: a seed of one of its networks, or a peer that
-// discovery found.
+// discovery found or the link state gives an address of.
 message PeerCandidate {
   // The node it is, when this node knows: the peer discovery found, or the node
   // a static address last reached. Absent for a static address that has reached
@@ -352,7 +352,7 @@ message PeerCandidate {
   oneof source {
     // One of this node's static addresses.
     StaticAddress static_address = 3;
-    // A peer discovery found.
+    // A peer discovery found, or one the link state gives an address of.
     DiscoveredPeer discovered = 4;
   }
   // Whether this node links to it.

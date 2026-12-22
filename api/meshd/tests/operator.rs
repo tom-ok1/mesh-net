@@ -919,7 +919,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     .map_err(|_| "B never printed A as adjacent and reachable")??;
     assert!(printed.starts_with("node 2\n"), "{printed}");
     assert!(
-        printed.contains("nodes: 1 adjacent, 1 reachable, 2 known, 0 discovered\n"),
+        printed.contains("nodes: 1 adjacent, 1 reachable, 2 known, "),
         "{printed}"
     );
 
