@@ -237,8 +237,6 @@ fn crowd_with(topology: Topology, fixture: Option<u8>) -> TestResult<(Node, Peer
     })
 }
 
-/// Node 1 on each network of `on`, linked there to every other node of the crowd, which
-/// states what `states` says; the link to `fixture` was dialed at a static address.
 fn crowd_on(
     topology: Topology,
     fixture: Option<u8>,
@@ -301,7 +299,6 @@ fn node(members_of: &[u8], config: Config) -> TestResult<Node> {
     )?)
 }
 
-/// The number of the link to `peer` over `attachment`.
 fn link_on(attachment: AttachmentId, peer: u8) -> LinkId {
     LinkId::from_raw(u64::from(attachment.as_raw() - 1) * 100 + u64::from(peer))
 }
@@ -397,7 +394,6 @@ fn an_end_whose_peer_offered_first_offers_and_retires_at_once() -> TestResult {
     Ok(())
 }
 
-/// The first link that retires when both ends offer it.
 fn retired(node: &mut Node, peering: &mut Peering) -> TestResult<(LinkId, NodeId, Time)> {
     for second in 0..20 {
         let now = Time::from_millis(second * 1_000);
@@ -411,7 +407,6 @@ fn retired(node: &mut Node, peering: &mut Peering) -> TestResult<(LinkId, NodeId
     Err("no link retired".into())
 }
 
-/// The frames `link` takes, each sent before the next is asked for.
 fn taken(node: &mut Node, now: Time, link: LinkId) -> TestResult<Vec<Frame>> {
     let mut frames = Vec::new();
     while let Some((sending, bytes)) = node.poll_transmit(now, link) {
@@ -438,9 +433,6 @@ fn payload(text: &[u8]) -> TestResult<Payload> {
     Ok(Payload::new(text.to_vec())?)
 }
 
-/// A retiring link sends what waited for the peer, then says that nothing follows, and
-/// closes once the peer said the same. What arrives on it until then is handed over, and
-/// a new message goes another way.
 #[test]
 fn a_retiring_link_closes_once_both_ends_said_that_nothing_follows() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
@@ -495,8 +487,6 @@ fn a_retiring_link_closes_once_both_ends_said_that_nothing_follows() -> TestResu
     Ok(())
 }
 
-/// The peer withdraws its offer while the link retires: the link is a neighbour's again,
-/// and what the peer said before it stayed closes nothing later.
 #[test]
 fn a_retiring_link_whose_peer_withdraws_is_used_again() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
@@ -516,8 +506,6 @@ fn a_retiring_link_whose_peer_withdraws_is_used_again() -> TestResult {
     Ok(())
 }
 
-/// Until a node may say that a link is gone its neighbours route over it, so it does not
-/// route around it: a link does not retire in a hold-down whose early statement is used.
 #[test]
 fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
     let mut node = node(&[1, 2, 3, 4], Config::default())?;
@@ -550,9 +538,6 @@ fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
     Ok(())
 }
 
-/// The lanes of a link do not keep the order between them: what is said on one may pass a
-/// Hello on the other. An end says again at each Hello interval that nothing follows, so
-/// one that was not understood does not leave the link retiring for good.
 #[test]
 fn a_retiring_link_says_that_nothing_follows_again_until_it_closes() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
@@ -567,9 +552,6 @@ fn a_retiring_link_says_that_nothing_follows_again_until_it_closes() -> TestResu
     Ok(())
 }
 
-/// The end with the higher id says that nothing follows only after the other did, so the
-/// one that closes knows that all it sent has arrived. That the other did may come before
-/// the Hello that offers the link.
 #[test]
 fn the_higher_id_says_that_nothing_follows_after_the_lower() -> TestResult {
     for early in [false, true] {
@@ -610,9 +592,6 @@ fn higher_id_answers(early: bool) -> TestResult {
 
 const NETWORK: NetworkName = NetworkName::DEFAULT;
 
-/// A node of the crowd without a link that knows of links between all the others but
-/// `apart`, which nothing lists, and reviews them all but dials none; the peer selected
-/// each time, `failed` among them being one whose last dial failed.
 fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
     let bridge = if apart == 2 { 3 } else { 2 };
     let everyone: Vec<u8> = (1..=CROWD).collect();
@@ -691,8 +670,6 @@ fn a_peer_whose_last_dial_failed_is_selected_after_the_others() -> TestResult {
     Ok(())
 }
 
-/// A peer whose dial failed is not passed over for good by one that is heard again after
-/// each failed dial: of the two, the one tried longest ago is selected.
 #[test]
 fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail() -> TestResult {
     let node = node(&[1, 2, 3], Config::default())?;
@@ -730,8 +707,6 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
     Ok(())
 }
 
-/// Every node of the crowd is on the radio and on the wire. On the radio all are linked
-/// to all, on the wire each to node 1 only: the radio is no detour for a wire.
 #[test]
 fn a_link_is_released_for_a_detour_on_its_own_network_only() -> TestResult {
     let [radio, wire] = ["radio", "wire"].map(NetworkName::new);
@@ -821,8 +796,6 @@ fn a_link_dialed_at_a_static_address_is_offered_like_any_other() -> TestResult {
     Ok(())
 }
 
-/// A link to the same peer on another network neither keeps the redundant one nor is
-/// redundant itself.
 #[test]
 fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_network() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
