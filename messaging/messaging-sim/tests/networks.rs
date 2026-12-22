@@ -348,6 +348,114 @@ fn two_sides_talk_through_two_gateways_and_through_the_last(topology: Topology) 
     Ok(())
 }
 
+const WEST: usize = 0;
+const EAST: usize = 1;
+const FAR_SATELLITE: usize = 2;
+const SHORE: usize = 3;
+
+/// Two radio lines on networks of their own, 0-1-2 and 3-4-5. Only 2 and 3 are on the
+/// satellite, of 300 ms one way, and, if `over_cellular`, on a cheaper cellular
+/// network.
+fn islands(seed: u64, over_cellular: bool) -> TestResult<Sim> {
+    let networks = [
+        Network::new("radio-west", 10, MediumKind::Radio)?,
+        Network::new("radio-east", 10, MediumKind::Radio)?,
+        Network::new("satellite", 200, MediumKind::Routed)?.seeded_by([2]),
+        Network::new("cellular", 50, MediumKind::Routed)?.seeded_by([3]),
+    ];
+    let mut sim = fleet(seed, 6, false, Topology::Adaptive, &networks)?;
+    sim.set_path(FAR_SATELLITE, Path::new(300, 0, 0)?);
+    sim.set_path(SHORE, Path::new(40, 0, 0)?);
+    for (air, [a, b, c]) in [(WEST, [0, 1, 2]), (EAST, [3, 4, 5])] {
+        attach(&mut sim, [a, b, c], air);
+        sim.set_in_range(air, a, b, true);
+        sim.set_in_range(air, b, c, true);
+    }
+    attach(&mut sim, [2, 3], FAR_SATELLITE);
+    if over_cellular {
+        attach(&mut sim, [2, 3], SHORE);
+    }
+    settled(&mut sim, 30_000)?;
+    Ok(sim)
+}
+
+/// The networks a notification from `from` to `to` crosses, and how long it takes.
+fn carried_over(
+    sim: &mut Sim,
+    from: usize,
+    to: usize,
+    payload: &[u8],
+) -> TestResult<(Vec<&'static str>, u64)> {
+    let sent = sim.now();
+    sim.notify(from, to, None, payload)?;
+    sim.run_for(2_000)?;
+    let arrived = heard(sim, to, payload);
+    assert_eq!(arrived.len(), 1, "{from} to {to}");
+    let took = arrived.first().map_or(0, |at| at.millis_since(sent));
+    let names = ["radio-west", "radio-east", "satellite", "cellular"];
+    let networks = crossed(sim, from, to, payload)
+        .into_iter()
+        .filter_map(|on| names.into_iter().find(|name| *name == on.as_str()))
+        .collect();
+    Ok((networks, took))
+}
+
+#[test]
+fn a_message_between_two_radio_islands_crosses_radio_satellite_and_radio() -> TestResult {
+    let there = [
+        "radio-west",
+        "radio-west",
+        "satellite",
+        "radio-east",
+        "radio-east",
+    ];
+    for seed in SEEDS {
+        let mut sim = islands(seed, false)?;
+        for (from, to) in [(0, 5), (5, 0)] {
+            let (networks, took) = carried_over(&mut sim, from, to, &[u8::try_from(from)?])?;
+            let mut expected = there.to_vec();
+            if from == 5 {
+                expected.reverse();
+            }
+            assert_eq!(networks, expected, "seed {seed}");
+            assert!((300..400).contains(&took), "seed {seed}: took {took} ms");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_publish_reaches_the_subscribers_of_both_islands_once() -> TestResult {
+    for seed in SEEDS {
+        let mut sim = islands(seed, true)?;
+        for node in [1, 5] {
+            sim.subscribe(node, "f**".parse()?)?;
+        }
+        sim.run_for(3_000)?;
+        sim.publish(0, Topic::new(b"four".to_vec())?, b"news")?;
+        sim.run_for(2_000)?;
+        for node in [1, 5] {
+            assert_eq!(sim.published(node).len(), 1, "seed {seed}, node {node}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn when_the_network_that_carries_falls_silent_the_other_one_carries_on() -> TestResult {
+    for seed in SEEDS {
+        let mut sim = islands(seed, true)?;
+        let (before, _) = carried_over(&mut sim, 0, 5, b"before")?;
+        assert_eq!(before.get(2), Some(&"cellular"), "seed {seed}");
+        sim.silence_medium(SHORE, true);
+        sim.run_for(2 * config(false).dead_interval_ms)?;
+        let (after, _) = carried_over(&mut sim, 0, 5, b"after")?;
+        assert_eq!(after.get(2), Some(&"satellite"), "seed {seed}");
+        assert_eq!((before.len(), after.len()), (5, 5), "seed {seed}");
+    }
+    Ok(())
+}
+
 /// S4. Nodes 0 to 3 in a line on a radio of cost 10, and a cellular network of cost 100
 /// that joins 0 and 3 directly: three hops cost 30 and carry; once the radio breaks in
 /// the middle the direct link carries, and when it is whole again the three hops do.
@@ -983,6 +1091,12 @@ fn hundred_nodes_on_two_networks_pay_for_each_what_it_costs_alone() -> TestResul
     for (network, links) in &both.links {
         assert!((100..1_000).contains(links), "{network}: {links} links");
     }
+    assert!(both.after_ms <= 30_000, "after {} ms", both.after_ms);
+    assert!(
+        both.statements <= 400,
+        "{} statements in a minute at rest",
+        both.statements
+    );
     assert!(
         total <= alone * 3 / 2,
         "{total} B/s on two, {alone} B/s apart"
