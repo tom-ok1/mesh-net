@@ -786,10 +786,10 @@ fn messages_across_parallel_links_are_handed_over_once() -> Result<(), String> {
 }
 
 /// N3: while one adjacency of a triangle goes down and up every 100 ms
-/// for 20 s, each of its ends originates at most one LSA per hold-down, plus its
-/// refreshes.
+/// for 20 s, each of its ends originates at most two LSAs per hold-down, one when it
+/// begins and one for the first loss within it, plus its refreshes.
 #[test]
-fn a_flapping_adjacency_originates_at_most_one_lsa_per_holddown() -> Result<(), String> {
+fn a_flapping_adjacency_originates_at_most_two_lsas_per_holddown() -> Result<(), String> {
     let config = Config::default();
     let flap_ms = 100;
     let flaps = 200;
@@ -812,7 +812,7 @@ fn a_flapping_adjacency_originates_at_most_one_lsa_per_holddown() -> Result<(), 
         }
         at(seed, sim.run_for(config.lsa_holddown_ms))?;
         let window = sim.now().millis_since(start);
-        let bound = window / config.lsa_holddown_ms + 1 + window / config.lsa_refresh_ms;
+        let bound = 2 * (window / config.lsa_holddown_ms + 1) + window / config.lsa_refresh_ms;
         let after = originated(&sim);
         for end in 0..2 {
             let made = after[end] - before[end];

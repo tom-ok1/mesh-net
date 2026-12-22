@@ -73,6 +73,12 @@ fn nodes_on_different_networks_never_meet_and_a_routed_one_needs_an_address() ->
             sim.run_for(30_000)?;
             let links = sim.links_between(0, 1).len();
             assert_eq!(links, linked, "seed {seed}, {kind:?}, seeds {seeds:?}");
+            let knows = sim.node(0).map(|core| core.known().count());
+            assert_eq!(
+                knows,
+                Some(linked),
+                "seed {seed}, {kind:?}, seeds {seeds:?}"
+            );
         }
     }
     Ok(())
