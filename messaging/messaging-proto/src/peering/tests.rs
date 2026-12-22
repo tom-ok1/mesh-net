@@ -6,9 +6,10 @@ use messaging_wire::{AddrList, Announce, Frame, Hello, NeighborList, NodeId, Sub
 
 use model::{AttachmentId, CandidateState, DialFailure, Preference};
 
+use super::adaptive::{Adaptive, Candidate};
 use super::{Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringOutput, Topology};
 use crate::config::Config;
-use crate::node::{LinkId, Links, Node, Run};
+use crate::node::{LinkId, Links, Node, Run, Surroundings};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -322,6 +323,47 @@ fn a_redundant_link_closes_only_once_both_ends_offer_it() -> TestResult {
     let (_, closed) = review(&mut node, &mut peering, now);
     assert_eq!(closed, offers);
     Ok(())
+}
+
+#[test]
+fn an_end_whose_peer_offered_first_closes_without_offering() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let mut all_closed = Vec::new();
+    for second in 0..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(&mut node, now, true);
+        let (offered, closed) = review(&mut node, &mut peering, now);
+        assert_eq!(offered, [], "offered at {second} s");
+        all_closed.extend(closed);
+    }
+    assert!(!all_closed.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_peer_without_a_route_is_selected_before_the_routed_ones() {
+    let links = Links::default();
+    for unrouted in 2..=CROWD {
+        let surroundings = Surroundings {
+            links: &links,
+            statements: Vec::new(),
+            reachable: (2..=CROWD).filter(|p| *p != unrouted).map(id).collect(),
+        };
+        let candidates = (2..=CROWD).map(|peer| Candidate {
+            peer: id(peer),
+            failed: false,
+        });
+        let mut adaptive = Adaptive::default();
+        adaptive.review(
+            Time::ZERO,
+            id(1),
+            &surroundings,
+            usize::from(CROWD) - 1,
+            candidates,
+            &[],
+        );
+        assert!(adaptive.selects(id(unrouted)), "passed over {unrouted}");
+    }
 }
 
 #[test]
