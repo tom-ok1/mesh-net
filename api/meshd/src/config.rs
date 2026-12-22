@@ -557,12 +557,12 @@ mod tests {
     }
 
     #[test]
-    fn the_topology_is_fixed_unless_the_file_says_adaptive() {
+    fn the_topology_is_adaptive_unless_the_file_says_fixed() {
         let chosen = |line: &str| {
             resolved(Layer::default(), &format!("{NODE}[discovery]\n{line}\n"))
                 .map(|run| run.neighbours.topology)
         };
-        assert_eq!(chosen("").unwrap(), Topology::Fixed);
+        assert_eq!(chosen("").unwrap(), Topology::Adaptive);
         assert_eq!(chosen("topology = 'fixed'").unwrap(), Topology::Fixed);
         assert_eq!(chosen("topology = 'adaptive'").unwrap(), Topology::Adaptive);
         assert!(File::parse("[discovery]\ntopology = 'mesh'").is_err());

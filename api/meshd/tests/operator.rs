@@ -1285,6 +1285,7 @@ const NOTICE_QUEUE: u64 = 64;
 const ONE_NEIGHBOUR: &str = "
 [discovery]
 enabled = false
+topology = 'fixed'
 max_neighbors = 1
 ";
 

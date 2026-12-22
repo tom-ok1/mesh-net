@@ -94,10 +94,10 @@ enabled = true
 # and gives up a link when both ends agree that short detours remain even if any
 # one node on them fails. It ignores max_neighbors. A detour counts only within one
 # network, so each network stays connected by its own links.
-# Where nodes move, set fast_contacts under [protocol] as well.
-# A node from before this setting rejects the Hellos that offer to give up a
-# link: upgrade every node first.
-topology = "fixed"
+# A network without multicast tells every node of every other at once: with "fixed"
+# the first nodes fill each other's max_neighbors and the rest stay alone, so keep
+# "adaptive" where a network has more nodes than that.
+topology = "adaptive"
 # With "fixed": the most nodes this one keeps a link to on each network, whether or not
 # it is discovered. Links beyond it are refused, first come first served; seeds are
 # counted and never refused.
@@ -168,9 +168,10 @@ link_publish_bytes = 1048576
 # announced as poor, and routes prefer up to four good hops to one poor one.
 # A route keeps its next hop while no shorter one exists, and unchanged
 # statements are renewed at moments spread between the nodes. It costs more
-# traffic. A node from before this setting rejects the statements of a node that
-# has a poor link: upgrade every node, then turn it on on every node.
-# Until both ends of a link have it on, that link goes up and down.
+# traffic. Set it alike on every node: until both ends of a link have it on, that
+# link goes up and down. Leave it off where a network loses packets over a long
+# path, such as a cellular or a satellite one: a packet sent again reads as silence,
+# routes keep moving, and messages are lost meanwhile.
 fast_contacts = false
 
 [link]
