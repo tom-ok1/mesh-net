@@ -516,10 +516,69 @@ fn a_retiring_link_whose_peer_withdraws_is_used_again() -> TestResult {
     Ok(())
 }
 
+/// Until a node may say that a link is gone its neighbours route over it, so it does not
+/// route around it: a link does not retire in a hold-down whose early statement is used.
+#[test]
+fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
+    let mut node = node(&[1, 2, 3, 4], Config::default())?;
+    let mut peering = Peering::new(
+        key(1)?,
+        members(&[1, 2, 3, 4])?,
+        CONFIG,
+        1_000,
+        1,
+        Time::ZERO,
+    )?;
+    for peer in 2..=4 {
+        let link = LinkId::from_raw(u64::from(peer));
+        let on = (ATTACHMENT, NETWORK);
+        take(&mut node, &mut peering, link, peer, on, LinkKind::Accepted)?;
+    }
+    let holddown = Config::default().lsa_holddown_ms;
+    let stated = Time::from_millis(holddown);
+    hears(&mut node, stated, true);
+    node.state_changes(stated);
+    let retiring = LinkId::from_raw(2);
+    node.offer_release(retiring, true);
+    drop(node.link_down(stated, LinkId::from_raw(3)));
+    node.state_changes(stated);
+    node.retire(stated.plus_millis(1), retiring);
+    assert!(is_a_neighbour(&node, id(2)));
+    node.retire(stated.plus_millis(holddown), retiring);
+    node.state_changes(stated.plus_millis(holddown));
+    assert!(!is_a_neighbour(&node, id(2)));
+    Ok(())
+}
+
+/// The lanes of a link do not keep the order between them: what is said on one may pass a
+/// Hello on the other. An end says again at each Hello interval that nothing follows, so
+/// one that was not understood does not leave the link retiring for good.
+#[test]
+fn a_retiring_link_says_that_nothing_follows_again_until_it_closes() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let (link, _, now) = retired(&mut node, &mut peering)?;
+    assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
+    assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
+    let later = now.plus_millis(Config::default().hello_interval_ms);
+    hears(&mut node, later, true);
+    assert_eq!(taken(&mut node, later, link)?.last(), Some(&Frame::Drained));
+    node.receive(later, link, &Frame::Drained.encode());
+    assert!(is_closed(&mut node, link));
+    Ok(())
+}
+
 /// The end with the higher id says that nothing follows only after the other did, so the
-/// one that closes knows that all it sent has arrived.
+/// one that closes knows that all it sent has arrived. That the other did may come before
+/// the Hello that offers the link.
 #[test]
 fn the_higher_id_says_that_nothing_follows_after_the_lower() -> TestResult {
+    for early in [false, true] {
+        higher_id_answers(early)?;
+    }
+    Ok(())
+}
+
+fn higher_id_answers(early: bool) -> TestResult {
     let mut node = node(&[2, 1], Config::default())?;
     let links = Links::default();
     let on = PeerOn {
@@ -533,11 +592,17 @@ fn the_higher_id_says_that_nothing_follows_after_the_lower() -> TestResult {
         .map_err(|refused| format!("{refused:?}"))?;
     node.link_up(Time::ZERO, link, up);
     let now = Time::from_millis(2_000);
-    hears(&mut node, now, true);
+    hears(&mut node, now, !early);
     node.offer_release(link, true);
-    node.retire(now, link);
-    assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
-    node.receive(now, link, &Frame::Drained.encode());
+    if early {
+        node.receive(now, link, &Frame::Drained.encode());
+        hears(&mut node, now, true);
+        node.retire(now, link);
+    } else {
+        node.retire(now, link);
+        assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
+        node.receive(now, link, &Frame::Drained.encode());
+    }
     assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
     assert!(!is_closed(&mut node, link), "the higher id closed");
     Ok(())

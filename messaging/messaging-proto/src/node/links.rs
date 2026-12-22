@@ -506,7 +506,7 @@ impl Links {
         let Some(hello) = &mut link.hello else {
             return false;
         };
-        hello.peer_drained = hello.intent != Intent::Keep && hello.peer_releases;
+        hello.peer_drained = hello.intent != Intent::Keep;
         let is_over = hello.peer_drained && hello.intent == Intent::RetiredAndDrained;
         link.carried_lsa &= !is_over;
         is_over
@@ -600,6 +600,9 @@ impl Links {
             .filter_map(|link| link.hello.as_mut())
         {
             hello.owed = true;
+            if hello.intent == Intent::RetiredAndDrained {
+                hello.intent = Intent::Retire;
+            }
         }
     }
 

@@ -600,6 +600,32 @@ fn a_seed_is_held_while_a_path_on_its_own_network_leads_to_the_node_it_reached()
     Ok(())
 }
 
+/// A way that only starts on another network does not hold a seed either: 3, linked on
+/// the default network, reaches 2 on the network of the seed.
+#[test]
+fn a_seed_is_not_held_by_a_path_that_starts_on_another_network() -> TestResult {
+    let mut d = peering_side(1, &[1, 2, 3])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    let seed = d.add_static_on(Time::ZERO, other_network());
+    drain(&mut d);
+    let kind = LinkKind::Dialed(DialTarget::Static(seed));
+    assert!(d.link_up(Time::ZERO, link(2), id(2), Some(ATTACHMENT2), kind));
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(3), id(3), Some(ATTACHMENT), accepted));
+    for raw in [2, 3] {
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    let there = |peers: &[u8]| table(&[(DEFAULT, &[], &[1]), (other_network(), &[], peers)]);
+    for (origin, peers) in [(2, [1, 3]), (3, [1, 2])] {
+        d.states(at(10), link(3), (origin, 1, u32::MAX), there(&peers)?)?;
+    }
+    drain(&mut d);
+    d.link_down(at(CONFIG.stable_link_ms), link(2));
+    assert!(d.core.reachable().any(|node| node == id(2)));
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    Ok(())
+}
+
 /// Every node has the same list of seeds, so one of them is the node itself: its dial
 /// brings up both ends of a link at one core.
 #[test]
