@@ -135,6 +135,7 @@ pub struct Counters {
     pub requests_timed_out: u64,
     pub requests_timed_out_early: u64,
     pub request_retransmissions: u64,
+    pub incoming_requests_full: u64,
     pub responses_unmatched: u64,
     pub responses_stale: u64,
     pub notifications_stale: u64,
@@ -167,7 +168,6 @@ pub enum RequestError {
     NotFound(NodeId),
     ChannelNotOpen { peer: NodeId, channel: ChannelId },
     TooManyChannels,
-    ResponseCacheFull,
     PayloadTooLarge,
     TooManySubscriptions,
 }
@@ -179,9 +179,6 @@ impl fmt::Display for RequestError {
             RequestError::NotFound(node) => write!(f, "{node} is not trusted"),
             RequestError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")
-            }
-            RequestError::ResponseCacheFull => {
-                f.write_str("response exceeds the reply cache budget")
             }
             RequestError::TooManyChannels => {
                 f.write_str("the node holds as many open channels as it may")

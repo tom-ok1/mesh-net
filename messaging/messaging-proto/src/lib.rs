@@ -19,8 +19,8 @@ pub use message::{
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::{
-    AttachmentId, CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin,
-    LinkStateRecord, PeerCandidate, Preference, ReplyError, ReplyHandle, RequestError,
+    AttachmentId, CandidateSource, CandidateState, Counters, DialFailure, IncomingEvent, LinkInfo,
+    LinkOrigin, LinkStateRecord, PeerCandidate, Preference, ReplyError, ReplyHandle, RequestError,
     ResponseScope, Route,
 };
 pub use node::{CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, Sending};

@@ -72,10 +72,10 @@ pub enum CloseReason {
     Replaced,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Output {
     Close { link: LinkId, reason: CloseReason },
-    Event(Event),
+    Event(model::IncomingEvent),
     Diagnostic(Diagnostic),
 }
 

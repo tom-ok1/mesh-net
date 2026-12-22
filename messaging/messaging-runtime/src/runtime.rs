@@ -239,11 +239,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         scope: &model::ResponseScope,
         payload: Vec<u8>,
     ) -> Result<(), model::ReplyError> {
-        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
-        self.core
-            .close_reply_scope(self.clock.now(), scope, &payload);
+        let result = self
+            .core
+            .close_reply_scope(self.clock.now(), scope, payload);
         self.flush();
-        Ok(())
+        result
     }
 
     fn set_reply_reservation(&mut self, bytes: usize) {
@@ -458,20 +458,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.start();
         }
         loop {
-            if let Some(event) = self.core.poll_event() {
+            if let Some(event) = self.core.poll_event(self.clock.now()) {
                 self.returning(&event);
-                let bound = event.bind(|token| self.core.claim_reply(self.clock.now(), token));
-                self.flush();
-                if let Ok(mut incoming) = bound {
-                    if let Event::Request {
-                        token, remaining, ..
-                    } = &mut incoming
-                    {
-                        *remaining = self.response_remaining(token);
-                    }
-                    return Ok(incoming);
-                }
-                continue;
+                return Ok(event);
             }
             let (clock, wake) = (self.clock, self.poll_timeout());
             tokio::select! {
@@ -503,7 +492,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    fn returning(&mut self, event: &Event) {
+    fn returning(&mut self, event: &model::IncomingEvent) {
         match event {
             Event::Answered { request, payload } => {
                 let span = self.requests.remove(request).unwrap_or_else(Span::current);
@@ -533,7 +522,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             } => debug!(
                 target: TARGET,
                 src = %claimed,
-                request = token.request().as_raw(),
+                request = token.token().request().as_raw(),
                 channel = channel.map(display),
                 len = payload.len(),
                 "request received"

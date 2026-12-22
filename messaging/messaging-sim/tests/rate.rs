@@ -58,11 +58,8 @@ fn publish_ms() -> TestResult<u64> {
 /// Runs until `until`, node 2 answering every request it is handed at once.
 fn answer_until(sim: &mut Sim, until: Time) -> TestResult {
     while let Some(arrival) = sim.next_delivery(until)? {
-        if let Event::Request { token, .. } = &arrival.event {
-            match sim
-                .claim_reply(arrival.node, *token)
-                .and_then(|h| sim.respond(arrival.node, h, b"done"))
-            {
+        if let Event::Request { token, .. } = arrival.event {
+            match sim.respond(arrival.node, token, b"done") {
                 Ok(()) => {}
                 Err(e) if e.downcast_ref::<messaging_proto::ReplyError>().is_some() => {}
                 Err(e) => return Err(e),

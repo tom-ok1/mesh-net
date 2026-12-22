@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{
-    AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
+    AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, Topic,
 };
 use model::{
     AttachmentId, Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Preference,
@@ -85,7 +85,7 @@ pub struct Core {
     peering: Peering,
     next_link: u64,
     outputs: VecDeque<CoreOutput>,
-    events: VecDeque<Event>,
+    events: VecDeque<model::IncomingEvent>,
 }
 
 impl Core {
@@ -239,11 +239,24 @@ impl Core {
         self.outputs.pop_front()
     }
 
-    pub fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+    pub fn poll_event(&mut self, now: Time) -> Option<model::IncomingEvent> {
+        while let Some(mut event) = self.events.pop_front() {
+            if let Event::Request {
+                token, remaining, ..
+            } = &mut event
+            {
+                let Ok(left) = self.node.check_reply(token, now) else {
+                    continue;
+                };
+                *remaining = left;
+            }
+            return Some(event);
+        }
+        None
     }
 
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
+    #[must_use]
+    pub fn events(&self) -> impl ExactSizeIterator<Item = &model::IncomingEvent> {
         self.events.iter()
     }
 
@@ -263,15 +276,6 @@ impl Core {
     pub fn set_reply_reservation(&mut self, bytes: usize) {
         self.node.set_reply_reservation(bytes);
     }
-    pub fn claim_reply(
-        &mut self,
-        now: Time,
-        token: ResponseToken,
-    ) -> Result<model::ReplyHandle, model::ReplyError> {
-        let result = self.node.claim_reply(now, token);
-        self.settle(now);
-        result
-    }
 
     pub fn respond(
         &mut self,
@@ -288,10 +292,13 @@ impl Core {
         &mut self,
         now: Time,
         scope: &model::ResponseScope,
-        payload: &Payload,
-    ) {
-        self.node.close_reply_scope(now, scope, payload);
+        payload: Vec<u8>,
+    ) -> Result<(), model::ReplyError> {
+        scope.revoke();
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
+        let result = self.node.close_reply_scope(now, scope, &payload);
         self.settle(now);
+        result
     }
 
     pub fn notify(

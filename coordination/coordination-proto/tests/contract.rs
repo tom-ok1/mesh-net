@@ -47,7 +47,7 @@ struct Model {
     session: AgentSessionId,
     requests: BTreeMap<u64, MessagingEvent<model::ReplyHandle>>,
     answers: BTreeMap<u64, MessagingEvent<model::ReplyHandle>>,
-    notes: Vec<MessagingEvent>,
+    notes: Vec<Vec<u8>>,
     offers: usize,
     revision: u64,
     accepted: bool,
@@ -212,11 +212,7 @@ impl Model {
                 } => {
                     self.o.feedback_sent(call, Ok(()));
                     prop_assert_eq!(src, author());
-                    self.notes.push(MessagingEvent::Notification {
-                        claimed: owner(),
-                        channel: None,
-                        payload,
-                    });
+                    self.notes.push(payload);
                 }
                 Output::Delivered { call, result } => {
                     ok(result)?;
@@ -298,11 +294,15 @@ impl Model {
             }
             8 | 9 if !self.notes.is_empty() => self.a.handle_event(
                 at(1),
-                self.notes
-                    .get(usize::from(b) % self.notes.len())
-                    .ok_or_else(|| TestCaseError::fail("no note"))?
-                    .clone()
-                    .bind(|_| Err(TestCaseError::fail("expected notification")))?,
+                MessagingEvent::Notification {
+                    claimed: owner(),
+                    channel: None,
+                    payload: self
+                        .notes
+                        .get(usize::from(b) % self.notes.len())
+                        .ok_or_else(|| TestCaseError::fail("no note"))?
+                        .clone(),
+                },
             ),
             10 => self
                 .a

@@ -488,9 +488,7 @@ async fn oversized_success_is_not_an_application_failure() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn held_remote_offers_leave_room_for_another_agent_and_reverse_done()
--> Result<(), Box<dyn std::error::Error>> {
+fn connected_pair() -> Result<(Air, StartedOn, StartedOn), Box<dyn std::error::Error>> {
     let air = Air::new();
     let (a, _) = air.radio(1);
     let (b, _) = air.radio(2);
@@ -502,6 +500,13 @@ async fn held_remote_offers_leave_room_for_another_agent_and_reverse_done()
         messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)?
             .node,
     )?;
+    Ok((air, a, b))
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_remote_offers_leave_room_for_another_agent_and_reverse_done()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_air, a, b) = connected_pair()?;
     let drive = async {
         let a = a.handle;
         let b = b.handle;
@@ -558,5 +563,58 @@ async fn held_remote_offers_leave_room_for_another_agent_and_reverse_done()
         r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
         r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
         r=tokio::time::timeout(Duration::from_secs(30),drive)=>r?,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_sequential_results_release_the_incoming_request_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (air, a, b) = connected_pair()?;
+    let drive = async {
+        let e = EntityId::new("e")?;
+        let mut s = b.handle.serve_raw(&e, vec![K]).await?;
+        s.publish(EntityKind::of::<Object>(), Duration::from_mins(4), vec![])
+            .await?;
+        let start = air.elapsed();
+        for i in 1..=65 {
+            let (job, offer) = tokio::join!(
+                a.handle
+                    .run_and_follow(b.node_id, None, new_task(e.clone(), TTL)),
+                accept(&mut s)
+            );
+            let mut job = job?;
+            let task = offer?;
+            let ack = s
+                .report(
+                    task.author,
+                    task.id,
+                    TaskState::Done(Outcome::Ok),
+                    vec![42; 65_000],
+                )
+                .await;
+            assert_eq!(
+                ack,
+                Ok(()),
+                "report {i}, elapsed {:?}, author active {}, retransmissions {}",
+                air.elapsed().saturating_sub(start),
+                a.handle.tasks().await?.len(),
+                b.handle
+                    .messaging_status()
+                    .await?
+                    .counters
+                    .request_retransmissions
+            );
+            assert_eq!(job.try_next().await?.unwrap().state, TaskState::Pending);
+            assert_eq!(
+                job.try_next().await?.unwrap().state,
+                TaskState::Done(Outcome::Ok)
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
+        r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
+        r=tokio::time::timeout(Duration::from_secs(250),drive)=>r?,
     }
 }

@@ -124,3 +124,19 @@ async fn queued_reply_is_revoked_before_driver_observes_disconnect() -> TestResu
     );
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn abandoning_a_local_request_before_poll_suppresses_the_offer() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh_of(1, &[], QUIET_PROTO)?;
+    let node = running.nodes[0].as_mut();
+    let id = node.request(ids[0], None, b"self".to_vec(), Duration::from_millis(100))?;
+    node.abandon(id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), node.next())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

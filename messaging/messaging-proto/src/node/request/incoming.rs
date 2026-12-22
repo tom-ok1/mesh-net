@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{ChannelStamp, Data, MAX_PAYLOAD_LEN, NodeId, RequestId, ResponseToken};
 
-use crate::message::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError};
+use model::{ReplyError, ReplyGrant, ReplyHandle};
+use sha2::{Digest, Sha256};
+
+use crate::message::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS};
 use crate::time::Time;
 
 const MAX_WINDOW_MS: u64 = 3_600_000;
@@ -13,21 +16,44 @@ struct Key {
     id: RequestId,
 }
 
-#[derive(Debug)]
-struct Entry {
-    deadline: Time,
-    grant: Option<model::ReplyGrant>,
-    channel: Option<ChannelStamp>,
-    request: Vec<u8>,
-    response: Option<Data>,
-    reservation: usize,
+impl From<ResponseToken> for Key {
+    fn from(token: ResponseToken) -> Self {
+        Self {
+            source: token.claimed(),
+            id: token.request(),
+        }
+    }
 }
 
-impl Entry {
-    fn reserved(&self) -> usize {
-        self.response
-            .as_ref()
-            .map_or(self.reservation, |data| data.payload.as_bytes().len())
+#[derive(Debug)]
+struct Entry {
+    channel: Option<ChannelStamp>,
+    fingerprint: [u8; 32],
+    reply: Reply,
+}
+
+#[derive(Debug)]
+enum Reply {
+    Pending {
+        grant: ReplyGrant,
+        request_bytes: usize,
+        reservation: usize,
+    },
+    Answered(Data),
+    Revoked,
+}
+
+impl Reply {
+    fn costs(&self) -> (usize, usize) {
+        match self {
+            Self::Pending {
+                request_bytes,
+                reservation,
+                ..
+            } => (*request_bytes, *reservation),
+            Self::Answered(data) => (0, data.payload.as_bytes().len()),
+            Self::Revoked => (0, 0),
+        }
     }
 }
 
@@ -41,8 +67,9 @@ pub(in crate::node) struct IncomingRequests {
 }
 
 pub(in crate::node) enum Receipt {
-    First,
+    First(ReplyHandle),
     Suppress,
+    Full,
     Replay(Data),
 }
 
@@ -59,8 +86,9 @@ impl IncomingRequests {
             if let Some((_, key)) = self.expiry.pop_first()
                 && let Some(entry) = self.entries.remove(&key)
             {
-                self.request_bytes -= entry.request.len();
-                self.response_bytes -= entry.reserved();
+                let (request, response) = entry.reply.costs();
+                self.request_bytes -= request;
+                self.response_bytes -= response;
             }
         }
     }
@@ -82,86 +110,86 @@ impl IncomingRequests {
         };
         let bytes = data.payload.as_bytes();
         if let Some(entry) = self.entries.get(&key) {
-            if entry.channel != data.channel || entry.request != bytes {
-                return Receipt::Suppress;
+            if let Reply::Answered(response) = &entry.reply
+                && entry.channel == data.channel
+                && entry.fingerprint == <[u8; 32]>::from(Sha256::digest(bytes))
+            {
+                return Receipt::Replay(response.clone());
             }
-            return entry
-                .response
-                .clone()
-                .map_or(Receipt::Suppress, Receipt::Replay);
+            return Receipt::Suppress;
         }
         let reservation = self.reservation.unwrap_or(MAX_PAYLOAD_LEN);
         if self.entries.len() >= MAX_PENDING_REQUESTS
             || self.request_bytes + bytes.len() > MAX_PENDING_BYTES
             || self.response_bytes + reservation > MAX_PENDING_BYTES
         {
-            return Receipt::Suppress;
+            return Receipt::Full;
         }
         let deadline = now.plus_millis(remaining_ms.min(MAX_WINDOW_MS));
         self.expiry.insert((deadline, key));
         self.request_bytes += bytes.len();
         self.response_bytes += reservation;
+        let token = ResponseToken::new(data.src, id, data.channel.map(|stamp| stamp.id));
+        let (grant, handle) = ReplyGrant::issue(token, deadline.as_millis());
         self.entries.insert(
             key,
             Entry {
-                deadline,
                 channel: data.channel,
-                request: bytes.to_vec(),
-                response: None,
-                reservation,
-                grant: None,
+                fingerprint: Sha256::digest(bytes).into(),
+                reply: Reply::Pending {
+                    grant,
+                    request_bytes: bytes.len(),
+                    reservation,
+                },
             },
         );
-        Receipt::First
+        Receipt::First(handle)
     }
 
-    pub(super) fn grant(
-        &mut self,
-        token: ResponseToken,
-    ) -> Result<(&mut Option<model::ReplyGrant>, Time), model::ReplyError> {
-        let key = Key {
-            source: token.claimed(),
-            id: token.request(),
-        };
-        let entry = self
-            .entries
-            .get_mut(&key)
-            .ok_or(model::ReplyError::Expired)?;
-        if entry.channel.map(|stamp| stamp.id) != token.channel() || entry.response.is_some() {
-            return Err(model::ReplyError::Unavailable);
+    pub(super) fn grant(&self, token: ResponseToken) -> Result<&ReplyGrant, ReplyError> {
+        let entry = self.entries.get(&token.into()).ok_or(ReplyError::Expired)?;
+        match &entry.reply {
+            Reply::Pending { grant, .. } => Ok(grant),
+            _ => Err(ReplyError::Unavailable),
         }
-        Ok((&mut entry.grant, entry.deadline))
     }
 
     pub(super) fn outstanding<'a>(
         &'a self,
         scope: &'a model::ResponseScope,
     ) -> impl Iterator<Item = ResponseToken> + 'a {
-        self.entries
-            .iter()
-            .filter(move |(_, e)| {
-                e.response.is_none() && e.grant.as_ref().is_some_and(|g| g.belongs_to(scope))
+        self.entries.iter().filter_map(move |(key, entry)| {
+            let Reply::Pending { grant, .. } = &entry.reply else {
+                return None;
+            };
+            grant.belongs_to(scope).then(|| {
+                ResponseToken::new(key.source, key.id, entry.channel.map(|stamp| stamp.id))
             })
-            .map(|(k, e)| ResponseToken::new(k.source, k.id, e.channel.map(|stamp| stamp.id)))
+        })
     }
 
-    pub(super) fn record(&mut self, token: ResponseToken, data: &Data) -> Result<(), MessageError> {
-        let key = Key {
-            source: token.claimed(),
-            id: token.request(),
+    pub(super) fn record(&mut self, token: ResponseToken, data: &Data) -> Result<(), ReplyError> {
+        let entry = self
+            .entries
+            .get_mut(&token.into())
+            .ok_or(ReplyError::Expired)?;
+        let Reply::Pending {
+            request_bytes,
+            reservation,
+            ..
+        } = entry.reply
+        else {
+            return Err(ReplyError::Unavailable);
         };
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return Ok(());
-        };
-        if entry.channel.map(|stamp| stamp.id) != token.channel() {
-            return Ok(());
+        self.request_bytes -= request_bytes;
+        self.response_bytes -= reservation;
+        let size = data.payload.as_bytes().len();
+        if self.response_bytes + size > MAX_PENDING_BYTES {
+            entry.reply = Reply::Revoked;
+            return Err(ReplyError::Unavailable);
         }
-        let updated = self.response_bytes - entry.reserved() + data.payload.as_bytes().len();
-        if updated > MAX_PENDING_BYTES {
-            return Err(MessageError::ResponseCacheFull);
-        }
-        self.response_bytes = updated;
-        entry.response = Some(data.clone());
+        self.response_bytes += size;
+        entry.reply = Reply::Answered(data.clone());
         Ok(())
     }
 }

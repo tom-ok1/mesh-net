@@ -116,12 +116,10 @@ pub enum Event<R = ResponseToken> {
     },
 }
 
-impl Event {
-    pub fn bind<R, E>(
-        self,
-        bind: impl FnOnce(ResponseToken) -> Result<R, E>,
-    ) -> Result<Event<R>, E> {
-        Ok(match self {
+impl Event<crate::ReplyHandle> {
+    #[must_use]
+    pub fn snapshot(&self) -> Event {
+        match self {
             Self::Request {
                 claimed,
                 channel,
@@ -129,38 +127,42 @@ impl Event {
                 remaining,
                 payload,
             } => Event::Request {
-                claimed,
-                channel,
-                token: bind(token)?,
-                remaining,
-                payload,
+                claimed: *claimed,
+                channel: *channel,
+                token: token.token(),
+                remaining: *remaining,
+                payload: payload.clone(),
             },
             Self::Published {
                 origin,
                 topic,
                 payload,
             } => Event::Published {
-                origin,
-                topic,
-                payload,
+                origin: *origin,
+                topic: topic.clone(),
+                payload: payload.clone(),
             },
             Self::Notification {
                 claimed,
                 channel,
                 payload,
             } => Event::Notification {
-                claimed,
-                channel,
-                payload,
+                claimed: *claimed,
+                channel: *channel,
+                payload: payload.clone(),
             },
-            Self::Answered { request, payload } => Event::Answered { request, payload },
-            Self::TimedOut { request } => Event::TimedOut { request },
-            Self::Unreachable(n) => Event::Unreachable(n),
-            Self::Reachable(n) => Event::Reachable(n),
-            Self::Restarted(n) => Event::Restarted(n),
-            Self::ChannelPeerRestarted { peer, channel } => {
-                Event::ChannelPeerRestarted { peer, channel }
-            }
-        })
+            Self::Answered { request, payload } => Event::Answered {
+                request: *request,
+                payload: payload.clone(),
+            },
+            Self::TimedOut { request } => Event::TimedOut { request: *request },
+            Self::Unreachable(n) => Event::Unreachable(*n),
+            Self::Reachable(n) => Event::Reachable(*n),
+            Self::Restarted(n) => Event::Restarted(*n),
+            Self::ChannelPeerRestarted { peer, channel } => Event::ChannelPeerRestarted {
+                peer: *peer,
+                channel: *channel,
+            },
+        }
     }
 }

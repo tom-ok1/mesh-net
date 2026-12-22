@@ -541,8 +541,7 @@ fn response_across_switch(seed: u64, then_notify: bool) -> TestResult<(Option<Ve
     let token = token.ok_or_else(|| format!("seed {seed}: the request never reached node 0"))?;
     let fast = connect_fast(&mut sim, PREFERRED);
     let responded = sim.now();
-    let handle = sim.claim_reply(0, token)?;
-    sim.respond(0, handle, &numbered(9))?;
+    sim.respond(0, token, &numbered(9))?;
     run_until_selected(&mut sim, fast)?
         .ok_or_else(|| format!("seed {seed}: node 0 never sent over the preferred link"))?;
     if then_notify {

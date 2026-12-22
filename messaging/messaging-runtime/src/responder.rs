@@ -1,32 +1,27 @@
 use model::{Messaging, ReplyError, ReplyHandle};
-use std::{
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug)]
-pub struct ReplyLease {
-    _owner: Arc<()>,
+pub struct ReplyLease(model::ResponseScope);
+
+impl Drop for ReplyLease {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
 }
 
 #[derive(Debug)]
 pub struct ReplyScope {
     grants: model::ResponseScope,
-    owner: Weak<()>,
 }
 
 impl ReplyScope {
     #[must_use]
     pub fn open() -> (Self, ReplyLease) {
-        let owner = Arc::new(());
-        (
-            Self {
-                grants: model::ResponseScope::default(),
-                owner: Arc::downgrade(&owner),
-            },
-            ReplyLease { _owner: owner },
-        )
+        let grants = model::ResponseScope::default();
+        let lease = ReplyLease(grants.clone());
+        (Self { grants }, lease)
     }
 
     pub fn close(self, node: &mut dyn Messaging, payload: Vec<u8>) -> Result<(), ReplyError> {
@@ -72,7 +67,7 @@ impl Responses {
             source: claimed,
             channel,
             payload,
-            res: self.responder(node, token, on_drop, None),
+            res: self.responder(node, token, on_drop),
         })
     }
 
@@ -84,16 +79,10 @@ impl Responses {
         scope: &ReplyScope,
     ) -> Result<Responder, ReplyError> {
         handle.attach(&scope.grants)?;
-        Ok(self.responder(node, handle, on_drop, Some(scope.owner.clone())))
+        Ok(self.responder(node, handle, on_drop))
     }
 
-    fn responder(
-        &self,
-        node: &dyn Messaging,
-        handle: ReplyHandle,
-        on_drop: Vec<u8>,
-        owner: Option<Weak<()>>,
-    ) -> Responder {
+    fn responder(&self, node: &dyn Messaging, handle: ReplyHandle, on_drop: Vec<u8>) -> Responder {
         let clock = crate::sys::Clock::start();
         let budget = node.response_remaining(&handle);
         Responder {
@@ -102,7 +91,6 @@ impl Responses {
             tx: self.tx.clone(),
             pending: Some(Response {
                 handle,
-                owner,
                 content: on_drop,
                 ack: None,
             }),
@@ -163,18 +151,13 @@ impl Drop for Responder {
 #[derive(Debug)]
 pub struct Response {
     handle: ReplyHandle,
-    owner: Option<Weak<()>>,
     content: Vec<u8>,
     ack: Option<oneshot::Sender<Result<(), ReplyError>>>,
 }
 
 impl Response {
     pub fn commit(self, node: &mut dyn Messaging) -> Result<(), ReplyError> {
-        let result = if self.owner.is_some_and(|owner| owner.upgrade().is_none()) {
-            Err(ReplyError::Unavailable)
-        } else {
-            node.respond(self.handle, self.content)
-        };
+        let result = node.respond(self.handle, self.content);
         if let Some(ack) = self.ack {
             let _ = ack.send(result);
         }

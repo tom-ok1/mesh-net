@@ -1,11 +1,24 @@
 use crate::ResponseToken;
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Debug, Clone, Default)]
-pub struct ResponseScope(Arc<()>);
+pub struct ResponseScope(Arc<AtomicBool>);
+
+impl ResponseScope {
+    pub fn revoke(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn revoked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug)]
 pub struct ReplyHandle {
@@ -30,6 +43,11 @@ impl ReplyHandle {
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
     }
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.identity.get().is_some_and(ResponseScope::revoked)
+    }
+
     pub fn attach(&mut self, scope: &ResponseScope) -> Result<(), ReplyError> {
         self.identity
             .set(scope.clone())
@@ -54,7 +72,7 @@ impl ReplyGrant {
         )
     }
     #[must_use]
-    pub fn permits(&self, handle: &ReplyHandle) -> bool {
+    pub fn issued(&self, handle: &ReplyHandle) -> bool {
         Arc::ptr_eq(&self.0, &handle.identity)
     }
     #[must_use]

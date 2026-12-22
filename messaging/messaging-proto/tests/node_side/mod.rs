@@ -38,6 +38,7 @@ const UNNAMED: LinkId = LinkId::from_raw(u64::MAX);
 #[derive(Debug)]
 pub struct NodeSide {
     pub core: Core,
+    replies: BTreeMap<ResponseToken, model::ReplyHandle>,
     given: BTreeMap<LinkId, LinkId>,
     named: BTreeMap<LinkId, LinkId>,
 }
@@ -72,6 +73,7 @@ impl NodeSide {
         )?;
         Ok(Self {
             core,
+            replies: BTreeMap::new(),
             given: BTreeMap::new(),
             named: BTreeMap::new(),
         })
@@ -154,7 +156,7 @@ impl NodeSide {
     /// for its owner.
     pub fn poll_output(&mut self) -> Option<Output> {
         let Some(output) = self.core.poll_output() else {
-            return self.core.poll_event().map(Output::Event);
+            return self.poll_event().map(Output::Event);
         };
         Some(match output {
             CoreOutput::Close { link, .. } => Output::Close {
@@ -166,7 +168,21 @@ impl NodeSide {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.core.poll_event()
+        let event = self.core.poll_event(Time::ZERO)?;
+        let snapshot = event.snapshot();
+        if let Event::Request { token, .. } = event {
+            self.replies.insert(token.token(), token);
+        }
+        Some(snapshot)
+    }
+
+    pub fn take_reply(
+        &mut self,
+        token: ResponseToken,
+    ) -> Result<model::ReplyHandle, model::ReplyError> {
+        self.replies
+            .remove(&token)
+            .ok_or(model::ReplyError::Unavailable)
     }
 
     /// Drains the outputs, then lets every link the test brought up take every frame
@@ -224,7 +240,11 @@ impl NodeSide {
         token: ResponseToken,
         payload: Payload,
     ) -> Result<(), model::ReplyError> {
-        let handle = self.core.claim_reply(now, token)?;
+        // A fabricated token still exercises the core's rejection path.
+        let handle = self
+            .replies
+            .remove(&token)
+            .unwrap_or_else(|| model::ReplyGrant::issue(token, u64::MAX).1);
         self.core.respond(now, handle, payload)
     }
 
