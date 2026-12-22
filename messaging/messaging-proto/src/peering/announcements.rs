@@ -147,12 +147,20 @@ impl Pacing {
     }
 }
 
-type HeardOn = BTreeMap<AttachmentId, Heard>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FindingId(u64);
+
+#[derive(Debug)]
+struct Finding {
+    heard: Heard,
+    ids: BTreeMap<Vec<u8>, FindingId>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Known {
-    announced: BTreeMap<NodeId, HeardOn>,
-    found: BTreeMap<NodeId, HeardOn>,
+    announced: BTreeMap<NodeId, BTreeMap<AttachmentId, Heard>>,
+    found: BTreeMap<NodeId, BTreeMap<AttachmentId, Finding>>,
+    findings: u64,
 }
 
 impl Known {
@@ -175,7 +183,64 @@ impl Known {
             .get(&peer)
             .into_iter()
             .flatten()
-            .map(|(attachment, heard)| (*attachment, heard))
+            .map(|(attachment, finding)| (*attachment, &finding.heard))
+    }
+
+    pub(super) fn finding_at(
+        &self,
+        peer: NodeId,
+        attachment: AttachmentId,
+        addr: &[u8],
+    ) -> Option<FindingId> {
+        let finding = self.found.get(&peer)?.get(&attachment)?;
+        finding.ids.get(addr).copied()
+    }
+
+    pub(super) fn findings_of(&self, peer: NodeId) -> impl Iterator<Item = FindingId> {
+        let on = self.found.get(&peer).into_iter().flat_map(BTreeMap::values);
+        on.flat_map(|finding| finding.ids.values().copied())
+    }
+
+    pub(super) fn findings(&self) -> BTreeSet<FindingId> {
+        self.found
+            .keys()
+            .flat_map(|peer| self.findings_of(*peer))
+            .collect()
+    }
+
+    fn hold_finding(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        peer: NodeId,
+        addrs: AddrList,
+    ) -> Found {
+        let on = self.found.entry(peer).or_default();
+        let found = if on.is_empty() {
+            Found::First
+        } else {
+            Found::Again
+        };
+        let mut before = on
+            .remove(&attachment)
+            .map(|finding| finding.ids)
+            .unwrap_or_default();
+        let mut ids = BTreeMap::new();
+        for addr in addrs.as_slice() {
+            let id = before.remove(addr).unwrap_or_else(|| {
+                self.findings += 1;
+                FindingId(self.findings)
+            });
+            ids.insert(addr.clone(), id);
+        }
+        on.insert(
+            attachment,
+            Finding {
+                heard: Heard { addrs, last: now },
+                ids,
+            },
+        );
+        found
     }
 
     pub(super) fn announced_an_address(&self, peer: NodeId) -> bool {
@@ -186,19 +251,15 @@ impl Known {
         self.found(peer).next().is_some()
     }
 
-    pub(super) fn is_found_at(&self, peer: NodeId, attachment: AttachmentId, addr: &[u8]) -> bool {
-        self.found(peer).any(|(on, heard)| {
-            on == attachment && heard.addrs.as_slice().iter().any(|known| known == addr)
-        })
-    }
-
     pub(super) fn latest_attachment(&self, peer: NodeId) -> Option<AttachmentId> {
-        [&self.announced, &self.found]
+        self.announced
+            .get(&peer)
             .into_iter()
-            .filter_map(|by_peer| by_peer.get(&peer))
             .flatten()
-            .min_by_key(|(attachment, heard)| (Reverse(heard.last), **attachment))
-            .map(|(attachment, _)| *attachment)
+            .map(|(attachment, heard)| (*attachment, heard))
+            .chain(self.found(peer))
+            .min_by_key(|(attachment, heard)| (Reverse(heard.last), *attachment))
+            .map(|(attachment, _)| attachment)
     }
 
     fn forget_found(&mut self, peer: NodeId, attachment: AttachmentId) {
@@ -221,8 +282,7 @@ pub(super) enum Accepted {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Found {
     First,
-    OnNewAttachment,
-    AtNewAddrs,
+    Again,
 }
 
 #[derive(Debug)]
@@ -403,30 +463,15 @@ impl Announcements {
         if announced.is_some_and(|on| on.contains_key(&attachment)) {
             return None;
         }
-        let on = self.known.found.entry(peer).or_default();
-        let first = on.is_empty();
-        let Some(held) = on.get_mut(&attachment) else {
-            on.insert(attachment, Heard { addrs, last: now });
-            return Some(if first {
-                Found::First
-            } else {
-                Found::OnNewAttachment
-            });
-        };
-        held.last = now;
-        let before = std::mem::replace(&mut held.addrs, addrs);
-        let anew = held
-            .addrs
-            .as_slice()
-            .iter()
-            .any(|addr| !before.as_slice().contains(addr));
-        anew.then_some(Found::AtNewAddrs)
+        Some(self.known.hold_finding(now, attachment, peer, addrs))
     }
 
     #[must_use]
     pub(super) fn expire_unlinked(&mut self, now: Time, peer: NodeId) -> bool {
-        for heard in self.known.found.get_mut(&peer).into_iter().flatten() {
-            heard.1.last = heard.1.last.max(now);
+        if let Some(on) = self.known.found.get_mut(&peer) {
+            for finding in on.values_mut() {
+                finding.heard.last = finding.heard.last.max(now);
+            }
         }
         match self.known.announced.get_mut(&peer) {
             Some(heard) if heard.is_empty() => {
@@ -479,30 +524,33 @@ impl Announcements {
     #[must_use]
     pub(super) fn expire(&mut self, now: Time, linked: impl Fn(NodeId) -> bool) -> bool {
         let expiry = self.config.expiry_ms;
-        let mut expired = false;
-        for by_peer in [&mut self.known.announced, &mut self.known.found] {
-            let before = by_peer.len();
-            by_peer.retain(|peer, heard| {
-                if linked(*peer) {
-                    return true;
-                }
-                heard.retain(|_, h| now.millis_since(h.last) < expiry);
-                !heard.is_empty()
-            });
-            expired |= by_peer.len() != before;
-        }
-        expired
+        let before = (self.known.announced.len(), self.known.found.len());
+        self.known.announced.retain(|peer, on| {
+            if linked(*peer) {
+                return true;
+            }
+            on.retain(|_, heard| now.millis_since(heard.last) < expiry);
+            !on.is_empty()
+        });
+        self.known.found.retain(|peer, on| {
+            on.retain(|_, finding| linked(*peer) || now.millis_since(finding.heard.last) < expiry);
+            !on.is_empty()
+        });
+        (self.known.announced.len(), self.known.found.len()) != before
     }
 
     pub(super) fn poll_timeout(&self, linked: impl Fn(NodeId) -> bool) -> Option<Time> {
         let announce = (!self.attachments.is_empty()).then_some(self.pacing.next_announce);
-        self.known
-            .announced
-            .iter()
-            .chain(&self.known.found)
-            .filter(|(peer, _)| !linked(**peer))
-            .flat_map(|(_, heard)| heard.values())
-            .map(|h| h.last.plus_millis(self.config.expiry_ms))
+        let announced = self.known.announced.iter();
+        let found = self.known.found.iter();
+        announced
+            .flat_map(|(peer, on)| on.values().map(move |heard| (*peer, heard)))
+            .chain(
+                found
+                    .flat_map(|(peer, on)| on.values().map(move |finding| (*peer, &finding.heard))),
+            )
+            .filter(|(peer, _)| !linked(*peer))
+            .map(|(_, heard)| heard.last.plus_millis(self.config.expiry_ms))
             .chain(self.seen.values().filter_map(|seen| seen.give_back_due))
             .chain(announce)
             .min()

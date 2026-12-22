@@ -1055,3 +1055,102 @@ fn a_found_peer_is_a_candidate_on_the_attachment_it_was_last_found_on() -> TestR
     }
     Ok(())
 }
+
+/// The beacon drops an address and names it again while the node still knows the peer
+/// from another attachment, so nothing else about the peer starts anew.
+#[test]
+fn an_address_dropped_and_found_again_is_dialed_soon_however_it_was_dropped() -> TestResult {
+    let old_and = |more: &str| AddrList::new([b"old".to_vec(), more.as_bytes().to_vec()]);
+    for (me, other, _) in soon_after_the_link() {
+        let peer = id(other);
+        for flaps in [true, false] {
+            let (mut d, _) = backed_off(me, peer)?;
+            d.found(at(70_000), ATTACHMENT2, peer, addrs("elsewhere")?);
+            d.found(at(70_000), ATTACHMENT, peer, old_and("gone")?);
+            let mut last = 0;
+            for ms in (70_000..300_000).step_by(10) {
+                d.handle_timeout(at(ms));
+                while !dials(&drain(&mut d)).is_empty() {
+                    d.dial_failed(at(ms), DialTarget::Peer(peer));
+                    last = ms;
+                }
+                if last > 150_000 {
+                    break;
+                }
+            }
+            if flaps {
+                d.attachment_down(at(last + 10), ATTACHMENT);
+                d.attachment_up(at(last + 20), ATTACHMENT, addrs("me")?);
+            } else {
+                d.found(at(last + 10), ATTACHMENT, peer, addrs("old")?);
+            }
+            d.found(at(last + 30), ATTACHMENT, peer, old_and("gone")?);
+            let next = first_dial(&mut d, (last + 30, last + 90_000)).ok_or("never dialed")?;
+            assert!(
+                next - last <= CONFIG.backoff_min_ms + 40,
+                "waited {} ms, flaps: {flaps}",
+                next - last
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_round_that_failed_at_every_address_backs_off() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.found(
+        Time::ZERO,
+        ATTACHMENT,
+        peer,
+        AddrList::new([b"first".to_vec(), b"second".to_vec()])?,
+    );
+    let mut rounds = Vec::new();
+    for ms in (0..20_000).step_by(10) {
+        d.handle_timeout(at(ms));
+        let mut dialed = 0;
+        while !dials(&drain(&mut d)).is_empty() {
+            dialed += 1;
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+        if dialed > 0 {
+            assert_eq!(dialed, 2, "at {ms}");
+            rounds.push(ms);
+        }
+    }
+    let late = rounds.windows(2).skip(3).map(|two| two[1] - two[0]);
+    let shortest = late.min().ok_or("too few rounds")?;
+    assert!(shortest >= CONFIG.backoff_max_ms / 2, "{rounds:?}");
+    Ok(())
+}
+
+#[test]
+fn the_same_address_on_another_attachment_is_dialed_soon_and_then_backs_off() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let (mut d, last) = backed_off(low, peer)?;
+    d.found(at(last + 10), ATTACHMENT2, peer, addrs("old")?);
+    let next = first_dial(&mut d, (last + 10, last + 90_000)).ok_or("never dialed")?;
+    assert!(
+        next - last <= CONFIG.backoff_min_ms + 20,
+        "waited {}",
+        next - last
+    );
+    let mut made = Vec::new();
+    d.dial_failed(at(next), DialTarget::Peer(peer));
+    for ms in (next..next + 90_000).step_by(10) {
+        while !dials(&drain(&mut d)).is_empty() {
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            made.push(ms);
+        }
+        d.handle_timeout(at(ms));
+    }
+    assert!(!made.is_empty(), "the round did not go on to the other");
+    assert!(
+        made.len() <= 12,
+        "tried on both, it was dialed on: {made:?}"
+    );
+    Ok(())
+}

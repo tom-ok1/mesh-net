@@ -5,7 +5,7 @@ use std::time::Duration;
 use messaging_wire::NodeId;
 use model::{AttachmentId, CandidateSource, CandidateState, PeerCandidate, Preference};
 
-use super::announcements::{Accepted, Found, Heard, Known};
+use super::announcements::{Accepted, FindingId, Found, Heard, Known};
 use super::{Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId};
 use crate::node::{Link, LinkId, Links};
 use crate::rng::SplitMix64;
@@ -36,7 +36,7 @@ pub(super) struct Connections {
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, InFlight>,
-    tried: BTreeSet<(NodeId, AttachmentId, Vec<u8>)>,
+    tried: BTreeSet<FindingId>,
     rng: SplitMix64,
 }
 
@@ -274,8 +274,8 @@ impl Connections {
     }
 
     fn forget_tried(&mut self, known: &Known) {
-        self.tried
-            .retain(|(peer, attachment, addr)| known.is_found_at(*peer, *attachment, addr));
+        let held = known.findings();
+        self.tried.retain(|finding| held.contains(finding));
     }
 
     fn dials_what_it_hears(&self, peer: NodeId, known: &Known) -> bool {
@@ -355,9 +355,7 @@ impl Connections {
         addr: Vec<u8>,
         known: &Known,
     ) -> PeeringOutput {
-        if known.is_found_at(peer, attachment, &addr) {
-            self.tried.insert((peer, attachment, addr.clone()));
-        }
+        self.tried.extend(known.finding_at(peer, attachment, &addr));
         PeeringOutput::Dial(Dial::Peer {
             peer,
             attachment,
@@ -441,13 +439,9 @@ impl Connections {
     }
 
     fn bring_untried_forward(&mut self, now: Time, peer: NodeId, known: &Known) {
-        let untried = known.found(peer).any(|(attachment, heard)| {
-            heard
-                .addrs
-                .as_slice()
-                .iter()
-                .any(|addr| !self.tried.contains(&(peer, attachment, addr.clone())))
-        });
+        let untried = known
+            .findings_of(peer)
+            .any(|finding| !self.tried.contains(&finding));
         if !untried {
             return;
         }
