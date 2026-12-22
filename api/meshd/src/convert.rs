@@ -4,10 +4,10 @@ use std::time::Duration;
 use api_grpc::mesh::admin::v1 as admin;
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure, EntityId,
-    EntityKind, EntityRecord, Error, Fault, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
-    MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError,
-    TaskId, TaskKind, TaskState, TaskView,
+    CandidateSource, CandidateState, Cause, Counters, DialFailure, EntityId, EntityKind,
+    EntityRecord, Error, Fault, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord, MessagingStatus,
+    NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError, TaskId, TaskKind,
+    TaskState, TaskView,
 };
 use tonic::{Code, Status};
 
@@ -326,6 +326,7 @@ pub(crate) fn requested_state(report: &pb::Report) -> Result<TaskState, Status> 
 pub(crate) fn fault(error: Fault) -> Status {
     match error {
         Fault::Missing => Status::not_found("unknown task or entity"),
+        Fault::UnknownAssignee => Status::not_found("no record of the assignee"),
         Fault::Forbidden => Status::permission_denied("foreign task"),
         Fault::InvalidSpec => Status::invalid_argument("task spec cannot be decoded"),
         Fault::KindNotAccepted => {
@@ -347,12 +348,10 @@ pub(crate) fn status(error: &Error) -> Status {
 
 fn code(error: &Error) -> Code {
     match error {
-        Error::Publish(PublishError::InvalidSession | PublishError::OwnedElsewhere(_))
-        | Error::Create(CreateError::KindNotAccepted) => Code::FailedPrecondition,
-        Error::Publish(PublishError::TooLarge) | Error::Create(CreateError::TooLarge) => {
-            Code::InvalidArgument
+        Error::Publish(PublishError::InvalidSession | PublishError::OwnedElsewhere(_)) => {
+            Code::FailedPrecondition
         }
-        Error::Create(CreateError::UnknownAssignee) => Code::NotFound,
+        Error::Publish(PublishError::TooLarge) => Code::InvalidArgument,
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
         Error::Task(f) => fault(*f).code(),
@@ -819,8 +818,8 @@ mod tests {
     #[test]
     fn each_error_of_the_node_has_the_code_the_contract_names() {
         let cases = [
-            (Error::Create(CreateError::UnknownAssignee), Code::NotFound),
             (Error::Task(Fault::Missing), Code::NotFound),
+            (Error::Task(Fault::UnknownAssignee), Code::NotFound),
             (Error::Task(Fault::Forbidden), Code::PermissionDenied),
             (Error::Task(Fault::InvalidSpec), Code::InvalidArgument),
             (Error::Task(Fault::Busy), Code::ResourceExhausted),
@@ -832,10 +831,6 @@ mod tests {
                 Code::FailedPrecondition,
             ),
             (Error::Task(Fault::Invalid), Code::FailedPrecondition),
-            (
-                Error::Create(CreateError::KindNotAccepted),
-                Code::FailedPrecondition,
-            ),
             (Error::Task(Fault::Rejected), Code::FailedPrecondition),
             (
                 Error::Publish(PublishError::OwnedElsewhere(NodeId::from_raw(1))),
@@ -845,7 +840,6 @@ mod tests {
                 Error::Publish(PublishError::TooLarge),
                 Code::InvalidArgument,
             ),
-            (Error::Create(CreateError::TooLarge), Code::InvalidArgument),
             (Error::Task(Fault::TooLarge), Code::InvalidArgument),
             (
                 Error::Subscribe(SubscribeError::TooManyPatterns),

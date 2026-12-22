@@ -1,8 +1,6 @@
 use crate::common::*;
-use coordination_proto::protocol::Response;
-use coordination_proto::{
-    CallId, CreateError, Fault, Output, PublishError, TaskKey, TaskKind, TaskState,
-};
+use coordination_proto::protocol::{Incoming, Response};
+use coordination_proto::{CallId, Fault, Output, PublishError, TaskKey, TaskKind, TaskState};
 use model::{Event, MAX_PAYLOAD_LEN};
 use prost::Message as _;
 fn answer_error(e: &mut coordination_proto::Engine, err: Fault) {
@@ -315,12 +313,14 @@ fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
 #[test]
 fn creation_checks_the_assignee_record() {
     let e = owner().unwrap();
-    let c = request().create(node(1), node(2)).unwrap();
+    let Ok(Incoming::Start(c)) = request().incoming(node(1), node(2)) else {
+        panic!()
+    };
     assert_eq!(e.validate_create(at(1), &c), Ok(()));
     assert_eq!(e.validate_create(at(60_000), &c), Err(Fault::Missing));
     assert_eq!(
         e.resolve_task(at(1), &c.assignee, TaskKind::named("other")),
-        Err(CreateError::KindNotAccepted)
+        Err(Fault::KindNotAccepted)
     );
 }
 
@@ -384,7 +384,7 @@ fn a_task_needs_a_record_of_its_assignee_from_a_subscription() {
     let entity = eid("e").unwrap();
     assert_eq!(
         e.resolve_task(at(0), &entity, KIND),
-        Err(CreateError::UnknownAssignee)
+        Err(Fault::UnknownAssignee)
     );
     let mut o = engine(2);
     o.publish_entity(at(0), new_entity("e", 1000, vec![KIND]).unwrap())
@@ -561,4 +561,25 @@ fn start_response_alone_opens_the_stream() {
         matches!(engine.poll_output(),Some(Output::Answer{call:CallId(1),result:Ok(view)}) if view.state==TaskState::Pending)
     );
     assert_eq!(engine.tasks().len(), 1);
+}
+
+#[test]
+fn a_refused_final_report_names_its_task_and_changes_nothing() -> TestResult {
+    let mut e = active()?;
+    outputs(&mut e);
+    let held = e.tasks();
+    let mut unfinished = update(1, 1);
+    unfinished.op = coordination_proto::protocol::DONE;
+    let dropped = e.counters().statuses_dropped;
+    deliver(&mut e, 2, 2, &unfinished, 100)?;
+    assert_eq!(e.tasks(), held);
+    assert_eq!(e.counters().statuses_dropped, dropped + 1);
+    let out = outputs(&mut e);
+    assert!(out.contains(&Output::StatusDropped {
+        key: key(),
+        src: node(2),
+        reason: "invalid-report"
+    }));
+    assert_eq!(replied(&out), Err(Fault::Invalid));
+    Ok(())
 }

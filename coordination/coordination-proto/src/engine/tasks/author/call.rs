@@ -1,5 +1,5 @@
-use super::{CallId, Effects, Event, FEEDBACK, Fault, Output, TaskState, TaskView, Time, Update};
-use crate::Outcome;
+use super::{CallId, Effects, Event, FEEDBACK, Fault, Output, Report, TaskView, Time};
+use crate::{Outcome, TaskState};
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Transition {
@@ -13,12 +13,12 @@ enum Cancellation {
     Unknown,
     Waiting {
         prior_timeout: bool,
-        completion: Option<Update>,
+        completion: Option<Report>,
     },
     Accepted,
 }
 enum Phase {
-    Starting { total: Time, early: Option<Update> },
+    Starting { total: Time, early: Option<Report> },
     Active { cancel: Cancellation },
 }
 pub(super) struct Call {
@@ -95,7 +95,9 @@ impl Call {
         let prior_timeout = match cancel {
             Cancellation::Idle => false,
             Cancellation::Unknown => true,
-            Cancellation::Waiting { .. } | Cancellation::Accepted => return Err(Fault::Conflict),
+            Cancellation::Waiting { .. } | Cancellation::Accepted => {
+                return Err(Fault::Conflict);
+            }
         };
         *cancel = Cancellation::Waiting {
             prior_timeout,
@@ -132,8 +134,8 @@ impl Call {
         effects.answer(call, decision);
         pending.map_or(Live, |u| self.apply(effects, u))
     }
-    pub(super) fn apply(&mut self, effects: &mut Effects, u: Update) -> Transition {
-        let cancelled = u.state == TaskState::Done(Outcome::Cancelled);
+    pub(super) fn apply(&mut self, effects: &mut Effects, u: Report) -> Transition {
+        let cancelled = u.update.state == TaskState::Done(Outcome::Cancelled);
         let unsolicited = cancelled
             && matches!(
                 self.phase,
@@ -142,7 +144,7 @@ impl Call {
                         cancel: Cancellation::Idle,
                     }
             );
-        if u.sequence <= self.view.revision || unsolicited {
+        if u.update.sequence <= self.view.revision || unsolicited {
             effects.tally.task_drop(FEEDBACK);
             let key = self.view.key();
             effects.outputs.push_back(Output::StatusDropped {
@@ -160,10 +162,9 @@ impl Call {
         }
         match &mut self.phase {
             Phase::Starting { early, .. } => {
-                if early
-                    .as_ref()
-                    .is_some_and(|e| e.state.is_done() || e.sequence >= u.sequence)
-                {
+                if early.as_ref().is_some_and(|e| {
+                    e.update.state.is_done() || e.update.sequence >= u.update.sequence
+                }) {
                     u.reply(effects, Err(Fault::Conflict));
                 } else {
                     *early = Some(u);
@@ -186,11 +187,11 @@ impl Call {
             Phase::Active { .. } => self.commit(effects, u),
         }
     }
-    fn commit(&mut self, effects: &mut Effects, mut u: Update) -> Transition {
-        self.view.cancel_requested |= u.state == TaskState::Done(Outcome::Cancelled);
-        self.view.state = u.state;
-        self.view.revision = u.sequence;
-        self.view.detail = std::mem::take(&mut u.detail);
+    fn commit(&mut self, effects: &mut Effects, mut u: Report) -> Transition {
+        self.view.cancel_requested |= u.update.state == TaskState::Done(Outcome::Cancelled);
+        self.view.state = u.update.state;
+        self.view.revision = u.update.sequence;
+        self.view.detail = std::mem::take(&mut u.update.detail);
         effects.progress(self.id, Ok(self.view.clone()));
         effects.event(Event::TaskChanged(self.view.clone()));
         u.reply(effects, Ok(()));

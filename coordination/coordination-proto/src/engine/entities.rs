@@ -1,6 +1,6 @@
 use super::{
-    Create, CreateError, Effects, EntityId, EntityRecord, Event, Fault, NewEntity, Output,
-    PublishError, SubscribeError, TaskKind, Time, millis,
+    Create, Effects, EntityId, EntityRecord, Event, Fault, NewEntity, Output, PublishError,
+    SubscribeError, TaskKind, Time, millis,
 };
 use crate::diagnostic::{Delivery, Diagnostic, EntityDrop};
 use crate::wire::{Entity, MAX_ACCEPTS};
@@ -31,10 +31,10 @@ impl Entities {
         now: Time,
         id: &EntityId,
         kind: TaskKind,
-    ) -> Result<NodeId, CreateError> {
-        let entity = self.entity(now, id).ok_or(CreateError::UnknownAssignee)?;
+    ) -> Result<NodeId, Fault> {
+        let entity = self.entity(now, id).ok_or(Fault::UnknownAssignee)?;
         if !entity.entity.accepts.contains(&kind) {
-            return Err(CreateError::KindNotAccepted);
+            return Err(Fault::KindNotAccepted);
         }
         Ok(entity.owner)
     }

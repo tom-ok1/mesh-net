@@ -1,4 +1,4 @@
-use coordination_proto::protocol::{CANCEL, DONE, FEEDBACK, RUN, Request, Response};
+use coordination_proto::protocol::{CANCEL, DONE, FEEDBACK, Incoming, RUN, Request, Response};
 use coordination_proto::wire::{DecodeError, Entity, FORMAT_VERSION, TooLarge};
 use coordination_proto::{
     Cause, Create, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
@@ -76,15 +76,15 @@ fn golden_vectors_encode_and_decode() {
     let author = NodeId::from_be_bytes([2; 2]);
     let owner = NodeId::from_be_bytes([3; 2]);
     assert_eq!(
-        decoded.create(author, owner).unwrap(),
-        Create {
+        decoded.incoming(author, owner).unwrap(),
+        Incoming::Start(Create {
             task: TaskId::from_bytes([1; 16]),
             author,
             owner,
             assignee: id("b").unwrap(),
             kind: TaskKind::from_raw(6),
             spec: b"go".to_vec(),
-        }
+        })
     );
     for op in [FEEDBACK, RUN, CANCEL, DONE] {
         let q = Request {
@@ -295,7 +295,7 @@ fn invalid_fields_are_rejected() {
     let (mut run, mut packet) = golden_run();
     run.entity.clear();
     assert_eq!(
-        run.create(NodeId::from_raw(1), NodeId::from_raw(2)),
+        run.incoming(NodeId::from_raw(1), NodeId::from_raw(2)),
         Err(coordination_proto::Fault::Invalid)
     );
     packet[26] = 0xff;
@@ -426,7 +426,7 @@ mod prop {
                 prop_assert_eq!(request.task_id().unwrap(), task);
                 let decoded = Request::decode_packet(&request.encode_packet().unwrap()).unwrap();
                 if op == RUN {
-                    prop_assert_eq!(decoded.create(author, owner).unwrap(), create.clone());
+                    prop_assert_eq!(decoded.clone().incoming(author, owner), Ok(Incoming::Start(create.clone())));
                 }
                 prop_assert_eq!(Request::decode(request.encode_to_vec().as_slice()).unwrap(), decoded.clone());
                 prop_assert_eq!(decoded, request);

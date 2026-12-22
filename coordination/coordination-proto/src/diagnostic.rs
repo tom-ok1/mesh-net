@@ -53,7 +53,7 @@ impl Tally {
         let count = match op {
             crate::protocol::RUN => &mut self.0.creates_dropped,
             crate::protocol::CANCEL => &mut self.0.cancels_dropped,
-            crate::protocol::FEEDBACK => &mut self.0.statuses_dropped,
+            crate::protocol::FEEDBACK | crate::protocol::DONE => &mut self.0.statuses_dropped,
             _ => &mut self.0.answers_dropped,
         };
         *count = count.saturating_add(1);

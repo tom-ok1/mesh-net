@@ -660,7 +660,6 @@ fn error_token(error: &Error) -> String {
     let token = match error {
         Error::Publish(e) => format!("{e:?}"),
         Error::Task(e) => format!("{e:?}"),
-        Error::Create(e) => format!("{e:?}"),
         Error::Subscribe(e) => format!("{e:?}"),
         other => format!("{other:?}"),
     };
@@ -691,9 +690,7 @@ fn a_spec_carries_its_work_and_an_error_is_one_token() {
     assert_eq!(work_of(&bytes), Some(work));
     assert_eq!(work_of(&spec(100, None)), None);
     assert_eq!(
-        error_token(&Error::Create(
-            coordination_node::CreateError::UnknownAssignee
-        )),
+        error_token(&Error::Task(coordination_node::Fault::UnknownAssignee)),
         "unknown-assignee"
     );
     assert_eq!(error_token(&Error::Stopped), "stopped");

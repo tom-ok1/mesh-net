@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use coordination_node::{
-    AgentEvent, Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error,
-    Fault, Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind,
-    TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
+    AgentEvent, Cause, CoordinationHandle, EntityId, EntityKind, EntityType, Error, Fault,
+    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
+    TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
 use messaging_node::{MeshConfig, start_with_static};
@@ -194,7 +194,7 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
             let drain = ma.task_client::<Pump, Drain>(&id).await?;
             assert_eq!(
                 drain.create(LIFETIME, &Drain {}).await.map(|t| t.id()),
-                Err(Error::Create(CreateError::KindNotAccepted)),
+                Err(Error::Task(Fault::KindNotAccepted)),
                 "a declared type with no handler is accepted"
             );
 

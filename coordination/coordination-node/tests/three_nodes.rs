@@ -13,7 +13,7 @@ mod members;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event,
+    CoordinationHandle, Discovery, EntityId, EntityKind, EntityType, Error, Event, Fault,
     NewEntity, Outcome, Pattern, ProtocolConfig, QuicConfig, Seen, StartedOn, Subscription,
     TaskKind, TaskState, TaskType, accepts, decode_body, encode_body,
 };
@@ -196,7 +196,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
             ma.create_task(&pump, Duration::from_secs(30), &Start { litres: 1 })
                 .await
                 .map(|t| t.view.id),
-            Err(Error::Create(CreateError::UnknownAssignee))
+            Err(Error::Task(Fault::UnknownAssignee))
         );
         Ok::<_, Box<dyn std::error::Error>>(())
     };
@@ -256,7 +256,7 @@ async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -
                 ma.create_task(pump, Duration::from_secs(30), &Start { litres: 1 })
                     .await
                     .map(|t| t.view.id)
-                    != Err(Error::Create(CreateError::UnknownAssignee))
+                    != Err(Error::Task(Fault::UnknownAssignee))
             };
             if held {
                 held_after_drop.push(id.as_str().to_owned());

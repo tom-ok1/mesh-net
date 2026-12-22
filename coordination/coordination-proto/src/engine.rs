@@ -130,26 +130,6 @@ impl fmt::Display for SubscribeError {
 impl std::error::Error for SubscribeError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CreateError {
-    UnknownAssignee,
-    KindNotAccepted,
-    TooLarge,
-}
-
-impl fmt::Display for CreateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CreateError::UnknownAssignee => "no record of the assignee",
-            CreateError::KindNotAccepted => "the assignee does not accept this kind",
-            CreateError::TooLarge => "the task is too large",
-        })
-    }
-}
-
-impl std::error::Error for CreateError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentDecision {
     Accept,
     Reject,
@@ -252,9 +232,13 @@ impl Engine {
                 if channel.is_none()
                     && let Some(q) = protocol::Request::decode_packet(&payload)
                 {
-                    self.tasks
-                        .author
-                        .report(&mut self.effects, now, claimed, q, None);
+                    let id = q.task_id().ok();
+                    let (author, effects) = (&mut self.tasks.author, &mut self.effects);
+                    if let Ok(protocol::Incoming::Feedback(update)) = q.incoming(claimed, self.me) {
+                        author.report(effects, now, claimed, update, None);
+                    } else {
+                        author.drop_report(effects, claimed, id);
+                    }
                 } else {
                     self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Notification,
@@ -282,12 +266,12 @@ impl Engine {
         q: protocol::Request,
     ) {
         use protocol::Incoming;
-        let op = q.op;
+        let (op, id) = (q.op, q.task_id().ok());
         let offer = match q.incoming(claimed, self.me) {
             Ok(_) if remaining.is_zero() => Err(Fault::Timeout),
-            Ok(Incoming::Done(q)) => {
+            Ok(Incoming::Done(update)) => {
                 let author = &mut self.tasks.author;
-                author.report(&mut self.effects, now, claimed, q, Some(reply));
+                author.report(&mut self.effects, now, claimed, update, Some(reply));
                 return;
             }
             Ok(Incoming::Start(create)) => self.offer_start(now, create),
@@ -300,6 +284,7 @@ impl Engine {
                     },
                 )
             }),
+            Ok(Incoming::Feedback(_)) => Err(Fault::Invalid),
             Err(fault) => Err(fault),
         };
         match offer {
@@ -310,7 +295,12 @@ impl Engine {
                 remaining,
             }),
             Err(fault) => {
-                self.effects.tally.task_drop(op);
+                if op == protocol::DONE {
+                    let author = &self.tasks.author;
+                    author.drop_report(&mut self.effects, claimed, id);
+                } else {
+                    self.effects.tally.task_drop(op);
+                }
                 self.effects.reply(reply, Err(fault));
             }
         }
@@ -359,12 +349,7 @@ impl Engine {
         }
         self.publish_entity(now, entity)
     }
-    pub fn resolve_task(
-        &self,
-        now: Time,
-        id: &EntityId,
-        kind: TaskKind,
-    ) -> Result<NodeId, CreateError> {
+    pub fn resolve_task(&self, now: Time, id: &EntityId, kind: TaskKind) -> Result<NodeId, Fault> {
         self.entities.resolve_task(now, id, kind)
     }
     pub fn validate_create(&self, now: Time, create: &Create) -> Result<(), Fault> {

@@ -1,20 +1,18 @@
 use super::{
     CallId, Effects, Event, Fault, HOUR, LIMIT, Operation, Output, Request, RequestTag,
-    RequestTrace, TaskKey, TaskState, TaskView, Time, millis,
-    protocol::{CANCEL, DONE, FEEDBACK, RUN},
+    RequestTrace, TaskId, TaskKey, TaskView, Time, millis,
+    protocol::{CANCEL, FEEDBACK, RUN, Update},
 };
 mod call;
 use call::{Call, Transition};
 use model::{NodeId, ReplyHandle};
 use std::{collections::BTreeMap, time::Duration};
 
-struct Update {
-    sequence: u64,
-    state: TaskState,
-    detail: Vec<u8>,
+struct Report {
+    update: Update,
     token: Option<ReplyHandle>,
 }
-impl Update {
+impl Report {
     fn reply(self, effects: &mut Effects, result: Result<(), Fault>) {
         if let Some(token) = self.token {
             effects.reply(token, result);
@@ -205,58 +203,46 @@ impl Author {
         effects: &mut Effects,
         now: Time,
         claimed: NodeId,
-        q: Request,
-        mut token: Option<ReplyHandle>,
+        update: Update,
+        token: Option<ReplyHandle>,
     ) {
         self.expire(effects, now);
-        let task_id = q.task_id();
-        let result = (|| {
-            let key = TaskKey {
-                owner: claimed,
-                id: q.task_id()?,
-            };
-            let state = q.task_state()?;
-            if q.op != if token.is_some() { DONE } else { FEEDBACK }
-                || state == TaskState::Pending
-                || state.is_done() != token.is_some()
-            {
-                return Err(Fault::Invalid);
+        let key = TaskKey {
+            owner: claimed,
+            id: update.id,
+        };
+        let fault = match self.calls.get(&key) {
+            None => Fault::Missing,
+            Some(c) if c.view.assignee != update.entity => Fault::Forbidden,
+            Some(_) => {
+                self.transition(key, |c| c.apply(effects, Report { update, token }));
+                return;
             }
-            let c = self.calls.get(&key).ok_or(Fault::Missing)?;
-            if c.view.assignee.as_str() != q.entity {
-                return Err(Fault::Forbidden);
-            }
-            Ok((
-                key,
-                Update {
-                    sequence: q.sequence,
-                    state,
-                    detail: q.spec,
-                    token: token.take(),
-                },
-            ))
-        })();
-        match result {
-            Ok((key, u)) => self.transition(key, |c| c.apply(effects, u)),
-            Err(err) => {
-                effects.tally.task_drop(FEEDBACK);
-                if let Ok(id) = task_id {
-                    let mut candidates = self.calls.keys().filter(|k| k.id == id);
-                    let (key, reason) = match (candidates.next(), candidates.next()) {
-                        (Some(key), None) if key.owner != claimed => (*key, "not-owner"),
-                        (None, _) => (TaskKey { owner: claimed, id }, "unknown-task"),
-                        _ => (TaskKey { owner: claimed, id }, "invalid-report"),
-                    };
-                    effects.outputs.push_back(Output::StatusDropped {
-                        key,
-                        src: claimed,
-                        reason,
-                    });
-                }
-                if let Some(token) = token {
-                    effects.reply(token, Err(err));
-                }
-            }
+        };
+        self.drop_report(effects, claimed, Some(update.id));
+        if let Some(token) = token {
+            effects.reply(token, Err(fault));
         }
+    }
+
+    pub(in crate::engine) fn drop_report(
+        &self,
+        effects: &mut Effects,
+        claimed: NodeId,
+        id: Option<TaskId>,
+    ) {
+        effects.tally.task_drop(FEEDBACK);
+        let Some(id) = id else { return };
+        let mut candidates = self.calls.keys().filter(|k| k.id == id);
+        let (key, reason) = match (candidates.next(), candidates.next()) {
+            (Some(key), None) if key.owner != claimed => (*key, "not-owner"),
+            (None, _) => (TaskKey { owner: claimed, id }, "unknown-task"),
+            _ => (TaskKey { owner: claimed, id }, "invalid-report"),
+        };
+        effects.outputs.push_back(Output::StatusDropped {
+            key,
+            src: claimed,
+            reason,
+        });
     }
 }

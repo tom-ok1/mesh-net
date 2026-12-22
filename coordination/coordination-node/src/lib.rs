@@ -15,10 +15,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use coordination_proto::{
-    Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind, EntityRecord,
-    EntityType, Event, Fault, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern, PublishError,
-    SubscribeError, TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView, accepts, decode_body,
-    encode_body,
+    Accepts, BodyError, Cause, Counters, EntityId, EntityKind, EntityRecord, EntityType, Event,
+    Fault, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern, PublishError, SubscribeError,
+    TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView, accepts, decode_body, encode_body,
 };
 use coordination_proto::{AgentSessionId, Engine, Output, Report};
 pub use messaging_node::{
@@ -54,7 +53,6 @@ pub enum Error {
     Publish(PublishError),
     Subscribe(SubscribeError),
     Task(Fault),
-    Create(CreateError),
     Body(BodyError),
     AlreadyServed,
     Stopped,
@@ -66,7 +64,6 @@ impl fmt::Display for Error {
             Error::Publish(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
             Error::Body(e) => e.fmt(f),
-            Error::Create(e) => e.fmt(f),
             Error::Task(e) => write!(f, "task request failed: {e:?}"),
             Error::AlreadyServed => f.write_str("this node already serves the entity"),
             Error::Stopped => f.write_str("the coordination node has stopped"),
@@ -374,13 +371,10 @@ impl CoordinationHandle {
                 reply,
             })
             .await?
-            .map_err(Error::Create)?;
+            .map_err(Error::Task)?;
         self.start_stream(owner, None, task, timeout)
             .await
-            .map_err(|e| match e {
-                Fault::TooLarge => Error::Create(CreateError::TooLarge),
-                other => Error::Task(other),
-            })
+            .map_err(Error::Task)
     }
 
     pub async fn tasks(&self) -> Result<Vec<TaskView>, Error> {
@@ -526,7 +520,7 @@ enum Command {
     Resolve {
         assignee: EntityId,
         kind: TaskKind,
-        reply: Reply<Result<NodeId, CreateError>>,
+        reply: Reply<Result<NodeId, Fault>>,
     },
     Start {
         owner: NodeId,

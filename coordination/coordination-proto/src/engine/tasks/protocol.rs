@@ -24,21 +24,27 @@ pub struct Request {
     #[prost(uint64, tag = "8")]
     pub sequence: u64,
 }
-pub(in crate::engine) enum Incoming {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Incoming {
     Start(Create),
     Cancel {
         entity: EntityId,
         kind: TaskKind,
         id: TaskId,
     },
-    Done(Request),
+    Done(Update),
+    Feedback(Update),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub id: TaskId,
+    pub entity: EntityId,
+    pub sequence: u64,
+    pub state: TaskState,
+    pub detail: Vec<u8>,
 }
 impl Request {
-    pub(in crate::engine) fn incoming(
-        self,
-        author: NodeId,
-        owner: NodeId,
-    ) -> Result<Incoming, Fault> {
+    pub fn incoming(self, author: NodeId, owner: NodeId) -> Result<Incoming, Fault> {
         match self.op {
             RUN => Ok(Incoming::Start(Create {
                 task: self.task_id()?,
@@ -53,9 +59,26 @@ impl Request {
                 entity: EntityId::new(self.entity).map_err(|_| Fault::Invalid)?,
                 kind: TaskKind::from_raw(self.kind),
             }),
-            DONE => Ok(Incoming::Done(self)),
+            DONE => match self.update()? {
+                update if update.state.is_done() => Ok(Incoming::Done(update)),
+                _ => Err(Fault::Invalid),
+            },
+            FEEDBACK => match self.update()? {
+                update if update.state == TaskState::Running => Ok(Incoming::Feedback(update)),
+                _ => Err(Fault::Invalid),
+            },
             _ => Err(Fault::Invalid),
         }
+    }
+
+    fn update(self) -> Result<Update, Fault> {
+        Ok(Update {
+            id: self.task_id()?,
+            state: self.task_state()?,
+            entity: EntityId::new(self.entity).map_err(|_| Fault::Invalid)?,
+            sequence: self.sequence,
+            detail: self.spec,
+        })
     }
 
     pub fn task_state(&self) -> Result<TaskState, Fault> {
@@ -67,12 +90,6 @@ impl Request {
             .try_into()
             .map(TaskId::from_bytes)
             .map_err(|_| Fault::Invalid)
-    }
-    pub fn create(&self, author: NodeId, owner: NodeId) -> Result<Create, Fault> {
-        match self.clone().incoming(author, owner)? {
-            Incoming::Start(create) => Ok(create),
-            _ => Err(Fault::Invalid),
-        }
     }
     pub fn encode_packet(&self) -> Result<Vec<u8>, Fault> {
         if self.encoded_len() + PREFIX.len() > model::MAX_PAYLOAD_LEN {
@@ -172,6 +189,7 @@ pub enum Fault {
     TooLarge = 8,
     InvalidSpec = 10,
     KindNotAccepted = 11,
+    UnknownAssignee = 13,
 }
 
 impl std::fmt::Display for Fault {

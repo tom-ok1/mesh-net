@@ -1,4 +1,4 @@
-use coordination_proto::protocol::{CANCEL, Fault, RUN, Request, Response};
+use coordination_proto::protocol::{CANCEL, Fault, Incoming, RUN, Request, Response};
 use prost::Message as _;
 use std::error::Error;
 use std::time::Duration;
@@ -249,12 +249,10 @@ fn a_task_message_names_its_task() {
         entity: "e".into(),
         ..Request::default()
     };
-    assert_eq!(
-        q.create(NodeId::from_raw(1), NodeId::from_raw(2))
-            .unwrap()
-            .task,
-        task
-    );
+    let Ok(Incoming::Start(create)) = q.incoming(NodeId::from_raw(1), NodeId::from_raw(2)) else {
+        panic!("not a start")
+    };
+    assert_eq!(create.task, task);
 }
 
 #[test]
