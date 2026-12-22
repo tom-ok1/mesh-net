@@ -799,7 +799,7 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
+async fn a_start_that_timed_out_warns_inside_its_span_and_closes_it() -> TestResult {
     let (capture, _guard) = Capture::install();
     let air = Air::new();
     let c = start(&air, SC, &[SA], &[])?;

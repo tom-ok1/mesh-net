@@ -28,7 +28,7 @@ fn a_start_is_requested_once_with_the_lifetime_as_deadline() {
 
 /// A route loss alone leaves Start pending. The owner can still refuse it.
 #[test]
-fn a_creation_never_fails_for_an_unreachable_owner_and_stays_pending() {
+fn losing_the_route_does_not_end_a_start_but_its_refusal_does() {
     let mut e = starting().unwrap();
     e.handle_event(at(1), Event::Unreachable(node(2)));
     assert_eq!(e.poll_output(), None);
@@ -447,7 +447,7 @@ fn live_snapshots_advance_with_feedback() {
 }
 
 #[test]
-fn a_restarted_owner_cannot_impersonate_the_accepted_agent() {
+fn a_report_for_another_entity_is_dropped() {
     let mut e = active().unwrap();
     notify(&mut e, 2, &update(2, 1)).unwrap();
     let old = e.tasks();
@@ -459,7 +459,7 @@ fn a_restarted_owner_cannot_impersonate_the_accepted_agent() {
 }
 
 #[test]
-fn cancellation_after_restart_preserves_progress_for_existing_observers() {
+fn a_refused_cancel_keeps_the_progress_of_the_call() {
     let mut e = active().unwrap();
     notify(&mut e, 2, &update(2, 1)).unwrap();
     outputs(&mut e);

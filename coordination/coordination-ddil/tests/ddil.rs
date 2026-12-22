@@ -78,7 +78,7 @@ fn a_partition_that_heals_inside_the_lifetimes_loses_nothing() -> TestResult {
 }
 
 #[test]
-fn a_partition_longer_than_the_grace_period_loses_tasks_and_finds_them_again() -> TestResult {
+fn a_partition_of_two_minutes_meets_every_row_it_exercises() -> TestResult {
     let (report, _) = play_named("partition-120s", 3)?;
     expect(&report, &["L1", "N1", "T4", "T6", "T7"])
 }

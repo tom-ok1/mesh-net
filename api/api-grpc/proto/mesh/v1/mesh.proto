@@ -254,8 +254,7 @@ enum Outcome {
   OUTCOME_OK = 1;
   // It failed; `cause` says why.
   OUTCOME_FAILED = 2;
-  // It stopped because its author asked: before an application took it, or by the
-  // application after the request.
+  // The application stopped it after its author asked.
   OUTCOME_CANCELLED = 3;
 }
 
@@ -265,12 +264,15 @@ enum Cause {
   CAUSE_UNSPECIFIED = 0;
   // The serving application reported failure.
   CAUSE_APPLICATION = 1;
-  // It was still PENDING at its deadline, or reached its owner with no lifetime
-  // left.
+  // The application reports that it ran out of time. A Start or a call that
+  // times out ends with DEADLINE_EXCEEDED instead.
   CAUSE_EXPIRED = 2;
-  // The assignee does not accept its type.
+  // The application reports that it does not take its type. A call of a type the
+  // assignee does not accept waits `wait_ms` for it, then ends with
+  // DEADLINE_EXCEEDED instead.
   CAUSE_KIND_NOT_ACCEPTED = 3;
-  // The server could not decode its spec; nothing ran.
+  // The application reports that it could not decode its spec. A Start refused for
+  // that ends with INVALID_ARGUMENT instead.
   CAUSE_SPEC_UNDECODABLE = 4;
   reserved 5;
 }

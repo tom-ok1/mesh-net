@@ -77,8 +77,13 @@ task ID, author node, state (including the final outcome) and detail.
 Use distinct `request_id` values to correlate replies, reports and publishes
 with their acknowledgements or refusals. A completion acknowledgement
 means the author's daemon received the result. A feedback acknowledgement
-only confirms local submission. If the local node has no route, feedback
-submission fails with unavailable. A completion still uses a retried request.
+only confirms local submission. A completion request ends after 90 seconds.
+The typed Rust server sends it again for up to an hour while the author is in
+reach, 16 at once for each author, and reports a result too large to send as
+failed. Every other client repeats a completion that was refused with
+DEADLINE_EXCEEDED, UNAVAILABLE or RESOURCE_EXHAUSTED. A NOT_FOUND then means the
+call already ended. If the local node has no route, feedback submission fails
+with unavailable.
 
 `wait_ms` bounds discovery, `lifetime_ms` bounds start acceptance (up to
 one hour), and `timeout_ms` bounds the whole call after discovery
@@ -100,9 +105,12 @@ in-memory window. Coordination reserves the maximum encoded decision size
 per incoming request. Request bytes, response bytes and entry counts remain
 bounded across the node. Committing a response frees the request body budget.
 Until the original deadline, the node recognizes a retry by its source and
-request ID and replays the cached response. Saturation can delay other agents
-until a retry. The admin counter `incoming_requests_full` counts copies refused
-at these limits.
+request ID and replays the cached response. A node holds at most 1,024 requests,
+answered ones included, until their deadlines: a Start with a lifetime of one
+hour holds its place for that hour. One author never takes more than the room
+left free, so alone it gets half. A request refused at these limits is retried
+until its own deadline. The admin counter `incoming_requests_full` counts the
+refused copies.
 
 Serve sessions are local. Reopening Serve for the same entity on the same
 owner lets the application report on a live call using the original author
@@ -112,8 +120,10 @@ and prevent conflicting reports. Closing Serve revokes outstanding offers
 and local handles. Reports already sent may still arrive. No work is replayed.
 
 Upgrade peers together for Task RPC v2. Report revisions increase across
-Serve replacements while the owner daemon runs. A daemon restart resets
-its revision counter and deduplication window and loses its live calls.
+Serve replacements, and across a daemon restart as long as the wall clock does
+not go back. A daemon restart resets the deduplication window and loses the live
+calls it authored. An author is not told that an owner restarted or went out of
+reach: the call goes on until a report or its timeout.
 Recovery across daemon restarts is not guaranteed. Reopen Serve, republish
 and reconcile ambiguous results before starting new work.
 

@@ -71,9 +71,9 @@ ones too: clear `target/verify/ddil/` before playing the shares into it. The
 - `unmet`: the row broke. The `.table` of the run says at which node and time;
   open the `.transcript` at that time. Its lines are
   `<ms> <node> <what> key=value…`: `call` (what the application asked and the
-  answer); `task-offered`, `task-changed`, `task-cancel-requested`, `task-lost`
-  and `entity-changed` (what it was told); `status`, `counters`, `task` and
-  `entity` (what it holds, sampled every second); `mark-…` (a fault or a condition
+  answer); `task-offered`, `task-accepted`, `task-reported`, `task-changed`,
+  `task-cancel-requested` and `entity-changed` (what it was told); `status`,
+  `counters`, `task` and `entity` (what it holds, sampled every second); `mark-…` (a fault or a condition
   starting).
 - L2, N2, E5, V1, L7, L8 and N6 are bounds: each has a verdict,
   every instance within the bound of the run's condition, and a measure, the worst
@@ -188,7 +188,7 @@ limited profiles, where that is 0.
 | `nominal` | each node publishes one entity of 200 bytes every second (lifetime 10 s) and subscribes to all; every 10 s a node creates a task of 100 bytes (lifetime 60 s) for another node's entity; the owner's agent takes it, reports three times, ends it | N1, E1, E4, T1, T2, T6, L6 |
 | `light` | the same at a tenth of the rate | the same; L5 on `limited-9k6` |
 | `partition-30s` | nominal; the link n2-n3 is out from 30 s to 60 s; n1 creates a task (lifetime 60 s) for n4's entity into the gap | L1, N9-N11, T4 |
-| `partition-120s` | nominal; n2-n3 is out from 30 s to 150 s, past the 60 s grace; n1 has one task (lifetime 300 s, a report every 10 s) running at n4 across the gap and creates one into it | L1, N9-N11, T4, T7 |
+| `partition-120s` | nominal; n2-n3 is out from 30 s to 150 s; n1 has one task (lifetime 300 s, a report every 10 s) running at n4 across the gap and creates one into it | L1, N9-N11, T4, T7 |
 | `restart` | nominal; n3 stops at 40 s and starts at 60 s while it owns a running task of n1 | N4, N9-N11, T7 |
 | `shared-id` | nominal; n4 also publishes n0's entity id; n1 subscribes to two ids only | D1/E2, E6 |
 

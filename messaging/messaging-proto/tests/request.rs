@@ -513,7 +513,7 @@ fn a_response_to_a_request_of_an_earlier_run_matches_nothing() -> TestResult {
 
 /// Only the first copy reaches the application. Retries replay its committed response.
 #[test]
-fn every_copy_of_a_request_is_handed_over() -> TestResult {
+fn only_the_first_copy_of_a_request_is_handed_over() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
     let id = RequestId::from_raw(7);
@@ -705,7 +705,7 @@ fn a_request_to_itself_is_handed_over_once_and_answered_locally() -> TestResult 
 
 /// A fabricated reply fails before routing, even when the peer is trusted.
 #[test]
-fn respond_without_a_route_fails_no_route() -> TestResult {
+fn a_reply_to_a_request_never_offered_is_unavailable() -> TestResult {
     let mut h = Harness::new(3)?;
     h.connect(1, 1);
     let token = ResponseToken::new(h.id(2), RequestId::from_raw(4), None);

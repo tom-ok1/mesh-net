@@ -413,7 +413,7 @@ fn t2_wants_one_offer_per_task_per_run() -> Checked {
 }
 
 #[test]
-fn t4_wants_a_creation_with_the_owner_unreachable_to_succeed_pending() -> Checked {
+fn t4_wants_a_creation_out_of_reach_to_be_accepted_by_the_agent() -> Checked {
     assert!(unmet(&t4(&transcript(created_unreachable(None))?)));
     let mut accepted = created_unreachable(None);
     accepted.push(task(
@@ -518,7 +518,7 @@ fn away(held: bool) -> Lines {
 }
 
 #[test]
-fn t7_wants_a_task_lost_after_the_grace_period_and_reported_again() -> Checked {
+fn t7_wants_a_call_held_through_an_outage_and_its_later_reports_seen() -> Checked {
     assert_eq!(t7(&transcript(away(true))?), Verdict::Met);
     assert!(unmet(&t7(&transcript(away(false))?)));
     assert_eq!(t7(&transcript(ended(true, true))?), Verdict::NotExercised);
@@ -744,7 +744,7 @@ fn t6_leaves_a_task_whose_owner_was_down_at_its_creation_to_t7() -> Checked {
 }
 
 #[test]
-fn t7_does_not_want_a_task_still_lost_lost_again() -> Checked {
+fn t7_wants_a_call_held_through_every_outage() -> Checked {
     let mut lines = starts(2);
     lines.push(status(500, 0, "n1", "n1"));
     lines.push(create(1_000, 0, 1, 300_000));
@@ -769,7 +769,7 @@ fn t7_does_not_want_a_task_still_lost_lost_again() -> Checked {
 }
 
 #[test]
-fn t7_does_not_want_a_task_still_lost_lost_again_when_its_owner_stops() -> Checked {
+fn t7_wants_a_stopped_owner_to_restore_and_invent_nothing() -> Checked {
     let mut lines = starts(2);
     lines.push(create(1_000, 0, 1, 300_000));
     lines.push("100000 n1 mark-stop".into());

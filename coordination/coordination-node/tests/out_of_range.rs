@@ -164,7 +164,7 @@ const SA: [u8; 32] = [91; 32];
 const SC: [u8; 32] = [93; 32];
 
 #[tokio::test(start_paused = true)]
-async fn a_route_known_before_coordination_starts_never_makes_a_running_task_lost() -> TestResult {
+async fn a_task_keeps_running_over_a_route_known_before_coordination_started() -> TestResult {
     let air = Air::new();
     let mut mesh_c = messaging(&air, SC, &[SA], &[])?;
     let mut mesh_a = messaging(&air, SA, &[SC], &[SC])?;

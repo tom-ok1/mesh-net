@@ -77,7 +77,7 @@ fn the_owner_checks_the_source_and_its_own_record() {
 }
 
 #[test]
-fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed() {
+fn a_start_without_an_agent_is_refused_to_its_sender_and_counted() {
     let mut o = owner().unwrap();
     deliver(&mut o, 3, 1, &request(), 10).unwrap();
     let out = outputs(&mut o);

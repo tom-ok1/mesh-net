@@ -425,7 +425,7 @@ async fn a_result_whose_fields_are_all_default_is_seen_as_the_default_result() -
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult {
+async fn a_result_without_a_body_is_seen_as_the_default_result() -> TestResult {
     on_one_node(86, |m| async move {
         let id = EntityId::new("pump")?;
         let mut server = m.serve_raw(&id, vec![TaskKind::of::<Fill>()]).await?;

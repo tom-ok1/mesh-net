@@ -104,7 +104,7 @@ proptest! {
 
     /// The admission deadline produces one timeout and releases the failed request.
     #[test]
-    fn a_timer_sends_no_notification_and_no_request_but_the_done_of_a_task_it_failed(
+    fn a_timer_ends_a_waiting_start_once_and_sends_nothing(
         ops in proptest::collection::vec((0u8..10, 0u64..20_000), 1..80),
     ) {
         let mut engine = starting().unwrap();

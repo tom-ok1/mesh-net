@@ -328,7 +328,7 @@ impl Model {
     }
 }
 #[test]
-fn an_owner_holds_a_task_that_ended_while_its_create_can_still_arrive() -> Check {
+fn a_recorded_schedule_with_late_copies_heals() -> Check {
     let mut m = Model::new()?;
     for (op, a, b) in [
         (0, 18_515, 0),
