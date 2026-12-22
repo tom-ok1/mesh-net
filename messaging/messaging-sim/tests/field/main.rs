@@ -12,6 +12,7 @@ mod trace;
 mod workload;
 
 use medium::Graph;
+use messaging_proto::Topology;
 use messaging_sim::{Config, PeeringConfig, Sim, SplitMix64};
 use motion::{Mover, Point};
 use proptest::prelude::*;
@@ -105,13 +106,17 @@ fn settle(s: &mut Sim, g: &Graph, traffic: &mut Workload) -> Result<u64> {
     .into())
 }
 
-fn network(c: Case) -> Result<(Sim, usize)> {
+fn network(c: Case, topology: Topology) -> Result<(Sim, usize)> {
     let n = usize::from(c.count) + 1;
     let config = Config {
         fast_contacts: true,
         ..Config::default()
     };
-    let mut s = Sim::with_peering(c.seed, n, config, PeeringConfig::default())?;
+    let peering = PeeringConfig {
+        topology,
+        ..PeeringConfig::default()
+    };
+    let mut s = Sim::with_peering(c.seed, n, config, peering)?;
     let air = s.add_radio(c.seed ^ 0x641a, NonZeroU64::new(c.rate).ok_or("rate")?, 2);
     for i in 0..n {
         s.attach(i, air);
@@ -120,7 +125,11 @@ fn network(c: Case) -> Result<(Sim, usize)> {
 }
 
 fn run(c: Case) -> Result {
-    let (mut s, air) = network(c)?;
+    run_with(c, Topology::Fixed)
+}
+
+fn run_with(c: Case, topology: Topology) -> Result {
+    let (mut s, air) = network(c, topology)?;
     let n = s.len();
     let mut nodes = c.movers();
     let mut graph = Graph::new(n);
@@ -179,7 +188,10 @@ fn run(c: Case) -> Result {
         traffic.advance(&mut s, 50)?;
     }
     let end = s.traffic(air).ok_or("radio")?;
-    let key = format!("field {:?} seed={}", c.pattern, c.seed);
+    let key = format!(
+        "field {:?} topology={topology:?} seed={}",
+        c.pattern, c.seed
+    );
     writeln!(
         std::io::stderr(),
         "{key} count={} side={} speed={} range={} loss_permille={} rate_Bps={} steps={}",
@@ -226,6 +238,16 @@ flight!(hundred_nodes_scan, Scan);
 flight!(hundred_nodes_deploy, Deploy);
 flight!(hundred_nodes_correlated, Correlated);
 flight!(hundred_nodes_failure, Failure);
+
+#[test]
+fn hundred_nodes_groups_part_and_reunite_with_the_adaptive_topology() -> Result {
+    run_with(Case::field(Pattern::Groups, 87), Topology::Adaptive)
+}
+
+#[test]
+fn hundred_nodes_correlated_with_the_adaptive_topology() -> Result {
+    run_with(Case::field(Pattern::Correlated, 87), Topology::Adaptive)
+}
 
 #[test]
 fn two_hundred_nodes_stabilize_after_sparse_roaming() -> Result {

@@ -118,6 +118,12 @@ pub(crate) struct Node {
     overfull: BTreeSet<NodeId>,
 }
 
+pub(crate) struct Surroundings<'a> {
+    pub(crate) links: &'a Links,
+    pub(crate) statements: Vec<&'a LsaBody>,
+    pub(crate) reachable: BTreeSet<NodeId>,
+}
+
 impl Node {
     pub(crate) fn new(
         key: Arc<NodeKey>,
@@ -205,6 +211,23 @@ impl Node {
     #[must_use]
     pub(crate) fn links(&self) -> &Links {
         &self.links
+    }
+
+    pub(crate) fn surroundings(&self) -> Surroundings<'_> {
+        Surroundings {
+            links: &self.links,
+            statements: self.lsdb().collect(),
+            reachable: self
+                .routes
+                .keys()
+                .copied()
+                .filter(|peer| self.next_hop(*peer).is_some())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn offer_release(&mut self, id: LinkId, release: bool) {
+        self.links.offer_release(id, release);
     }
 
     pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
@@ -432,7 +455,7 @@ impl Node {
                 let hello = (lane == Rank::Hello.lane())
                     .then(|| sender.hello.take_owed())
                     .flatten()
-                    .map(|heard| Frame::Hello(Hello { heard }));
+                    .map(Frame::Hello);
                 let frame = hello.or_else(|| {
                     sender
                         .queue
@@ -543,7 +566,7 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
-        let Some(heard) = self.links.hear(link, hello.heard) else {
+        let Some(heard) = self.links.hear(now, link, hello) else {
             return;
         };
         if heard.came_up

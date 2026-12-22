@@ -975,3 +975,24 @@ fn reaching_the_limit_is_announced_soon_even_after_an_early_announcement_at_star
     );
     Ok(())
 }
+
+#[test]
+fn an_adaptive_node_that_first_hears_a_peer_wakes_no_earlier_than_now() -> TestResult {
+    let config = messaging_proto::PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let mut d = started(
+        key(1)?,
+        trusted(&[1, 2])?,
+        config,
+        addrs("here")?,
+        0,
+        0,
+        Time::ZERO,
+    )?;
+    let now = Time::from_millis(50);
+    d.receive(now, ATTACHMENT, &announcement(2, 5, "remote")?);
+    assert!(wakes_at(&d) >= now);
+    Ok(())
+}

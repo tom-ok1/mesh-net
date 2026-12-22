@@ -60,7 +60,17 @@ socket = "/run/meshd/admin.sock"
 # Find neighbours on every interface but loopback, by IPv6 link-local multicast.
 # With false the node links only to `dial` and to whoever dials it.
 enabled = true
-# The most nodes this one keeps a link to, whether or not discovery is enabled.
+# Which neighbours the node links to. "fixed" links to the first max_neighbors.
+# "adaptive" links to everyone while at most 7 nodes are in reach. Among more it
+# dials nodes it has not tried yet first, those without a route before the rest,
+# and gives up a link when both ends agree that short detours remain even if any
+# one node on them fails. It ignores max_neighbors, and interface_preference when
+# it gives up a link: traffic can move from a wire to a detour over radio.
+# Where nodes move, set fast_contacts under [protocol] as well.
+# A node from before this setting rejects the Hellos that offer to give up a
+# link: upgrade every node first.
+topology = "fixed"
+# With "fixed": the most nodes this one keeps a link to, whether or not discovery is enabled.
 # Links beyond it are refused, first come first served; the addresses of `dial`
 # are counted and never refused.
 max_neighbors = 10
