@@ -157,8 +157,6 @@ proptest! {
 const NAMES: [&str; 3] = ["cell", "radio", "wire"];
 const COSTS: [u16; 4] = [1, 7, 10, 1_000];
 
-/// What a node of a random mesh states about one network: whether it is on it, what the
-/// network costs, and of each other node whether it lists it and marks the link.
 #[derive(Debug, Clone)]
 struct Stated {
     is_on: bool,
@@ -177,7 +175,6 @@ fn stated() -> impl Strategy<Value = Stated> {
 
 type Mesh = Vec<Vec<Stated>>;
 
-/// What each node of a mesh states about each network of `NAMES`.
 fn mesh() -> impl Strategy<Value = Mesh> {
     prop::collection::vec(
         prop::collection::vec(stated(), NAMES.len()),
@@ -217,9 +214,6 @@ fn statements(mesh: &Mesh) -> TestResult<BTreeMap<NodeId, LsaBody>> {
         .collect()
 }
 
-/// The rule for the cost of a link, written out over what the two ends state: on each
-/// network both list each other on, the larger cost, five times that when either marks
-/// it; between two nodes the cheapest network counts.
 fn cheapest_links(mesh: &Mesh) -> Costs {
     let mut costs = Costs::new();
     for a in ids() {
@@ -242,8 +236,6 @@ fn cheapest_links(mesh: &Mesh) -> Costs {
     costs
 }
 
-/// Whether a route that follows the next hops of `routes` from each node to each other
-/// ends there, and has the cost the reference says.
 fn follow(
     routes: &BTreeMap<NodeId, BTreeMap<NodeId, NodeId>>,
     links: &Costs,

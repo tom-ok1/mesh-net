@@ -432,7 +432,9 @@ impl Node {
                     joined.contains(&p.dst)
                         || (matches!(attempt, Attempt::Unrouted { .. })
                             && self.reported.contains(&p.dst))
-                        || attempt.via().is_some_and(|peer| !self.links.is_up(peer))
+                        || attempt
+                            .via()
+                            .is_some_and(|peer| !self.links.is_two_way(peer))
                 }
             })
             .map(|(id, _)| *id)

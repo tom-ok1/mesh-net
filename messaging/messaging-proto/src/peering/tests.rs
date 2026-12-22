@@ -4,7 +4,8 @@ use std::sync::Arc;
 use messaging_identity::NodeKey;
 use messaging_testkit::{members, on_default, on_network};
 use messaging_wire::{
-    AddrList, Announce, Cost, Frame, Hello, LsaBody, NetworkTable, NodeId, Subscriptions,
+    AddrList, Announce, Class, Cost, Data, Event, Frame, Hello, LsaBody, NetworkTable, NodeId,
+    Payload, Subscriptions,
 };
 
 use model::{AttachmentId, CandidateState, NetworkName};
@@ -12,7 +13,7 @@ use model::{AttachmentId, CandidateState, NetworkName};
 use super::adaptive::{Adaptive, Candidate, Crowd};
 use super::{DialTarget, LinkKind, PeerOn, Peering, PeeringConfig, PeeringOutput, Topology};
 use crate::config::Config;
-use crate::node::{LinkId, Links, Node, Run, Surroundings};
+use crate::node::{LinkId, Links, Node, Output, Run, Surroundings};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -236,8 +237,6 @@ fn crowd_with(topology: Topology, fixture: Option<u8>) -> TestResult<(Node, Peer
     })
 }
 
-/// Node 1 on each network of `on`, linked there to every other node of the crowd, which
-/// states what `states` says; the link to `fixture` was dialed at a static address.
 fn crowd_on(
     topology: Topology,
     fixture: Option<u8>,
@@ -300,7 +299,6 @@ fn node(members_of: &[u8], config: Config) -> TestResult<Node> {
     )?)
 }
 
-/// The number of the link to `peer` over `attachment`.
 fn link_on(attachment: AttachmentId, peer: u8) -> LinkId {
     LinkId::from_raw(u64::from(attachment.as_raw() - 1) * 100 + u64::from(peer))
 }
@@ -339,61 +337,261 @@ fn review(node: &mut Node, peering: &mut Peering, now: Time) -> (Vec<LinkId>, Ve
         peering.review(now, &node.surroundings());
     }
     let mut offered = Vec::new();
-    let mut closed = Vec::new();
+    let mut retired = Vec::new();
     for output in drain(peering) {
         match output {
             PeeringOutput::OfferRelease { link, release } => {
                 node.offer_release(link, release);
                 offered.extend(release.then_some(link));
             }
-            PeeringOutput::Close { link, .. } => closed.push(link),
-            PeeringOutput::Announce { .. } | PeeringOutput::Dial(_) => {}
+            PeeringOutput::Retire { link } => {
+                node.retire(now, link);
+                retired.push(link);
+            }
+            PeeringOutput::Close { .. }
+            | PeeringOutput::Announce { .. }
+            | PeeringOutput::Dial(_) => {}
         }
     }
-    (offered, closed)
+    (offered, retired)
 }
 
 #[test]
-fn a_redundant_link_closes_only_once_both_ends_offer_it() -> TestResult {
+fn a_redundant_link_retires_only_once_both_ends_offer_it() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
     let mut offers = Vec::new();
     for second in 0..20 {
         let now = Time::from_millis(second * 1_000);
         hears(&mut node, now, false);
-        let (offered, closed) = review(&mut node, &mut peering, now);
+        let (offered, retired) = review(&mut node, &mut peering, now);
         assert!(offered.is_empty() || second >= 10, "offered at {second} s");
-        assert_eq!(closed, [], "closed alone at {second} s");
+        assert_eq!(retired, [], "retired alone at {second} s");
         offers.extend(offered);
     }
     assert!(!offers.is_empty() && offers.len() < usize::from(CROWD) - 1);
 
     let now = Time::from_millis(20_000);
     hears(&mut node, now, true);
-    let (_, closed) = review(&mut node, &mut peering, now);
-    assert_eq!(closed, offers);
+    let (_, retired) = review(&mut node, &mut peering, now);
+    assert_eq!(retired, offers);
     Ok(())
 }
 
 #[test]
-fn an_end_whose_peer_offered_first_closes_without_offering() -> TestResult {
+fn an_end_whose_peer_offered_first_offers_and_retires_at_once() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
-    let mut all_closed = Vec::new();
+    let mut all_retired = Vec::new();
     for second in 0..20 {
         let now = Time::from_millis(second * 1_000);
         hears(&mut node, now, true);
-        let (offered, closed) = review(&mut node, &mut peering, now);
-        assert_eq!(offered, [], "offered at {second} s");
-        all_closed.extend(closed);
+        let (offered, retired) = review(&mut node, &mut peering, now);
+        if !offered.is_empty() {
+            assert_eq!(offered, retired, "at {second} s");
+        }
+        all_retired.extend(offered);
     }
-    assert!(!all_closed.is_empty());
+    assert!(!all_retired.is_empty());
+    Ok(())
+}
+
+fn retired(node: &mut Node, peering: &mut Peering) -> TestResult<(LinkId, NodeId, Time)> {
+    for second in 0..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(node, now, true);
+        if let [link, ..] = review(node, peering, now).1[..] {
+            let peer = node.links().iter().find(|(id, _)| *id == link);
+            let peer = peer.map(|(_, link)| link.peer).ok_or("no such link")?;
+            return Ok((link, peer, now));
+        }
+    }
+    Err("no link retired".into())
+}
+
+fn taken(node: &mut Node, now: Time, link: LinkId) -> TestResult<Vec<Frame>> {
+    let mut frames = Vec::new();
+    while let Some((sending, bytes)) = node.poll_transmit(now, link) {
+        node.sent(sending);
+        frames.push(Frame::decode(&bytes)?);
+    }
+    Ok(frames)
+}
+
+fn is_closed(node: &mut Node, link: LinkId) -> bool {
+    std::iter::from_fn(|| node.poll_output())
+        .any(|output| matches!(output, Output::Close { link: closed, .. } if closed == link))
+}
+
+fn is_a_neighbour(node: &Node, peer: NodeId) -> bool {
+    let up = node.links().up_peers_on(NETWORK).any(|up| up == peer);
+    let own = node.lsdb().find(|body| body.origin == node.node_id());
+    let stated = own.is_some_and(|own| own.networks.neighbors().contains(&peer));
+    assert_eq!(up, stated, "a neighbour and stated as one");
+    up
+}
+
+fn payload(text: &[u8]) -> TestResult<Payload> {
+    Ok(Payload::new(text.to_vec())?)
+}
+
+#[test]
+fn a_retiring_link_closes_once_both_ends_said_that_nothing_follows() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let peers: BTreeMap<LinkId, NodeId> = node.links().iter().map(|(id, l)| (id, l.peer)).collect();
+    let mut found = None;
+    hears(&mut node, Time::ZERO, true);
+    for second in 1..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(&mut node, now, true);
+        for (link, peer) in &peers {
+            taken(&mut node, now, *link)?;
+            node.notify(*peer, None, payload(b"before")?)?;
+        }
+        if let [link, ..] = review(&mut node, &mut peering, now).1[..] {
+            found = Some((link, now));
+            break;
+        }
+    }
+    let (link, now) = found.ok_or("no link retired")?;
+    let peer = peers[&link];
+    node.state_changes(now);
+    assert!(!is_a_neighbour(&node, peer));
+    assert_ne!(node.next_hop(peer), Some(link));
+    node.notify(peer, None, payload(b"after")?)?;
+
+    let said: Vec<Frame> = taken(&mut node, now, link)?;
+    let bodies: Vec<&[u8]> = said
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Data(data) => Some(data.payload.as_bytes()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies, [b"before"]);
+    assert_eq!(said.last(), Some(&Frame::Drained));
+    assert!(!is_closed(&mut node, link));
+
+    let late = Frame::Data(Data {
+        src: peer,
+        dst: node.node_id(),
+        ttl: 5,
+        class: Class::Notification,
+        channel: None,
+        payload: payload(b"late")?,
+    });
+    node.receive(now, link, &late.encode());
+    let handed = std::iter::from_fn(|| node.poll_output())
+        .any(|output| matches!(output, Output::Event(Event::Notification { .. })));
+    assert!(handed, "what arrived on a retiring link was dropped");
+    node.receive(now, link, &Frame::Drained.encode());
+    assert!(is_closed(&mut node, link));
+    Ok(())
+}
+
+#[test]
+fn a_retiring_link_whose_peer_withdraws_is_used_again() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let (link, peer, now) = retired(&mut node, &mut peering)?;
+    node.state_changes(now);
+    taken(&mut node, now, link)?;
+    assert!(!is_a_neighbour(&node, peer));
+
+    hears(&mut node, now, false);
+    let later = now.plus_millis(Config::default().lsa_holddown_ms);
+    node.handle_timeout(later);
+    assert!(is_a_neighbour(&node, peer));
+    node.receive(later, link, &Frame::Drained.encode());
+    assert!(!is_closed(&mut node, link));
+    let frames = taken(&mut node, later, link)?;
+    assert!(!frames.contains(&Frame::Drained), "{frames:?}");
+    Ok(())
+}
+
+#[test]
+fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
+    let mut node = node(&[1, 2, 3, 4], Config::default())?;
+    let mut peering = Peering::new(
+        key(1)?,
+        members(&[1, 2, 3, 4])?,
+        CONFIG,
+        1_000,
+        1,
+        Time::ZERO,
+    )?;
+    for peer in 2..=4 {
+        let link = LinkId::from_raw(u64::from(peer));
+        let on = (ATTACHMENT, NETWORK);
+        take(&mut node, &mut peering, link, peer, on, LinkKind::Accepted)?;
+    }
+    let holddown = Config::default().lsa_holddown_ms;
+    let stated = Time::from_millis(holddown);
+    hears(&mut node, stated, true);
+    node.state_changes(stated);
+    let retiring = LinkId::from_raw(2);
+    node.offer_release(retiring, true);
+    drop(node.link_down(stated, LinkId::from_raw(3)));
+    node.state_changes(stated);
+    node.retire(stated.plus_millis(1), retiring);
+    assert!(is_a_neighbour(&node, id(2)));
+    node.retire(stated.plus_millis(holddown), retiring);
+    node.state_changes(stated.plus_millis(holddown));
+    assert!(!is_a_neighbour(&node, id(2)));
+    Ok(())
+}
+
+#[test]
+fn a_retiring_link_says_that_nothing_follows_again_until_it_closes() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let (link, _, now) = retired(&mut node, &mut peering)?;
+    assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
+    assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
+    let later = now.plus_millis(Config::default().hello_interval_ms);
+    hears(&mut node, later, true);
+    assert_eq!(taken(&mut node, later, link)?.last(), Some(&Frame::Drained));
+    node.receive(later, link, &Frame::Drained.encode());
+    assert!(is_closed(&mut node, link));
+    Ok(())
+}
+
+#[test]
+fn the_higher_id_says_that_nothing_follows_after_the_lower() -> TestResult {
+    for early in [false, true] {
+        higher_id_answers(early)?;
+    }
+    Ok(())
+}
+
+fn higher_id_answers(early: bool) -> TestResult {
+    let mut node = node(&[2, 1], Config::default())?;
+    let links = Links::default();
+    let on = PeerOn {
+        peer: id(1),
+        network: NETWORK,
+    };
+    let link = LinkId::from_raw(1);
+    let mut peering = Peering::new(key(2)?, members(&[1, 2])?, CONFIG, 1_000, 1, Time::ZERO)?;
+    let up = peering
+        .link_up(Time::ZERO, link, on, None, LinkKind::Accepted, &links)
+        .map_err(|refused| format!("{refused:?}"))?;
+    node.link_up(Time::ZERO, link, up);
+    let now = Time::from_millis(2_000);
+    hears(&mut node, now, !early);
+    node.offer_release(link, true);
+    if early {
+        node.receive(now, link, &Frame::Drained.encode());
+        hears(&mut node, now, true);
+        node.retire(now, link);
+    } else {
+        node.retire(now, link);
+        assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
+        node.receive(now, link, &Frame::Drained.encode());
+    }
+    assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
+    assert!(!is_closed(&mut node, link), "the higher id closed");
     Ok(())
 }
 
 const NETWORK: NetworkName = NetworkName::DEFAULT;
 
-/// A node of the crowd without a link that knows of links between all the others but
-/// `apart`, which nothing lists, and reviews them all but dials none; the peer selected
-/// each time, `failed` among them being one whose last dial failed.
 fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
     let bridge = if apart == 2 { 3 } else { 2 };
     let everyone: Vec<u8> = (1..=CROWD).collect();
@@ -472,8 +670,6 @@ fn a_peer_whose_last_dial_failed_is_selected_after_the_others() -> TestResult {
     Ok(())
 }
 
-/// A peer whose dial failed is not passed over for good by one that is heard again after
-/// each failed dial: of the two, the one tried longest ago is selected.
 #[test]
 fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail() -> TestResult {
     let node = node(&[1, 2, 3], Config::default())?;
@@ -511,8 +707,6 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
     Ok(())
 }
 
-/// Every node of the crowd is on the radio and on the wire. On the radio all are linked
-/// to all, on the wire each to node 1 only: the radio is no detour for a wire.
 #[test]
 fn a_link_is_released_for_a_detour_on_its_own_network_only() -> TestResult {
     let [radio, wire] = ["radio", "wire"].map(NetworkName::new);
@@ -602,8 +796,6 @@ fn a_link_dialed_at_a_static_address_is_offered_like_any_other() -> TestResult {
     Ok(())
 }
 
-/// A link to the same peer on another network neither keeps the redundant one nor is
-/// redundant itself.
 #[test]
 fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_network() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;

@@ -27,6 +27,7 @@ const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
 const KIND_PUBLISH: u8 = 5;
 const KIND_LSA_REQUEST: u8 = 6;
+const KIND_DRAINED: u8 = 7;
 
 const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
@@ -42,6 +43,7 @@ pub enum Frame {
     Data(Data),
     Publish(Publish),
     LsaRequest(LsaRequest),
+    Drained,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +372,7 @@ impl Frame {
                 out.push(request.ttl);
                 out
             }
+            Frame::Drained => header(KIND_DRAINED, FRAME_HEADER_LEN),
             Frame::Publish(publish) => {
                 let topic = publish.body.topic.as_bytes();
                 let payload = publish.body.payload.as_bytes();
@@ -452,6 +455,7 @@ impl Frame {
                     ttl,
                 })
             }
+            KIND_DRAINED => Frame::Drained,
             kind => return Err(DecodeError::new(DecodeErrorKind::UnknownKind(kind))),
         };
         r.finish()?;

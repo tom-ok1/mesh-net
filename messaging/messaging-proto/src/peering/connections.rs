@@ -11,7 +11,7 @@ use super::{
     Topology,
 };
 use crate::core::Refused;
-use crate::node::{CloseReason, Link, LinkId, Links, Surroundings};
+use crate::node::{Link, LinkId, Links, Surroundings};
 use crate::rng::SplitMix64;
 use crate::time::Time;
 
@@ -195,13 +195,11 @@ impl Connections {
         let releases = adaptive.review(next, surroundings, &crowds);
         for (id, link) in self.linked(links) {
             let release = releases.contains(&id);
-            if release && link.peer_offers_release() {
-                outputs.push_back(PeeringOutput::Close {
-                    link: id,
-                    reason: CloseReason::Replaced,
-                });
-            } else if link.offers_release() != release {
+            if link.offers_release() != release {
                 outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
+            }
+            if release && link.peer_offers_release() {
+                outputs.push_back(PeeringOutput::Retire { link: id });
             }
         }
         self.adaptive = Some(adaptive);
@@ -765,7 +763,7 @@ impl Connections {
 
     fn neighbours(&self, links: &Links, network: NetworkName) -> BTreeSet<NodeId> {
         self.linked(links)
-            .filter(|(_, link)| link.network == network)
+            .filter(|(_, link)| link.network == network && !link.is_retiring())
             .map(|(_, link)| link.peer)
             .collect()
     }

@@ -146,6 +146,7 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
             Frame::Data(_) => "data",
             Frame::Publish(_) => "publish",
             Frame::LsaRequest(_) => "lsa-request",
+            Frame::Drained => "drained",
         })
         .collect();
     assert_eq!(kinds, ["hello", "lsa", "publish"]);
@@ -1072,6 +1073,7 @@ fn kind(frame: &Frame) -> &'static str {
         Frame::Data(_) => "data",
         Frame::Publish(_) => "publish",
         Frame::LsaRequest(_) => "lsa-request",
+        Frame::Drained => "drained",
     }
 }
 
