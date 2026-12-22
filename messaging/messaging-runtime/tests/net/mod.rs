@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
-    LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    LinkSender, MAX_MESSAGE_LEN, NetworkName, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LaneIndex, PeeringConfig,
-    Run, Time,
+    Config, Core, CoreConfig, Cost, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LaneIndex,
+    PeeringConfig, Run, Time,
 };
 use messaging_wire::{Class, Data, Frame, NodeId, Payload};
 use tokio::sync::{mpsc, watch};
@@ -144,8 +144,22 @@ pub struct Net {
     /// What the transport of every link samples when asked, `None` while it measures
     /// nothing.
     pub sample: Arc<Mutex<Option<LinkSample>>>,
-    /// The preference both ends of every new link have.
-    pub preference: Preference,
+    /// The network both ends of every new link are on.
+    pub network: NetworkName,
+}
+
+/// A network that costs less than the default one.
+#[must_use]
+pub fn cheap() -> NetworkName {
+    NetworkName::new("cheap").unwrap_or(NetworkName::DEFAULT)
+}
+
+/// `addrs` as static addresses of the default network.
+#[must_use]
+pub fn seeds(addrs: impl IntoIterator<Item = usize>) -> Vec<(NetworkName, usize)> {
+    let addrs = addrs.into_iter();
+    let on_default = addrs.map(|addr| (NetworkName::DEFAULT, addr));
+    on_default.collect()
 }
 
 #[derive(Debug)]
@@ -205,11 +219,11 @@ impl Transport for MemTransport {
             return Err(LinkError::new(LinkErrorKind::Untrusted));
         }
         let attachment = net.attachment.map(AttachmentId::from_raw);
-        let preference = net.preference;
+        let network = net.network;
         let remote = Link {
             peer: me,
             attachment,
-            preference,
+            network,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -245,7 +259,7 @@ impl Transport for MemTransport {
         Ok(Link {
             peer,
             attachment,
-            preference,
+            network,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
@@ -425,6 +439,7 @@ impl Nodes {
                 members: self.trusted.clone(),
                 protocol,
                 peering,
+                networks: BTreeMap::from([(cheap(), Cost::new(5)?)]),
                 started_ms,
                 run: Run::from_raw(run),
                 rng_seed: u64::try_from(i)?,

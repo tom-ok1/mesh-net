@@ -55,7 +55,7 @@ impl Default for PeeringConfig {
             backoff_max_ms: 30_000,
             probe_max_ms: 2_000,
             select_hold_ms: 1_000,
-            topology: Topology::Fixed,
+            topology: Topology::Adaptive,
             max_neighbors: 10,
             stable_link_ms: 10_000,
         }

@@ -21,6 +21,16 @@ struct Schedule {
     not_before: Time,
     backoff_ms: u64,
     failed: Option<DialFailure>,
+    tried: Option<Time>,
+}
+
+impl Schedule {
+    fn start_over(&mut self, fresh: Self) {
+        *self = Self {
+            tried: self.tried,
+            ..fresh
+        };
+    }
 }
 
 #[derive(Debug, Default)]
@@ -366,7 +376,7 @@ impl Connections {
             if let Some(schedule) = self.targets.get_mut(&DialTarget::Static(*id))
                 && (itself || schedule.failed == Some(DialFailure::Unreachable))
             {
-                *schedule = fresh;
+                schedule.start_over(fresh);
             }
         }
     }
@@ -380,7 +390,7 @@ impl Connections {
                     && known.announced_an_address(peer)
                     && let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
                 {
-                    *schedule = fresh;
+                    schedule.start_over(fresh);
                 }
             }
             Accepted::GainedAddrs(peer) => {
@@ -456,18 +466,20 @@ impl Connections {
         links: &Links,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let due: Vec<DialTarget> = self
+        let mut due: Vec<(Option<Time>, DialTarget)> = self
             .targets
             .iter()
             .filter(|(_, schedule)| schedule.next_attempt <= now)
-            .map(|(target, _)| *target)
+            .map(|(target, schedule)| (schedule.tried, *target))
             .collect();
-        for target in due {
+        due.sort_unstable();
+        for (_, target) in due {
             if !self.can_dial(target, known, links) {
                 continue;
             }
             let peer = match target {
                 DialTarget::Static(id) => {
+                    self.tried_at(now, target);
                     outputs.push_back(PeeringOutput::Dial(Dial::Static(id)));
                     self.in_flight.insert(target, InFlight::default());
                     continue;
@@ -478,12 +490,19 @@ impl Connections {
             let Some(first) = next.pop_front() else {
                 continue;
             };
+            self.tried_at(now, target);
             let on = Some(first.attachment);
             outputs.push_back(self.dial_peer(peer, first));
             if let Some(adaptive) = &mut self.adaptive {
                 adaptive.dialed(now, peer);
             }
             self.in_flight.insert(target, InFlight { on, next });
+        }
+    }
+
+    fn tried_at(&mut self, now: Time, target: DialTarget) {
+        if let Some(schedule) = self.targets.get_mut(&target) {
+            schedule.tried = Some(now);
         }
     }
 
@@ -525,13 +544,14 @@ impl Connections {
             not_before: Time::ZERO,
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
+            tried: None,
         }
     }
 
     fn reset(&mut self, target: DialTarget, next_attempt: Time) {
         let fresh = self.fresh(next_attempt);
         if let Some(schedule) = self.targets.get_mut(&target) {
-            *schedule = fresh;
+            schedule.start_over(fresh);
         }
     }
 

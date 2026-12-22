@@ -10,7 +10,7 @@ use messaging_wire::NodeId;
 use model::{Pattern, Topic};
 use model_testkit::running::{Running, Source};
 
-use crate::net::{MESH_PROTO, MemTransport, Net, Nodes, TestResult};
+use crate::net::{MESH_PROTO, MemTransport, Net, Nodes, TestResult, seeds};
 
 #[derive(Debug)]
 pub struct Mesh {
@@ -43,10 +43,14 @@ impl Plan {
             .dials
             .iter()
             .filter(|(from, _)| *from == i)
-            .map(|(_, to)| *to)
-            .collect();
-        let (runtime, _) =
-            LinkRuntime::new(core, transport, NoBeacon::default(), dial, self.runtime);
+            .map(|(_, to)| *to);
+        let (runtime, _) = LinkRuntime::new(
+            core,
+            transport,
+            NoBeacon::default(),
+            seeds(dial),
+            self.runtime,
+        );
         Ok(runtime)
     }
 }

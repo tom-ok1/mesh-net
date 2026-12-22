@@ -1,0 +1,638 @@
+//! A node on several networks: that it links on each of them on its own, what it states
+//! about them, which addresses of a statement it dials and for how long, and when it
+//! dials the static addresses, the seeds, of a network.
+
+use std::collections::BTreeMap;
+
+use crate::{
+    ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
+    dialed_at, dials, drain, elsewhere, id, key, link, on, other_network, peering_side,
+    peering_side_with, run, seeds_ascending, two_seeds_low_first,
+};
+use messaging_identity::public_key;
+use messaging_proto::{
+    CandidateSource, CandidateState, Dial, DialTarget, LinkKind, NetworkName, PeeringConfig,
+    Refused, Run, StaticId, Time, Topology,
+};
+use messaging_wire::{
+    AddrList, Announce, Cost, NeighborList, NetworkStatement, NetworkTable, NodeId,
+};
+
+const DEFAULT: NetworkName = NetworkName::DEFAULT;
+const LIFETIME_MS: u32 = 120_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+/// How long the higher id leaves the first dial to the lower.
+const PATIENCE_MS: u64 = CONFIG.select_hold_ms + CONFIG.announce_interval_ms;
+
+fn at(ms: u64) -> Time {
+    Time::from_millis(ms)
+}
+
+/// A table of `networks`, each with the addresses and neighbours beside it.
+fn table(networks: &[(NetworkName, &[&str], &[u8])]) -> TestResult<NetworkTable> {
+    let networks = networks.iter().map(|(name, addrs, neighbors)| {
+        let network = NetworkStatement {
+            cost: Cost::DEFAULT,
+            addrs: AddrList::new(addrs.iter().map(|addr| addr.as_bytes().to_vec()))?,
+            neighbors: NeighborList::new(neighbors.iter().map(|peer| id(*peer)))?,
+        };
+        Ok((*name, network))
+    });
+    Ok(NetworkTable::new(networks.collect::<TestResult<_>>()?)?)
+}
+
+/// Node `me` of `members` on the default network over [`ATTACHMENT`], where it is linked
+/// to `peer`, and on the other over [`ATTACHMENT2`], which carries no announcement.
+fn linked_beside_a_routed_network(
+    me: u8,
+    peer: u8,
+    members: &[u8],
+    config: PeeringConfig,
+) -> TestResult<PeeringSide> {
+    let mut d = peering_side_with(me, members, config)?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(1), id(peer), Some(ATTACHMENT), accepted));
+    d.link_adjacent(Time::ZERO, link(1));
+    drain(&mut d);
+    Ok(d)
+}
+
+fn static_dials(outputs: &[PeeringOutput]) -> Vec<StaticId> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            PeeringOutput::Dial(Dial::Static(id)) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the node states about itself: each network with its addresses and neighbours.
+fn stated(d: &PeeringSide) -> BTreeMap<NetworkName, (Vec<Vec<u8>>, Vec<NodeId>)> {
+    let me = d.core.node_id();
+    d.core
+        .lsdb()
+        .filter(|body| body.origin == me)
+        .flat_map(|body| body.networks.iter())
+        .map(|(name, network)| {
+            let addrs = network.addrs.as_slice().to_vec();
+            (name, (addrs, network.neighbors.as_slice().to_vec()))
+        })
+        .collect()
+}
+
+// One link on each network.
+
+#[test]
+fn a_linked_peer_heard_on_another_network_is_dialed_there_once_and_both_links_stay() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    drain(&mut d);
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(1), peer, Some(ATTACHMENT), accepted));
+    d.link_adjacent(Time::ZERO, link(1));
+    d.receive(at(100), ATTACHMENT2, &announcement(high, 1, "there")?);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(ATTACHMENT2, b"there".to_vec())]
+    );
+    let kind = LinkKind::Dialed(DialTarget::Peer(elsewhere(peer)));
+    assert!(d.link_up(at(200), link(2), peer, Some(ATTACHMENT2), kind));
+    d.link_adjacent(at(200), link(2));
+    for (seq, ms) in (2..).zip((200..60_000).step_by(1_000)) {
+        for attachment in [ATTACHMENT, ATTACHMENT2] {
+            d.receive(at(ms), attachment, &announcement(high, seq, "there")?);
+        }
+        d.handle_timeout(at(ms));
+        for output in drain(&mut d) {
+            assert!(
+                matches!(output, PeeringOutput::Announce { .. }),
+                "{output:?} at {ms} ms"
+            );
+        }
+    }
+    let networks: Vec<_> = stated(&d).into_iter().collect();
+    assert_eq!(
+        networks,
+        [
+            (DEFAULT, (vec![], vec![peer])),
+            (other_network(), (vec![], vec![peer]))
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unlinked_peer_heard_on_two_networks_is_dialed_on_both() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "here")?);
+    d.receive(Time::ZERO, ATTACHMENT2, &announcement(high, 1, "there")?);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [
+            (ATTACHMENT, b"here".to_vec()),
+            (ATTACHMENT2, b"there".to_vec())
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_attachment_that_goes_down_ends_its_links_and_no_others() -> TestResult {
+    let members = seeds_ascending(4);
+    let mut d = peering_side(members[0], &members)?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    let ways = [Some(ATTACHMENT), Some(ATTACHMENT2), None];
+    for (raw, (peer, way)) in (1..).zip(members[1..].iter().zip(ways)) {
+        assert!(d.link_up(Time::ZERO, link(raw), id(*peer), way, LinkKind::Accepted));
+    }
+    drain(&mut d);
+    d.attachment_up(at(10), ATTACHMENT, addrs("moved")?);
+    let ends = |d: &mut PeeringSide| -> Vec<PeeringOutput> {
+        let closes = |output: &PeeringOutput| matches!(output, PeeringOutput::Close { .. });
+        drain(d).into_iter().filter(closes).collect()
+    };
+    assert_eq!(ends(&mut d), [], "an address change ended a link");
+    d.attachment_down(at(20), ATTACHMENT);
+    assert_eq!(ends(&mut d), [PeeringOutput::Close { link: link(1) }]);
+    d.attachment_up_on(at(30), ATTACHMENT2, DEFAULT, addrs("me")?);
+    assert_eq!(ends(&mut d), [PeeringOutput::Close { link: link(2) }]);
+    let left: Vec<_> = d.core.links(at(30)).iter().map(|info| info.peer).collect();
+    assert_eq!(left, [id(members[3])]);
+    Ok(())
+}
+
+/// The transport says which network a link is on. A dial for one network that came up
+/// on another is not the link it was made for, and does not replace the one there.
+#[test]
+fn a_dial_that_comes_up_on_another_network_is_refused_and_backs_off() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(1), peer, Some(ATTACHMENT), accepted));
+    let seed = d.add_static_on(Time::ZERO, other_network());
+    d.receive(Time::ZERO, ATTACHMENT2, &announcement(high, 1, "there")?);
+    let mut made = Vec::new();
+    for ms in (0..20_000).step_by(10) {
+        d.handle_timeout(at(ms));
+        for output in drain(&mut d) {
+            let PeeringOutput::Dial(dial) = output else {
+                assert!(
+                    matches!(output, PeeringOutput::Announce { .. }),
+                    "{output:?}"
+                );
+                continue;
+            };
+            made.push((ms, dial.target()));
+            let key = public_key([high; 32]);
+            let kind = LinkKind::Dialed(dial.target());
+            assert_eq!(
+                d.core.link_up(at(ms), &key, None, DEFAULT, kind),
+                Err(Refused::OtherNetwork { peer })
+            );
+        }
+    }
+    for target in [DialTarget::Static(seed), DialTarget::Peer(elsewhere(peer))] {
+        let of_target = made.iter().filter(|(_, dialed)| *dialed == target).count();
+        assert!((3..=25).contains(&of_target), "{of_target} of {target:?}");
+    }
+    assert_eq!(d.core.links(at(20_000)).len(), 1);
+    Ok(())
+}
+
+// Room is per network.
+
+#[test]
+fn a_node_full_on_one_network_dials_and_admits_on_another() -> TestResult {
+    let seeds = seeds_ascending(4);
+    let ids: Vec<NodeId> = seeds.iter().map(|seed| id(*seed)).collect();
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let mut d = peering_side_with(seeds[0], &seeds, config)?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(1), ids[1], Some(ATTACHMENT), accepted));
+    d.link_adjacent(Time::ZERO, link(1));
+    drain(&mut d);
+    let both = AddrList::new([b"one".to_vec(), b"two".to_vec()])?;
+    let heard = key(seeds[1])?.sign_announce(1, both);
+    d.receive(at(10), ATTACHMENT2, &heard.as_announce().encode());
+    for addr in [b"one", b"two"] {
+        assert_eq!(
+            dialed_at(&drain(&mut d), ids[1]),
+            [(ATTACHMENT2, addr.to_vec())]
+        );
+        d.dial_failed(at(10), DialTarget::Peer(elsewhere(ids[1])));
+    }
+
+    let refused = Err(Refused::NeighbourLimit { peer: ids[2] });
+    assert_eq!(d.offer_on(at(20), ids[2], DEFAULT), refused);
+    assert_eq!(d.offer_on(at(20), ids[2], other_network()), Ok(()));
+    let refused = Err(Refused::NeighbourLimit { peer: ids[3] });
+    assert_eq!(d.offer_on(at(20), ids[3], other_network()), refused);
+    Ok(())
+}
+
+#[test]
+fn a_dial_in_flight_takes_a_slot_on_its_own_network_only() -> TestResult {
+    let seeds = seeds_ascending(4);
+    let ids: Vec<NodeId> = seeds.iter().map(|seed| id(*seed)).collect();
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let mut d = peering_side_with(seeds[0], &seeds, config)?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    drain(&mut d);
+    let mut dialed = Vec::new();
+    for (attachment, seed) in [
+        (ATTACHMENT, 1),
+        (ATTACHMENT, 2),
+        (ATTACHMENT2, 2),
+        (ATTACHMENT2, 3),
+    ] {
+        d.receive(at(10), attachment, &announcement(seeds[seed], 1, "a")?);
+        dialed.push(dialed_at(&drain(&mut d), ids[seed]).len());
+    }
+    assert_eq!(dialed, [1, 0, 1, 0]);
+    Ok(())
+}
+
+/// A dial into silence takes 18 s to fail, as over QUIC, and the peers that do not answer
+/// are heard all along. With one slot on each network, a peer that would answer is
+/// dialed once each of them had its turn, whatever its id.
+#[test]
+fn peers_that_are_heard_and_do_not_answer_leave_the_free_slot_to_the_others_in_turn() -> TestResult
+{
+    const SILENCE_MS: u64 = 18_000;
+    let seeds = seeds_ascending(5);
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        let config = PeeringConfig {
+            topology,
+            max_neighbors: 1,
+            ..CONFIG
+        };
+        let mut d = peering_side_with(seeds[0], &seeds, config)?;
+        d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+        let mut failing: BTreeMap<u64, Vec<DialTarget>> = BTreeMap::new();
+        let mut dialed: BTreeMap<DialTarget, Vec<u64>> = BTreeMap::new();
+        for ms in (0..400_000).step_by(100) {
+            for target in failing.remove(&ms).unwrap_or_default() {
+                d.dial_failed(at(ms), target);
+            }
+            if ms % CONFIG.announce_interval_ms == 0 {
+                for seed in &seeds[1..] {
+                    for attachment in [ATTACHMENT, ATTACHMENT2] {
+                        d.receive(at(ms), attachment, &announcement(*seed, 1 + ms, "a")?);
+                    }
+                }
+            }
+            d.handle_timeout(at(ms));
+            for output in drain(&mut d) {
+                if let PeeringOutput::Dial(dial) = output {
+                    failing
+                        .entry(ms + SILENCE_MS)
+                        .or_default()
+                        .push(dial.target());
+                    dialed.entry(dial.target()).or_default().push(ms);
+                }
+            }
+        }
+        assert_eq!(dialed.len(), 8, "{topology:?}: {dialed:?}");
+        let turn = 4 * (SILENCE_MS + CONFIG.backoff_max_ms);
+        for (target, times) in dialed {
+            let longest = times.windows(2).map(|two| two[1] - two[0]).max();
+            let first = times.first().copied();
+            assert!(
+                first.max(longest) <= Some(turn),
+                "{topology:?} {target:?}: {times:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_announces_that_it_is_full_only_on_the_network_where_it_is() -> TestResult {
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let mut d = peering_side_with(1, &[1, 2], config)?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("there")?);
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(1), id(2), Some(ATTACHMENT), accepted));
+    drain(&mut d);
+    let mut said = BTreeMap::new();
+    for output in run(&mut d, at(10), at(CONFIG.announce_interval_ms), 10) {
+        if let PeeringOutput::Announce { attachment, bytes } = output {
+            said.insert(attachment, Announce::decode(&bytes)?.body.addrs);
+        }
+    }
+    let expected = BTreeMap::from([
+        (ATTACHMENT, AddrList::default()),
+        (ATTACHMENT2, addrs("there")?),
+    ]);
+    assert_eq!(said, expected);
+    Ok(())
+}
+
+// What a node states, and the addresses others state.
+
+#[test]
+fn a_node_states_each_network_it_is_on_with_the_addresses_others_can_dial() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    assert_eq!(stated(&d), BTreeMap::from([(DEFAULT, (vec![], vec![]))]));
+    d.routed_up(at(10), ATTACHMENT2, other_network(), addrs("b")?);
+    let third = messaging_proto::AttachmentId::from_raw(3);
+    let more = AddrList::new([b"c".to_vec(), b"a".to_vec(), b"b".to_vec()])?;
+    d.routed_up(at(20), third, other_network(), more);
+    let all = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+    let both = BTreeMap::from([
+        (DEFAULT, (vec![], vec![])),
+        (other_network(), (all, vec![])),
+    ]);
+    assert_eq!(stated(&d), both);
+    d.core.restart(at(30), 1_000, Run::from_raw(2));
+    d.handle_timeout(at(30));
+    assert_eq!(stated(&d), both, "forgotten at a restart");
+    d.attachment_down(at(40), third);
+    d.attachment_down(at(40), ATTACHMENT2);
+    assert_eq!(stated(&d), BTreeMap::from([(DEFAULT, (vec![], vec![]))]));
+    Ok(())
+}
+
+/// Node `other` states over the link to it, on the default network, an address on the
+/// other: the lower id dials it at once, the higher once the lower had the time to.
+#[test]
+fn a_stated_address_is_dialed_by_the_lower_id_at_once_and_by_the_higher_after_a_wait() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    for (me, other, waits) in [(low, high, 0), (high, low, PATIENCE_MS)] {
+        let mut d = linked_beside_a_routed_network(me, other, &[1, 2], CONFIG)?;
+        let networks = table(&[
+            (DEFAULT, &["here"], &[me]),
+            (other_network(), &["there"], &[]),
+        ])?;
+        d.states(at(10), link(1), (other, 1, LIFETIME_MS), networks)?;
+        let mut dialed = Vec::new();
+        for ms in (10..=10 + PATIENCE_MS).step_by(10) {
+            d.handle_timeout(at(ms));
+            let new = dialed_at(&drain(&mut d), id(other));
+            dialed.extend(new.into_iter().map(|dial| (ms, dial)));
+        }
+        let expected = (10 + waits, (ATTACHMENT2, b"there".to_vec()));
+        assert_eq!(dialed, [expected], "node {me}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stated_address_is_dialed_only_by_a_node_on_that_network_and_once_it_is() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for (me, other, waits) in [(low, high, 0), (high, low, PATIENCE_MS)] {
+        let mut d = peering_side(me, &[1, 2])?;
+        let accepted = LinkKind::Accepted;
+        assert!(d.link_up(Time::ZERO, link(1), id(other), Some(ATTACHMENT), accepted));
+        let networks = table(&[
+            (DEFAULT, &["here"], &[me]),
+            (other_network(), &["there"], &[]),
+        ])?;
+        d.states(at(10), link(1), (other, 1, LIFETIME_MS), networks)?;
+        let early = run(&mut d, at(10), at(20_000), 100);
+        assert_eq!(
+            dials(&early),
+            [],
+            "node {me} dialed on a network it is not on"
+        );
+        d.routed_up(at(20_000), ATTACHMENT2, other_network(), addrs("me")?);
+        let first = (20_000..40_000).step_by(100).find(|ms| {
+            d.handle_timeout(at(*ms));
+            !dials(&drain(&mut d)).is_empty()
+        });
+        assert_eq!(first, Some(20_000 + waits), "node {me}");
+    }
+    Ok(())
+}
+
+/// The only link ends, and with it the statement expires. The node dials the address it
+/// was stated for a day, waiting no longer than the longest backoff between dials.
+#[test]
+fn a_stated_address_is_dialed_for_a_day_after_every_link_was_cut() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for (me, other) in [(low, high), (high, low)] {
+        let mut d = linked_beside_a_routed_network(me, other, &[1, 2], CONFIG)?;
+        let networks = || table(&[(DEFAULT, &["here"], &[me])]);
+        let restated = 50_000;
+        for (seq, ms) in [(1, 10), (2, restated)] {
+            d.states(at(ms), link(1), (other, seq, LIFETIME_MS), networks()?)?;
+        }
+        drain(&mut d);
+        d.link_down(at(60_000), link(1));
+        let mut made = Vec::new();
+        let mut now = at(60_000);
+        while now < at(restated + DAY_MS + 600_000) {
+            for (_, addr) in dials(&drain(&mut d)) {
+                assert_eq!(addr, addrs("here")?);
+                made.push(now.as_millis());
+                d.dial_failed(now, DialTarget::Peer(on(id(other))));
+            }
+            now = now.plus_millis(500);
+            d.handle_timeout(now);
+        }
+        assert!(d.core.lsdb().all(|body| body.origin != id(other)));
+        let longest = made.windows(2).map(|two| two[1] - two[0]).max();
+        assert!(longest <= Some(CONFIG.backoff_max_ms + 500), "{longest:?}");
+        let last = *made.last().ok_or("never dialed")?;
+        let forgotten = restated + DAY_MS;
+        assert!(last < forgotten && last + CONFIG.backoff_max_ms + 500 >= forgotten);
+        assert_eq!(d.known().count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_newer_statement_replaces_the_addresses_of_the_one_before() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = linked_beside_a_routed_network(low, high, &[1, 2], CONFIG)?;
+    let mut now = 0;
+    for (seq, addrs) in (1..).zip([&["old"][..], &["new"], &[]]) {
+        let networks = table(&[(DEFAULT, &[], &[low]), (other_network(), addrs, &[])])?;
+        d.states(at(now), link(1), (high, seq, LIFETIME_MS), networks)?;
+        let until = now + 2 * CONFIG.backoff_max_ms;
+        let mut dialed = Vec::new();
+        while now < until {
+            for (_, addr) in dialed_at(&drain(&mut d), peer) {
+                dialed.push(String::from_utf8(addr)?);
+                d.dial_failed(at(now), DialTarget::Peer(elsewhere(peer)));
+            }
+            now += 10;
+            d.handle_timeout(at(now));
+        }
+        dialed.dedup();
+        assert_eq!(dialed, addrs, "statement {seq}");
+    }
+    Ok(())
+}
+
+/// The peer says the same address in its announcement and its statement.
+#[test]
+fn an_address_both_announced_and_stated_is_dialed_once_a_round() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = linked_beside_a_routed_network(low, high, &[1, 2], CONFIG)?;
+    d.receive(at(10), ATTACHMENT, &announcement(high, 1, "same")?);
+    let networks = table(&[(DEFAULT, &["same", "stated"], &[low])])?;
+    d.states(at(20), link(1), (high, 1, LIFETIME_MS), networks)?;
+    d.link_down(at(30), link(1));
+    let mut round = Vec::new();
+    loop {
+        d.handle_timeout(at(30 + CONFIG.backoff_min_ms));
+        let dialed = dialed_at(&drain(&mut d), peer);
+        if dialed.is_empty() {
+            break;
+        }
+        round.extend(dialed.into_iter().map(|(_, addr)| addr));
+        d.dial_failed(at(30 + CONFIG.backoff_min_ms), DialTarget::Peer(on(peer)));
+    }
+    round.sort();
+    assert_eq!(round, [b"same".to_vec(), b"stated".to_vec()]);
+    Ok(())
+}
+
+// Seeds.
+
+/// The state of the only static address, with whether it has a failure.
+fn seed_state(d: &PeeringSide, now: Time) -> Option<(CandidateState, bool)> {
+    d.core
+        .peering(now)
+        .iter()
+        .find(|candidate| matches!(candidate.source, CandidateSource::Static { .. }))
+        .map(|candidate| (candidate.state, candidate.last_failure.is_some()))
+}
+
+#[test]
+fn a_seed_of_a_network_the_node_is_not_on_is_held_until_it_is() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    let seed = d.add_static_on(Time::ZERO, other_network());
+    let held = run(&mut d, Time::ZERO, at(60_000), 100);
+    assert_eq!(static_dials(&held), []);
+    let state = Some((CandidateState::NotSelected, false));
+    assert_eq!(seed_state(&d, at(60_000)), state);
+    d.routed_up(at(60_000), ATTACHMENT2, other_network(), addrs("me")?);
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    d.dial_failed(at(60_010), DialTarget::Static(seed));
+    d.attachment_down(at(60_020), ATTACHMENT2);
+    let gone = run(&mut d, at(60_020), at(120_000), 100);
+    assert_eq!(static_dials(&gone), [], "dialed on a network the node left");
+    Ok(())
+}
+
+/// Node 1 reached 2 at a seed of the other network, and that link ended. While 3 links
+/// the two there, the seed is held; a way over the default network does not hold it.
+#[test]
+fn a_seed_is_held_while_a_path_on_its_own_network_leads_to_the_node_it_reached() -> TestResult {
+    let mut d = peering_side(1, &[1, 2, 3])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    let seed = d.add_static_on(Time::ZERO, other_network());
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    let there = Some(ATTACHMENT2);
+    let kind = LinkKind::Dialed(DialTarget::Static(seed));
+    assert!(d.link_up(Time::ZERO, link(2), id(2), there, kind));
+    for (raw, way) in [(3, there), (4, Some(ATTACHMENT))] {
+        assert!(d.link_up(Time::ZERO, link(raw), id(3), way, LinkKind::Accepted));
+    }
+    for raw in [2, 3, 4] {
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    let on_both = |peers: &[u8]| table(&[(DEFAULT, &[], peers), (other_network(), &[], peers)]);
+    for (origin, peers) in [(2, [1, 3]), (3, [1, 2])] {
+        d.states(at(10), link(3), (origin, 1, u32::MAX), on_both(&peers)?)?;
+    }
+    let stable = CONFIG.stable_link_ms;
+    assert_eq!(static_dials(&run(&mut d, at(10), at(stable), 100)), []);
+    d.link_down(at(stable), link(2));
+    let held = run(&mut d, at(stable), at(5 * stable), 100);
+    assert_eq!(static_dials(&held), [], "dialed though 3 leads there");
+    let state = Some((CandidateState::NotSelected, false));
+    assert_eq!(seed_state(&d, at(5 * stable)), state);
+
+    let networks = table(&[(DEFAULT, &[], &[1, 2]), (other_network(), &[], &[1])])?;
+    d.states(at(5 * stable), link(3), (3, 2, u32::MAX), networks)?;
+    assert_eq!(
+        static_dials(&drain(&mut d)),
+        [seed],
+        "held by the way over the default network"
+    );
+    Ok(())
+}
+
+/// Every node has the same list of seeds, so one of them is the node itself: its dial
+/// brings up both ends of a link at one core.
+#[test]
+fn a_seed_that_is_the_node_itself_is_not_dialed_again_until_its_attachments_change() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    let seed = d.add_static(Time::ZERO);
+    let own = public_key([1; 32]);
+    let mut now = 0;
+    for change in ["up", "moved", "down", "none"] {
+        assert_eq!(static_dials(&drain(&mut d)), [seed], "before {change}");
+        for kind in [
+            LinkKind::Accepted,
+            LinkKind::Dialed(DialTarget::Static(seed)),
+        ] {
+            let taken = d.core.link_up(at(now), &own, None, DEFAULT, kind);
+            assert_eq!(taken, Err(Refused::Itself));
+        }
+        assert_eq!(d.core.links(at(now)), []);
+        let state = Some((CandidateState::NotSelected, false));
+        assert_eq!(seed_state(&d, at(now)), state);
+        let held = run(&mut d, at(now), at(now + 60_000), 100);
+        assert_eq!(static_dials(&held), [], "before {change}");
+        now += 60_100;
+        match change {
+            "up" => d.routed_up(at(now), ATTACHMENT2, other_network(), addrs("a")?),
+            "moved" => d.routed_up(at(now), ATTACHMENT2, other_network(), addrs("b")?),
+            "down" => d.attachment_down(at(now), ATTACHMENT2),
+            _ => {}
+        }
+    }
+    assert_eq!(static_dials(&drain(&mut d)), []);
+    Ok(())
+}
+
+/// The other end closed a link and its word of that was lost. Its next dial replaces the
+/// dead link at once when it dialed that one too. When this node had dialed the dead
+/// link, as the lower id, the dials of the other end are refused until the dead one
+/// ends, and one after that stays.
+#[test]
+fn a_dead_link_gives_way_to_a_new_one_of_the_peer() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = peering_side(high, &[1, 2])?;
+    let there = Some(ATTACHMENT);
+    assert!(d.link_up(Time::ZERO, link(1), id(low), there, LinkKind::Accepted));
+    assert!(d.link_up(at(10), link(2), id(low), there, LinkKind::Accepted));
+    assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(1) }]);
+
+    let mut d = peering_side(low, &[1, 2])?;
+    let dialed = LinkKind::Dialed(DialTarget::Peer(on(id(high))));
+    assert!(d.link_up(Time::ZERO, link(1), id(high), there, dialed));
+    assert!(d.link_up(at(10), link(2), id(high), there, LinkKind::Accepted));
+    assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(2) }]);
+    d.link_down(at(4_000), link(1));
+    drain(&mut d);
+    assert!(d.link_up(at(4_010), link(3), id(high), there, LinkKind::Accepted));
+    assert_eq!(drain(&mut d), []);
+    Ok(())
+}

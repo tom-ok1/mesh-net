@@ -11,13 +11,12 @@ pub mod segment;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use messaging_link::Preference;
 use messaging_proto::ORDERED;
 use messaging_runtime::Notice;
 use model_testkit::running::Running;
 
 use crate::net::{
-    TestResult, WAIT_MS, attempts, data_begun_on_each, lane_logs_of, link_lane, live_links,
+    TestResult, WAIT_MS, attempts, cheap, data_begun_on_each, lane_logs_of, link_lane, live_links,
 };
 use crate::segment::{Segment, Spec};
 
@@ -104,30 +103,23 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
     Ok(())
 }
 
-/// Node 0, whose beacon reports attachment 2 at a higher preference than attachment
-/// 1, is linked to node 1 over attachment 1 and then hears it on attachment 2: it
-/// dials node 1 there too, the transport hands the new link with that preference,
-/// and what waits for node 1 leaves on it, the link over attachment 1 staying up.
+/// Node 0, whose beacon reports attachment 2 on a cheaper network than attachment 1, is
+/// linked to node 1 over attachment 1 and then hears it on attachment 2: it dials node 1
+/// there too, the transport hands the new link on that network, and what waits for node
+/// 1 leaves on it, the link over attachment 1 staying up.
 #[tokio::test(start_paused = true)]
-async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_carries_its_queue()
--> TestResult {
-    let preferred = Preference::from_raw(5);
+async fn a_peer_heard_on_a_cheaper_network_gets_a_second_link_that_carries_its_queue() -> TestResult
+{
     let segment = Segment::new(2)?;
-    let on = |attachments: Vec<u32>, preferences: BTreeMap<u32, Preference>| Spec {
+    let on = |attachments: Vec<u32>| Spec {
         attachments,
-        preferences,
+        networks: BTreeMap::from([(2, cheap())]),
         interface_poll_ms: 100,
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(Box::new(
-        segment
-            .start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?
-            .0,
-    ));
-    running.start(Box::new(
-        segment.start_with(1, on(vec![1], BTreeMap::new()))?.0,
-    ));
+    running.start(Box::new(segment.start_with(0, on(vec![1, 2]))?.0));
+    running.start(Box::new(segment.start_with(1, on(vec![1]))?.0));
     let peer = segment.nodes.ids[1];
     assert!(
         running
@@ -137,7 +129,7 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
     running.advance(1_000).await?;
     assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 1);
 
-    segment.nodes.net.lock().map_err(|_| "poisoned")?.preference = preferred;
+    segment.nodes.net.lock().map_err(|_| "poisoned")?.network = cheap();
     segment.set_attachment(1, 2, true)?;
     let mut waited = 0;
     while live_links(&segment.nodes.net, 0, 1)? < 2 {

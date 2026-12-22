@@ -673,7 +673,7 @@ impl Announcements {
             }
             seen.give_back_allowed_at = Some(now.plus_millis(self.config.announce_interval_ms));
         }
-        if self.announces() && self.pacing.is_due(now) {
+        if !self.known.attachments.is_empty() && self.pacing.is_due(now) {
             self.announce(is_full, outputs);
             self.pacing.announced(now, &self.config, &mut self.rng);
         }
@@ -701,7 +701,7 @@ impl Announcements {
     }
 
     pub(super) fn poll_timeout(&self, linked: impl Fn(PeerOn) -> bool) -> Option<Time> {
-        let announce = self.announces().then_some(self.pacing.next_announce);
+        let announce = (!self.known.attachments.is_empty()).then_some(self.pacing.next_announce);
         let announced = self
             .known
             .announced
@@ -720,11 +720,6 @@ impl Announcements {
             .chain(self.seen.values().filter_map(|seen| seen.give_back_due))
             .chain(announce)
             .min()
-    }
-
-    fn announces(&self) -> bool {
-        let mut on = self.known.attachments.values();
-        on.any(|on| !on.addrs.as_slice().is_empty())
     }
 
     fn may_check(&mut self, now: Time, key: PerAttachment) -> bool {
@@ -775,9 +770,6 @@ impl Announcements {
             .filter(|network| is_full(*network))
             .collect();
         for (attachment, on) in &self.known.attachments {
-            if on.addrs.as_slice().is_empty() {
-                continue;
-            }
             let seq = self.seq.advance();
             let addrs = if self.announced_full.contains(&on.network) {
                 AddrList::default()
