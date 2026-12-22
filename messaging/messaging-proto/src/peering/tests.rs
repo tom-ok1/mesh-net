@@ -367,6 +367,33 @@ fn a_peer_without_a_route_is_selected_before_the_routed_ones() {
 }
 
 #[test]
+fn a_peer_whose_last_dial_failed_is_selected_after_the_others() {
+    let links = Links::default();
+    for failed in 2..=CROWD {
+        let surroundings = Surroundings {
+            links: &links,
+            statements: Vec::new(),
+            reachable: (2..=CROWD).filter(|p| *p != failed).map(id).collect(),
+        };
+        let candidates = (2..=CROWD).map(|peer| Candidate {
+            peer: id(peer),
+            failed: peer == failed,
+        });
+        let mut adaptive = Adaptive::default();
+        adaptive.review(
+            Time::ZERO,
+            id(1),
+            &surroundings,
+            usize::from(CROWD) - 1,
+            candidates,
+            &[],
+        );
+        assert!(!adaptive.selects(id(failed)), "selected {failed}");
+        assert!((2..=CROWD).any(|peer| adaptive.selects(id(peer))));
+    }
+}
+
+#[test]
 fn a_fixed_node_never_offers_nor_closes_a_link_its_peers_offer() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Fixed)?;
     for second in 0..20 {
