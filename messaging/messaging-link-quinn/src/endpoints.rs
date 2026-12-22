@@ -126,15 +126,11 @@ pub(crate) struct Route {
     pub(crate) to: SocketAddr,
 }
 
-enum Mode {
-    One(Endpoint),
-    ForEachAttachment(Box<dyn Host>),
-}
-
 pub(crate) struct Endpoints {
     listen: SocketAddr,
     links: Links,
-    mode: Mode,
+    host: Box<dyn Host>,
+    only: Option<Endpoint>,
     state: Mutex<State>,
     opened: Notify,
 }
@@ -181,7 +177,12 @@ impl fmt::Debug for Endpoints {
 }
 
 impl Endpoints {
-    pub(crate) fn one(listen: SocketAddr, links: Links, socket: UdpSocket) -> io::Result<Self> {
+    pub(crate) fn one(
+        listen: SocketAddr,
+        links: Links,
+        host: Box<dyn Host>,
+        socket: UdpSocket,
+    ) -> io::Result<Self> {
         let endpoint = endpoint(&links, socket)?;
         let fresh = vec![Listener {
             endpoint: endpoint.clone(),
@@ -190,7 +191,8 @@ impl Endpoints {
         Ok(Self {
             listen,
             links,
-            mode: Mode::One(endpoint),
+            host,
+            only: Some(endpoint),
             state: Mutex::new(State {
                 fresh,
                 ..State::default()
@@ -207,7 +209,8 @@ impl Endpoints {
         Self {
             listen,
             links,
-            mode: Mode::ForEachAttachment(host),
+            host,
+            only: None,
             state: Mutex::new(State::default()),
             opened: Notify::new(),
         }
@@ -218,9 +221,9 @@ impl Endpoints {
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        match &self.mode {
-            Mode::One(endpoint) => endpoint.local_addr(),
-            Mode::ForEachAttachment(_) => Ok(self.listen),
+        match &self.only {
+            Some(endpoint) => endpoint.local_addr(),
+            None => Ok(self.listen),
         }
     }
 
@@ -237,10 +240,7 @@ impl Endpoints {
     }
 
     pub(crate) fn interfaces(&self) -> io::Result<Vec<Interface>> {
-        match &self.mode {
-            Mode::One(_) => interfaces::of_this_host(),
-            Mode::ForEachAttachment(host) => host.interfaces(),
-        }
+        self.host.interfaces()
     }
 
     pub(crate) fn open(
@@ -249,14 +249,10 @@ impl Endpoints {
         on: &Attachment,
         problems: &mut Vec<String>,
     ) -> Vec<SocketAddr> {
-        let host = match &self.mode {
-            Mode::One(endpoint) => {
-                let port = endpoint.local_addr().map_or(0, |local| local.port());
-                let listen = SocketAddr::new(self.listen.ip(), port);
-                return addresses(on, listen);
-            }
-            Mode::ForEachAttachment(host) => host,
-        };
+        if let Some(endpoint) = &self.only {
+            let listening = endpoint.local_addr().unwrap_or(self.listen);
+            return addresses(on, listening);
+        }
         let mut state = self.state();
         let State { on: opened, fresh } = &mut *state;
         let opened = opened.entry(id).or_insert_with(|| Opened {
@@ -265,7 +261,7 @@ impl Endpoints {
             bound: BTreeMap::new(),
         });
         opened.held.clone_from(&on.interface.addresses);
-        let wanted = host.binds(on, self.listen);
+        let wanted = self.host.binds(on, self.listen);
         opened.bound.retain(|bind, (_, endpoint)| {
             let kept = wanted.contains(bind);
             if !kept {
@@ -277,7 +273,8 @@ impl Endpoints {
             if opened.bound.contains_key(&bind) {
                 continue;
             }
-            let listening = host
+            let listening = self
+                .host
                 .bind(on, bind)
                 .and_then(|socket| endpoint(&self.links, socket))
                 .and_then(|endpoint| Ok((endpoint.local_addr()?, endpoint)));
@@ -314,7 +311,7 @@ impl Endpoints {
 
     pub(crate) fn routes(&self, addr: &QuicAddr) -> Vec<Route> {
         let QuicAddr { over, addr } = *addr;
-        if let Mode::One(endpoint) = &self.mode {
+        if let Some(endpoint) = &self.only {
             let to = match over {
                 Over::Attachment(id) => scoped(addr, id.as_raw()),
                 Over::Network(NetworkName::DEFAULT) => addr,

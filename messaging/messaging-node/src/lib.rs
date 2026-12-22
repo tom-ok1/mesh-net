@@ -1,4 +1,3 @@
-mod attached;
 mod networks;
 
 use std::collections::BTreeMap;
@@ -7,13 +6,11 @@ use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_link::{Beacon, Transport};
+use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Core, CoreConfig, Run, Time};
 use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
-
-use attached::Attached as AlwaysAttached;
 
 pub use messaging_identity::{Issuer, public_key};
 pub use messaging_link::{
@@ -178,7 +175,7 @@ pub fn start_with_static<R: RawTransport>(
     dial: Vec<R::Addr>,
     raw: R,
 ) -> Result<Started, StartError> {
-    start_with(config, dial, raw, AlwaysAttached::new())
+    start_with(config, dial, raw, NoBeacon::default())
 }
 
 fn membership(config: &MeshConfig) -> Result<Membership, StartError> {

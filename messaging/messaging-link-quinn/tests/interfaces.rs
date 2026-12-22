@@ -305,8 +305,15 @@ fn a_range_that_is_none_is_refused_and_one_with_host_bits_says_what_was_meant() 
 #[test]
 fn a_list_of_networks_that_cannot_be_told_apart_is_refused_with_the_reason() -> TestResult {
     let every_address = "[::]:7300".parse()?;
+    let many = |count: u16| -> TestResult<Vec<Network>> {
+        (0..count)
+            .map(|i| network(&format!("n{i}"), &[&format!("eth{i}")], &[]))
+            .collect()
+    };
+    validate_networks(&many(16)?, every_address)?;
     for (networks, needles) in [
         (vec![], &["empty"][..]),
+        (many(17)?, &["17 networks", "at most 16"]),
         (
             vec![
                 network("radio", &["wlan0"], &[])?,

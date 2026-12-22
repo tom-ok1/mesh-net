@@ -155,7 +155,7 @@ impl QuinnTransport {
         config: &QuinnConfig,
     ) -> Result<Self, SetupError> {
         let links = Links::new(seed, members, config)?;
-        Self::one_endpoint(addr, links).map(Self::over)
+        Self::one_endpoint(addr, links, Box::new(ThisHost)).map(Self::over)
     }
 
     pub fn attached(
@@ -172,7 +172,7 @@ impl QuinnTransport {
                 if let Discovery::LinkLocal { port } = discovery {
                     beacon::needs_ipv6(*port)?;
                 }
-                Self::one_endpoint(listen, links)?
+                Self::one_endpoint(listen, links, Box::new(host))?
             }
             Coverage::Networks(networks) => {
                 validate_networks(networks, listen).map_err(SetupError::new)?;
@@ -187,14 +187,18 @@ impl QuinnTransport {
         Ok((Self::over(endpoints), attachments))
     }
 
-    fn one_endpoint(addr: SocketAddr, links: Links) -> Result<Arc<Endpoints>, SetupError> {
+    fn one_endpoint(
+        addr: SocketAddr,
+        links: Links,
+        host: Box<dyn Host>,
+    ) -> Result<Arc<Endpoints>, SetupError> {
         let socket = endpoints::udp_socket(addr, None).map_err(|error| match addr {
             SocketAddr::V6(v6) => {
                 SetupError::ipv6_socket(&error, v6.ip().is_unspecified(), LISTEN_WITHOUT_IPV6)
             }
             SocketAddr::V4(_) => SetupError::new(error),
         })?;
-        Endpoints::one(addr, links, socket)
+        Endpoints::one(addr, links, host, socket)
             .map(Arc::new)
             .map_err(SetupError::new)
     }

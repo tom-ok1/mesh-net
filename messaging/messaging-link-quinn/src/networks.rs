@@ -11,6 +11,8 @@ use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, NetworkName};
 use crate::beacon::DEFAULT_PORT;
 use crate::interfaces::{AddressRange, InterfacePattern};
 
+const MOST_NETWORKS: usize = 16;
+
 type BoxError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +157,12 @@ pub fn validate_networks(networks: &[Network], listen: SocketAddr) -> Result<(),
     }
     if networks.is_empty() {
         return Err(NetworksError::new("the list of networks is empty"));
+    }
+    if networks.len() > MOST_NETWORKS {
+        return Err(NetworksError::new(format_args!(
+            "{} networks are listed, and a mesh has at most {MOST_NETWORKS}",
+            networks.len()
+        )));
     }
     let mut names = BTreeSet::new();
     for (place, network) in networks.iter().enumerate() {
