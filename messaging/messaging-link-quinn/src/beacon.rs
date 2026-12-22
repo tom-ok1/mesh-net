@@ -1,19 +1,16 @@
-use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NetworkName};
+use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
 
+use crate::SetupError;
 use crate::interfaces;
-use crate::{SetupError, TARGET};
 
 pub const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x114);
 
@@ -24,81 +21,51 @@ const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
 const RECV_BUFFER: usize = 2_048;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InterfaceSelection {
-    All,
-    Named(Vec<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BeaconConfig {
-    pub interfaces: InterfaceSelection,
-    pub port: u16,
-    pub quic_port: u16,
-}
-
-impl BeaconConfig {
-    #[must_use]
-    pub fn new(quic_port: u16) -> Self {
-        Self {
-            interfaces: InterfaceSelection::All,
-            port: DEFAULT_PORT,
-            quic_port,
-        }
-    }
-}
-
 pub struct LinkLocalBeacon {
+    interface: AttachmentId,
+    port: u16,
     receiver: UdpSocket,
-    config: BeaconConfig,
-    state: Mutex<State>,
-    wake: Notify,
-}
-
-#[derive(Default)]
-struct State {
-    joined: BTreeMap<u32, Joined>,
-    events: VecDeque<BeaconEvent>,
-}
-
-struct Joined {
-    link_local: Ipv6Addr,
-    sender: Arc<UdpSocket>,
+    sender: UdpSocket,
 }
 
 impl fmt::Debug for LinkLocalBeacon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkLocalBeacon")
-            .field("config", &self.config)
+            .field("interface", &self.interface)
+            .field("port", &self.port)
             .finish_non_exhaustive()
     }
 }
 
 impl LinkLocalBeacon {
-    pub fn bind(config: BeaconConfig) -> Result<Self, SetupError> {
-        let socket = receiver_socket(config.port)
-            .map_err(|error| SetupError::ipv6_socket(&error, true, DISCOVER_WITHOUT_IPV6))?;
+    pub fn bind(interface: AttachmentId, port: u16) -> Result<Self, SetupError> {
+        let index = interface.as_raw();
+        let receiver = receiver_socket(port)?;
+        receiver.join_multicast_v6(&GROUP, index).map_err(|error| {
+            SetupError::new(format_args!(
+                "cannot join the multicast group {GROUP} on interface {index}: {error}"
+            ))
+        })?;
         Ok(Self {
-            receiver: UdpSocket::from_std(socket.into()).map_err(SetupError::new)?,
-            config,
-            state: Mutex::new(State::default()),
-            wake: Notify::new(),
+            interface,
+            port,
+            receiver,
+            sender: sender_socket(index).map_err(SetupError::new)?,
         })
-    }
-
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn announced(&self, link_local: Ipv6Addr) -> Vec<Vec<u8>> {
-        vec![encode_addr(SocketAddr::from((
-            link_local,
-            self.config.quic_port,
-        )))]
     }
 }
 
-fn receiver_socket(port: u16) -> io::Result<Socket> {
+pub(crate) fn needs_ipv6(port: u16) -> Result<(), SetupError> {
+    receiver_socket(port).map(drop)
+}
+
+fn receiver_socket(port: u16) -> Result<UdpSocket, SetupError> {
+    let socket = open_receiver(port)
+        .map_err(|error| SetupError::ipv6_socket(&error, true, DISCOVER_WITHOUT_IPV6))?;
+    UdpSocket::from_std(socket.into()).map_err(SetupError::new)
+}
+
+fn open_receiver(port: u16) -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_only_v6(true)?;
     socket.set_reuse_address(true)?;
@@ -148,94 +115,23 @@ fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> Lin
 impl Beacon for LinkLocalBeacon {
     type Addr = SocketAddr;
 
-    fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
-        match decode_addr(bytes)? {
-            SocketAddr::V4(_) => None,
-            SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() => Some(SocketAddr::V6(
-                SocketAddrV6::new(*addr.ip(), addr.port(), 0, attachment.as_raw()),
-            )),
-            addr @ SocketAddr::V6(_) => Some(addr),
-        }
+    fn decode_addr(&self, _attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        decode_addr(bytes)
     }
 
     async fn send(&self, attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
-        let index = attachment.as_raw();
-        let sender = self
-            .state()
-            .joined
-            .get(&index)
-            .map(|joined| Arc::clone(&joined.sender));
-        let Some(sender) = sender else {
+        if attachment != self.interface {
             return Ok(());
-        };
-        sender
-            .send_to(
-                &datagram,
-                SocketAddrV6::new(GROUP, self.config.port, 0, index),
-            )
+        }
+        let group = SocketAddrV6::new(GROUP, self.port, 0, self.interface.as_raw());
+        self.sender
+            .send_to(&datagram, group)
             .await
             .map(drop)
             .map_err(transport_error)
     }
 
     async fn rescan(&self) -> Result<(), LinkError> {
-        let usable = interfaces::usable(&self.config.interfaces).map_err(transport_error)?;
-        let mut state = self.state();
-        let gone: Vec<u32> = state
-            .joined
-            .keys()
-            .filter(|index| !usable.contains_key(index))
-            .copied()
-            .collect();
-        for index in gone {
-            state.joined.remove(&index);
-            let _left = self.receiver.leave_multicast_v6(&GROUP, index);
-            state.events.push_back(BeaconEvent::AttachmentDown {
-                attachment: AttachmentId::from_raw(index),
-            });
-        }
-        for (index, link_local) in usable {
-            let changed = match state.joined.get_mut(&index) {
-                Some(joined) if joined.link_local == link_local => false,
-                Some(joined) => {
-                    joined.link_local = link_local;
-                    true
-                }
-                None => {
-                    if let Err(error) = self.receiver.join_multicast_v6(&GROUP, index) {
-                        tracing::warn!(
-                            target: TARGET,
-                            interface = index,
-                            %error,
-                            "beacon cannot join the multicast group"
-                        );
-                        continue;
-                    }
-                    let Ok(sender) = sender_socket(index) else {
-                        let _left = self.receiver.leave_multicast_v6(&GROUP, index);
-                        continue;
-                    };
-                    state.joined.insert(
-                        index,
-                        Joined {
-                            link_local,
-                            sender: Arc::new(sender),
-                        },
-                    );
-                    true
-                }
-            };
-            if changed {
-                state.events.push_back(BeaconEvent::AttachmentUp {
-                    attachment: AttachmentId::from_raw(index),
-                    addrs: self.announced(link_local),
-                    network: NetworkName::DEFAULT,
-                    routable: Vec::new(),
-                });
-            }
-        }
-        drop(state);
-        self.wake.notify_one();
         Ok(())
     }
 
@@ -243,25 +139,19 @@ impl Beacon for LinkLocalBeacon {
         let fd = self.receiver.as_raw_fd();
         let mut buffer = vec![0u8; RECV_BUFFER];
         loop {
-            let next = self.state().events.pop_front();
-            if let Some(event) = next {
-                return Ok(event);
-            }
-            tokio::select! {
-                () = self.wake.notified() => {}
-                received = self.receiver.async_io(Interest::READABLE, || receive_one(fd, &mut buffer)) => {
-                    let Some((index, len)) = received.map_err(transport_error)? else {
-                        continue;
-                    };
-                    let mut state = self.state();
-                    if state.joined.contains_key(&index) {
-                        let bytes = buffer.get(..len).unwrap_or_default().to_vec();
-                        state.events.push_back(BeaconEvent::Datagram {
-                            attachment: AttachmentId::from_raw(index),
-                            bytes,
-                        });
-                    }
-                }
+            let received = self
+                .receiver
+                .async_io(Interest::READABLE, || receive_one(fd, &mut buffer))
+                .await
+                .map_err(transport_error)?;
+            let Some((index, len)) = received else {
+                continue;
+            };
+            if index == self.interface.as_raw() {
+                return Ok(BeaconEvent::Datagram {
+                    attachment: self.interface,
+                    bytes: buffer.get(..len).unwrap_or_default().to_vec(),
+                });
             }
         }
     }

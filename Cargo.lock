@@ -256,7 +256,6 @@ dependencies = [
  "messaging-testkit",
  "model",
  "model-testkit",
- "nix",
  "prost",
  "tokio",
  "tracing",

@@ -417,7 +417,7 @@ fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
         config.send_window = NonZeroU64::try_from(bytes)?;
     }
     Ok(QuinnTransport::bind_with(
-        addr, [seed; 32], &trusted, config,
+        addr, [seed; 32], &trusted, &config,
     )?)
 }
 
@@ -498,7 +498,7 @@ async fn play_on(
     let declared_lost = Cell::new(0);
     let link = async {
         let (dialed, accepted) = tokio::time::timeout(PATIENCE, async {
-            tokio::join!(a.connect(&relay_addr), b.accept())
+            tokio::join!(async { a.connect(&relay_addr.into()).await }, b.accept())
         })
         .await?;
         let (at_a, mut at_b) = (dialed?, accepted?);

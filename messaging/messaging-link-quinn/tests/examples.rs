@@ -1,9 +1,10 @@
 use std::net::{AddrParseError, SocketAddr};
 use std::num::NonZeroU64;
 
+use messaging_link::NetworkName;
 use messaging_link_quinn::{
-    BeaconConfig, DEFAULT_PORT, DEFAULT_SEND_WINDOW, GROUP, InterfaceSelection, QuinnConfig,
-    decode_addr, encode_addr,
+    DEFAULT_PORT, DEFAULT_SEND_WINDOW, Discovery, GROUP, Network, QuinnConfig, decode_addr,
+    encode_addr,
 };
 
 #[test]
@@ -17,17 +18,13 @@ fn the_default_announcement_port_is_7700() {
 }
 
 #[test]
-fn a_selection_of_named_interfaces_is_not_all_interfaces() {
-    let named = InterfaceSelection::Named(vec!["en0".to_owned(), "lo0".to_owned()]);
-    assert_ne!(named, InterfaceSelection::All);
-}
-
-#[test]
-fn a_new_beacon_config_discovers_on_every_interface_at_the_default_port_announcing_the_quic_port() {
-    let config = BeaconConfig::new(7_101);
-    assert_eq!(config.interfaces, InterfaceSelection::All);
-    assert_eq!(config.port, DEFAULT_PORT);
-    assert_eq!(config.quic_port, 7_101);
+fn a_new_network_covers_no_interface_and_is_discovered_by_multicast_to_the_default_port() {
+    let network = Network::new(NetworkName::DEFAULT);
+    assert!(network.interfaces.is_empty() && network.addresses.is_empty());
+    assert_eq!(
+        network.discovery,
+        Discovery::LinkLocal { port: DEFAULT_PORT }
+    );
 }
 
 #[test]

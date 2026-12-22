@@ -178,14 +178,14 @@ async fn stalled_handshake_from_a_stranger_does_not_block_trusted_peers() {
     };
     let stranger = server(9, &[9]).unwrap();
     let stalled = async {
-        drop(stranger.connect(&proxy_addr).await);
+        drop(stranger.connect(&proxy_addr.into()).await);
         std::future::pending::<()>().await;
     };
     let a = server(2, &[1, 2]).unwrap();
     let trusted = async {
         first_packet_through.await.unwrap();
         tokio::join!(
-            timeout(PATIENCE, a.connect(&b_addr)),
+            timeout(PATIENCE, async { a.connect(&b_addr.into()).await }),
             timeout(PATIENCE, b.accept())
         )
     };
@@ -232,7 +232,10 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
         )
         .await
         .is_ok();
-        (released, timeout(PATIENCE, a.connect(&b_addr)).await)
+        (
+            released,
+            timeout(PATIENCE, async { a.connect(&b_addr.into()).await }).await,
+        )
     };
     let (accepted, (released, dialed)) = tokio::join!(
         timeout(QUINN_IDLE_TIMEOUT + PATIENCE * 3, b.accept()),
@@ -272,7 +275,7 @@ async fn a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends() {
     };
     let dialed = tokio::select! {
         () = silent => unreachable!("the silent acceptor finished"),
-        dialed = timeout(Duration::from_secs(20), client.connect(&to)) => dialed,
+        dialed = timeout(Duration::from_secs(20), async { client.connect(&to.into()).await }) => dialed,
     };
     assert!(
         matches!(dialed, Ok(Err(_))),

@@ -10,7 +10,7 @@ use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
 use crate::Failure;
 use crate::inspect::{Question, View};
 use crate::members::{parse_members, record};
-use crate::settings::{Layer, LogFilter, LogFormat};
+use crate::settings::{Layer, LogFilter, LogFormat, Seed};
 use crate::text::{bytes32, hex};
 
 pub const USAGE: &str = "\
@@ -20,7 +20,7 @@ usage:
             [--admin-socket <path>] [--admin-group <group>]
             [--mesh <mesh id>] [--issuer <public key>]
             [--member <record>]... [--members-file <path>]...
-            [--dial <addr>]... [--discover | --no-discover]
+            [--dial [<network>=]<addr>]... [--discover | --no-discover]
             [--log-filter <directives>] [--log-format text|json]
             [--metrics-listen <addr>|off]
   meshd check-config --config <file> [any other flag of run]
@@ -35,8 +35,9 @@ usage:
               --key <public key> --ledger <path> [--revision <n>] [--rotate]
 
   --config            a TOML file that says what the flags say, and what tunes the
-                      node; a flag wins over the file, and --member, --members-file
-                      and --dial add to its lists; a command that asks a running
+                      node, and lists the networks it may be on; a flag wins over
+                      the file, and --member, --members-file and --dial add to its
+                      lists; a command that asks a running
                       meshd takes the socket under [admin] in it
   --seed-file         a file holding a 32-byte key seed as 64 hex digits
   --listen            the QUIC listen address, such as [::]:7300
@@ -61,9 +62,14 @@ usage:
   --member           a member record in hex (`meshd issue`), this node's own or
                       another's; the record of the highest revision of a node counts
   --members-file      a file of member records, one a line
-  --dial              an address to keep a link to regardless of discovery
-  --no-discover       link only to --dial and to whoever dials this node
-  --discover          find neighbours on every interface, whatever the file says
+  --dial              a seed: an address the node dials to find its way into the
+                      network named, as `seeds` of that [[network]] in the file;
+                      without a name, the network default, which every interface
+                      but loopback is on when the file lists no [[network]]
+  --no-discover       multicast on no network, whatever the file says: link only to
+                      the seeds and to whoever dials this node
+  --discover          discover each network the way the file says, even when it says
+                      enabled = false under [discovery]
   --log-filter        what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
                       without it RUST_LOG, then the file, and without those info
   --log-format        text (the default) or json, one object a line
@@ -91,8 +97,9 @@ other fails with UNIMPLEMENTED. run refuses a socket others than its user and
 its group may write to, and a group it cannot give a socket to: meshd may give
 a socket only to a group its user is a member of, unless it runs as root.
 `meshd check-config` reads what `meshd run` would, starts nothing, and says
-whether run would take it, but for whether meshd's user may give a socket to
-its group, which only run finds out, before the node starts.
+whether run would take it, but for two things that only run finds out, before
+the node starts: whether meshd's user may give a socket to its group, and
+whether an interface of the machine is on two networks of the file.
 `meshd keygen` writes a fresh seed in a file only its owner can read, and prints
 its public key, which `meshd issue --key` takes.
 `meshd status`, `links`, `routes`, `lsdb` and `peers` ask a running meshd what it
@@ -263,7 +270,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
                 .members
                 .push(record(&value()?).map_err(|e| usage(&e.to_string()))?),
             "--members-file" => flags.layer.members_files.push(PathBuf::from(value()?)),
-            "--dial" => flags.layer.dial.push(address(&value()?)?),
+            "--dial" => flags.layer.dial.push(seed(&value()?)?),
             "--discover" => flags.layer.discover = Some(true),
             "--no-discover" => flags.layer.discover = Some(false),
             "--log-filter" => {
@@ -437,6 +444,10 @@ fn address(text: &str) -> Result<SocketAddr, Failure> {
         .map_err(|e| usage(&format!("{text:?} is not a socket address: {e}")))
 }
 
+fn seed(text: &str) -> Result<Seed, Failure> {
+    text.parse().map_err(|e: String| usage(&e))
+}
+
 fn mesh(text: &str) -> Result<MeshId, Failure> {
     text.parse()
         .map_err(|e| usage(&format!("{text:?} is not a mesh id: {e}")))
@@ -563,6 +574,7 @@ pub fn issue_record(
 
 #[cfg(test)]
 mod tests {
+    use coordination_node::NetworkName;
     use messaging_testkit::{ISSUER_SEED, MESH};
 
     use super::*;
@@ -602,11 +614,27 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_that_names_no_network_or_no_address_is_refused_with_what_is_wrong() {
+        for (seed, needle) in [
+            ("nowhere", "\"nowhere\" is not a socket address"),
+            ("wan-a=10.0.0.1", "\"10.0.0.1\" is not a socket address"),
+            ("WAN=10.0.0.1:7300", "\"WAN\" cannot name a network"),
+            ("=10.0.0.1:7300", "\"\" cannot name a network"),
+        ] {
+            let line = format!("run --dial {seed}");
+            let refused = parse(line.split_whitespace().map(String::from))
+                .expect_err(seed)
+                .to_string();
+            assert!(refused.contains(needle), "{seed}: {refused}");
+        }
+    }
+
+    #[test]
     fn run_takes_every_flag_and_repeats_members_and_dial() {
         let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
         let issuer = hex(&messaging_testkit::issuer().public_key());
         let line = format!(
-            "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {issuer} --member {a} --dial 10.0.0.1:7300 --member {b} --members-file /members --dial [::1]:7301 --no-discover",
+            "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {issuer} --member {a} --dial 10.0.0.1:7300 --member {b} --members-file /members --dial wan-a=[::1]:7301 --no-discover",
             "4D".repeat(16)
         );
         assert_eq!(
@@ -622,8 +650,14 @@ mod tests {
                     members: vec![a, b],
                     members_files: vec!["/members".into()],
                     dial: vec![
-                        "10.0.0.1:7300".parse().unwrap(),
-                        "[::1]:7301".parse().unwrap()
+                        Seed {
+                            network: NetworkName::DEFAULT,
+                            addr: "10.0.0.1:7300".parse().unwrap()
+                        },
+                        Seed {
+                            network: NetworkName::new("wan-a").unwrap(),
+                            addr: "[::1]:7301".parse().unwrap()
+                        }
                     ],
                     discover: Some(false),
                     ..Layer::default()

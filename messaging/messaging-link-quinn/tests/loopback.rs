@@ -30,7 +30,7 @@ async fn trusted_peers_authenticate_and_exchange_messages_both_ways() {
     let b = transport(2, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
 
-    let (dialed, accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let (dialed, accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let mut at_a = dialed.unwrap();
     let mut at_b = accepted.unwrap();
     assert_eq!(at_a.peer, key(2));
@@ -70,7 +70,7 @@ async fn each_end_samples_its_path_and_its_sent_packets_grow_with_traffic() -> T
     let a = transport(1, &[1, 2])?;
     let b = transport(2, &[1, 2])?;
     let b_addr = b.local_addr()?;
-    let (dialed, accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let (dialed, accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let (mut at_a, mut at_b) = (dialed?, accepted?);
     let before = at_a.sender.sample().ok_or("a QUIC link sampled nothing")?;
 
@@ -109,7 +109,7 @@ async fn server_refuses_an_untrusted_dialer() {
     let b = transport(1, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
     let (_dialed, accepted) = tokio::join!(
-        stranger.connect(&b_addr),
+        async { stranger.connect(&b_addr.into()).await },
         tokio::time::timeout(PATIENCE, b.accept())
     );
     assert!(
@@ -127,7 +127,7 @@ async fn a_dial_refused_for_a_key_fails_as_untrusted_at_either_end() -> TestResu
         let b = transport(server.0, &server.1)?;
         let addr = b.local_addr()?;
         let (dialed, _accepted) = tokio::join!(
-            tokio::time::timeout(PATIENCE, a.connect(&addr)),
+            tokio::time::timeout(PATIENCE, async { a.connect(&addr.into()).await }),
             tokio::time::timeout(PATIENCE, b.accept())
         );
         let refused = dialed?
@@ -152,7 +152,7 @@ async fn a_dial_meant_for_another_member_gives_neither_end_a_link() -> TestResul
     let addr = b.local_addr()?;
     let (meant, there) = (key(3), key(2));
     let (dialed, accepted) = tokio::join!(
-        tokio::time::timeout(PATIENCE, a.connect_to(&addr, &meant)),
+        tokio::time::timeout(PATIENCE, async { a.connect_to(&addr.into(), &meant).await }),
         tokio::time::timeout(PATIENCE, b.accept())
     );
     let refused = dialed?.err().ok_or("reached 2 and took it for 3")?;
@@ -160,13 +160,13 @@ async fn a_dial_meant_for_another_member_gives_neither_end_a_link() -> TestResul
     assert!(accepted.is_err(), "the acceptor took a link");
     for _ in 0..2 {
         let (dialed, accepted) = tokio::join!(
-            tokio::time::timeout(PATIENCE, a.connect_to(&addr, &there)),
+            tokio::time::timeout(PATIENCE, async { a.connect_to(&addr.into(), &there).await }),
             tokio::time::timeout(PATIENCE, b.accept())
         );
         assert_eq!((dialed??.peer, accepted??.peer), (there, key(1)));
     }
     let (dialed, _) = tokio::join!(
-        tokio::time::timeout(PATIENCE, a.connect_to(&addr, &meant)),
+        tokio::time::timeout(PATIENCE, async { a.connect_to(&addr.into(), &meant).await }),
         tokio::time::timeout(PATIENCE, b.accept())
     );
     assert!(dialed?.is_err(), "a session with 2 passed for 3");
@@ -178,7 +178,7 @@ async fn oversized_message_is_refused_before_sending() {
     let a = transport(1, &[1, 2]).unwrap();
     let b = transport(2, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
-    let (dialed, _accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let (dialed, _accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let err = dialed
         .unwrap()
         .sender
@@ -196,7 +196,7 @@ fn transport_at(addr: &str, seed: u8, trusted: &[u8]) -> TestResult<QuinnTranspo
 
 async fn exchange(from: &QuinnTransport, listener: &QuinnTransport, to: SocketAddr) -> TestResult {
     let (dialed, accepted) = tokio::join!(
-        tokio::time::timeout(PATIENCE, from.connect(&to)),
+        tokio::time::timeout(PATIENCE, async { from.connect(&to.into()).await }),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
     let mut at_dialer = dialed??;
@@ -283,7 +283,7 @@ async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachme
         interface,
     ));
     let (dialed, accepted) = tokio::join!(
-        tokio::time::timeout(PATIENCE, from.connect(&scoped)),
+        tokio::time::timeout(PATIENCE, async { from.connect(&scoped.into()).await }),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
     let on_interface = Some(messaging_link::AttachmentId::from_raw(interface));
@@ -305,7 +305,7 @@ async fn a_link_to_an_address_without_a_scope_reports_no_attachment() {
         SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
     ] {
         let (dialed, accepted) = tokio::join!(
-            tokio::time::timeout(PATIENCE, from.connect(&to)),
+            tokio::time::timeout(PATIENCE, async { from.connect(&to.into()).await }),
             tokio::time::timeout(PATIENCE, listener.accept())
         );
         assert_eq!(dialed.unwrap().unwrap().attachment, None, "dialer to {to}");

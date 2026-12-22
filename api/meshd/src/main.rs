@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{Discovery, MeshConfig, Notices};
+use coordination_node::{MeshConfig, Networks, Notices};
 use meshd::cli::{self, Command, Issue};
 use meshd::metrics::{Metrics, serve_metrics};
 use meshd::settings::{LogFormat, Run, SocketConfig};
@@ -71,9 +71,13 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
         Some(address) => format!(", and /metrics on {address}"),
         None => String::new(),
     };
+    let networks = match run.quic.networks {
+        Networks::Unlisted { .. } => String::new(),
+        Networks::Listed(_) => format!(", on the networks {}", run.networks()),
+    };
     writeln!(
         std::io::stdout().lock(),
-        "ok: node {} would listen on {}, serve applications on {} and its operator on {}{metrics}",
+        "ok: node {} would listen on {}, serve applications on {} and its operator on {}{metrics}{networks}",
         own.node,
         run.quic.listen,
         shown(&run.socket),
@@ -210,7 +214,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     config.neighbours = run.neighbours;
     config.protocol = run.protocol;
     config.runtime = run.runtime;
-    let discover = run.quic.discovery != Discovery::Off;
+    let (networks, discover) = (run.networks(), run.discovers());
     let node = coordination_node::start(&config, run.quic)
         .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
@@ -220,6 +224,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         socket = %sockets.mesh.path().display(),
         admin_socket = %sockets.admin.path().display(),
         metrics = %metrics_at,
+        networks,
         discover,
         "meshd is serving"
     );

@@ -1,0 +1,322 @@
+//! Nodes on two networks at once. The first tests give each node a host that is made
+//! up: its interfaces hold addresses of loopback, and a socket on one is a plain socket
+//! on its address. The ignored one runs the real thing, link-local multicast and
+//! sockets bound to devices, over two veth pairs in a network namespace it may change,
+//! as `cargo xtask link-local` gives each test binary: Linux only.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use common::{MESH, TestResult, issuer, records};
+use messaging_node::{
+    Attached, Attachment, AttachmentId, BeaconEvent, Cost, Discovery, Host, Interface,
+    InterfaceAddress, LinkBeacon, LinkError, ListedNetwork, MeshConfig, NetworkName, Networks,
+    NodeId, QuicConfig, addresses, start, start_on_host,
+};
+use model_testkit::running::Running;
+
+const SEEDS: [[u8; 32]; 3] = [[61; 32], [62; 32], [63; 32]];
+const IDS: [NodeId; 3] = [
+    NodeId::from_raw(1),
+    NodeId::from_raw(2),
+    NodeId::from_raw(3),
+];
+const WAIT_MS: u64 = 10_000;
+
+/// A host with `wlan0` at 127.0.0.1 and `wwan0` at `::1`, both flagged loopback, since
+/// only there other nodes dial such addresses.
+struct TwoInterfaces;
+
+impl Host for TwoInterfaces {
+    fn interfaces(&self) -> io::Result<Vec<Interface>> {
+        let interface = |index, name: &str, ip: [u8; 4], v6: bool| Interface {
+            index,
+            name: name.to_owned(),
+            loopback: true,
+            multicast: true,
+            addresses: vec![InterfaceAddress {
+                ip: if v6 {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                } else {
+                    ip.into()
+                },
+                prefix: 32,
+            }],
+        };
+        Ok(vec![
+            interface(3, "wlan0", [127, 0, 0, 1], false),
+            interface(5, "wwan0", [0; 4], true),
+        ])
+    }
+
+    fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr> {
+        addresses(on, listen)
+    }
+
+    fn bind(&self, _on: &Attachment, addr: SocketAddr) -> io::Result<UdpSocket> {
+        UdpSocket::bind(addr)
+    }
+}
+
+fn network(name: &str, interface: &str) -> TestResult<ListedNetwork> {
+    let mut network = ListedNetwork::new(NetworkName::new(name)?);
+    network.interfaces = vec![interface.parse()?];
+    network.discovery = Discovery::None;
+    Ok(network)
+}
+
+fn config(node: usize) -> MeshConfig {
+    let members: Vec<_> = IDS.into_iter().zip(SEEDS).collect();
+    let seed = SEEDS.get(node).copied().unwrap_or_default();
+    let mut config = MeshConfig::new(seed, MESH, issuer(), records(&members));
+    config.neighbours.announce_interval_ms = 1_000;
+    config.neighbours.select_hold_ms = 100;
+    config
+}
+
+/// A free port of both 127.0.0.1 and `::1`.
+fn free_port() -> io::Result<u16> {
+    Ok(UdpSocket::bind("[::]:0")?.local_addr()?.port())
+}
+
+/// The networks node `node` of `running` has links on.
+fn on(running: &Running, node: usize) -> BTreeSet<String> {
+    let links = running.nodes.get(node).map(|node| node.links());
+    links
+        .iter()
+        .flatten()
+        .filter(|link| link.two_way)
+        .map(|link| link.network.to_string())
+        .collect()
+}
+
+async fn linked_on(running: &mut Running, names: [&str; 2]) -> TestResult {
+    let both: BTreeSet<String> = names.map(str::to_owned).into();
+    for _ in 0..WAIT_MS / 100 {
+        if on(running, 0) == both && on(running, 1) == both {
+            return Ok(());
+        }
+        running.advance(100).await?;
+    }
+    let links: Vec<_> = running.nodes.iter().map(|node| node.links()).collect();
+    Err(format!("not linked on {both:?}: {links:?}").into())
+}
+
+/// The seeds are one list, the same on both nodes, as in the file of a fleet: each node
+/// dials the other's and its own.
+#[tokio::test]
+async fn nodes_link_on_each_network_they_share_from_one_list_and_send_over_the_cheaper()
+-> TestResult {
+    for (radio_cost, wan_cost, carries) in [(10, 50, "radio"), (50, 10, "wan")] {
+        let mut running = Running::default();
+        let ports = [free_port()?, free_port()?];
+        for (node, port) in ports.into_iter().enumerate() {
+            let mut radio = network("radio", "wlan0")?;
+            radio.cost = Cost::new(radio_cost)?;
+            let mut wan = network("wan", "wwan0")?;
+            wan.cost = Cost::new(wan_cost)?;
+            for port in ports {
+                radio.seeds.push(SocketAddr::from(([127, 0, 0, 1], port)));
+                wan.seeds
+                    .push(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
+            }
+            let mut quic = QuicConfig::new(format!("[::]:{port}").parse()?);
+            quic.networks = Networks::Listed(vec![radio, wan]);
+            running.start(start_on_host(&config(node), quic, TwoInterfaces)?.0.node);
+        }
+        linked_on(&mut running, ["radio", "wan"]).await?;
+        for node in 0..2 {
+            assert!(
+                routed_over(&mut running, node, carries).await?,
+                "node {node} does not send over {carries}, at costs {radio_cost} and {wan_cost}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the only route of node `node` takes a link on `network` within the wait.
+async fn routed_over(running: &mut Running, node: usize, network: &str) -> TestResult<bool> {
+    for _ in 0..WAIT_MS / 100 {
+        let at = running.nodes.get(node).ok_or("no such node")?;
+        let routes = at.routes();
+        let over = at
+            .links()
+            .into_iter()
+            .find(|link| routes.first().is_some_and(|route| route.link == link.link));
+        if over.is_some_and(|link| link.network.as_str() == network) {
+            return Ok(true);
+        }
+        running.advance(100).await?;
+    }
+    Ok(false)
+}
+
+/// Tells whom to find once, and drops what it is given to send.
+struct Told(Mutex<Option<BeaconEvent>>);
+
+impl LinkBeacon for Told {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        std::str::from_utf8(bytes).ok()?.parse().ok()
+    }
+
+    async fn send(&self, _attachment: AttachmentId, _datagram: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        let told = self.0.lock().ok().and_then(|mut told| told.take());
+        match told {
+            Some(event) => Ok(event),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// A beacon of the embedder's own finds a peer on one network; the other network keeps
+/// its seeds. What the beacon found is linked on its network, whatever number it gave.
+#[tokio::test]
+async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_own() -> TestResult {
+    let found = Arc::new(Mutex::new(None));
+    let mut running = Running::default();
+    let port = free_port()?;
+
+    let mut wan = network("wan", "wwan0")?;
+    let mut quic = QuicConfig::new(format!("[::]:{port}").parse()?);
+    quic.networks = Networks::Listed(vec![wan.clone()]);
+    running.start(start_on_host(&config(2), quic, TwoInterfaces)?.0.node);
+
+    let mut radio = network("radio", "wlan0")?;
+    let here = Arc::clone(&found);
+    radio.discovery = Discovery::custom(move |on: &Attached| {
+        *here.lock().map_err(|_| "poisoned")? = on.addrs.first().copied();
+        Ok::<_, &str>(Told(Mutex::new(None)))
+    });
+    let mut quic = QuicConfig::new("[::]:0".parse()?);
+    quic.networks = Networks::Listed(vec![radio.clone()]);
+    running.start(start_on_host(&config(1), quic, TwoInterfaces)?.0.node);
+
+    radio.discovery = Discovery::custom(move |_: &Attached| {
+        let there = found.lock().map_err(|_| "poisoned")?.ok_or("not started")?;
+        Ok::<_, &str>(Told(Mutex::new(Some(BeaconEvent::PeerFound {
+            attachment: AttachmentId::from_raw(99),
+            peer: NodeId::from_raw(2),
+            addrs: vec![there.to_string().into_bytes()],
+        }))))
+    });
+    wan.seeds = vec![SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))];
+    let mut quic = QuicConfig::new("[::]:0".parse()?);
+    quic.networks = Networks::Listed(vec![radio, wan]);
+    running.start(start_on_host(&config(0), quic, TwoInterfaces)?.0.node);
+
+    let expected: BTreeSet<_> = [("radio", 2), ("wan", 3)]
+        .map(|(network, peer)| (network.to_owned(), NodeId::from_raw(peer)))
+        .into();
+    let mut links = BTreeSet::new();
+    for _ in 0..WAIT_MS / 100 {
+        links = running
+            .nodes
+            .last()
+            .ok_or("no node")?
+            .links()
+            .iter()
+            .map(|link| (link.network.to_string(), link.peer))
+            .collect();
+        if links == expected {
+            return Ok(());
+        }
+        running.advance(100).await?;
+    }
+    Err(format!("linked {links:?}").into())
+}
+
+#[tokio::test]
+async fn a_list_of_networks_no_node_can_start_with_is_refused_with_the_reason() -> TestResult {
+    let every_address = "[::]:7300";
+    for (listen, seed, needle) in [
+        (every_address, "10.0.0.1:0", "has no port"),
+        (every_address, "0.0.0.0:7300", "is no address of a node"),
+        (every_address, "[ff02::1]:7300", "is no address of a node"),
+        (
+            every_address,
+            "[fe80::1%3]:7300",
+            "differs from machine to machine",
+        ),
+        (
+            "0.0.0.0:7300",
+            "[2001:db8::1]:7300",
+            "listens on IPv4 alone",
+        ),
+        ("10.0.0.7:7300", "10.0.0.1:7300", "[::]:7300"),
+    ] {
+        let mut radio = network("radio", "wlan0")?;
+        radio.seeds = vec![seed.parse()?];
+        let mut quic = QuicConfig::new(listen.parse()?);
+        quic.networks = Networks::Listed(vec![radio]);
+        let said = quic.validate().err().ok_or(seed)?.to_string();
+        assert!(said.contains(needle), "{seed}: {said}");
+        let refused = start(&config(0), quic).err().ok_or("started")?;
+        assert!(refused.to_string().contains(&said), "{refused}");
+    }
+    let mut radio = network("radio", "wlan0")?;
+    radio.seeds = vec!["10.0.0.1:7300".parse()?, "[fe80::1]:7300".parse()?];
+    let mut quic = QuicConfig::new(every_address.parse()?);
+    quic.networks = Networks::Listed(vec![radio]);
+    quic.validate()?;
+    Ok(())
+}
+
+fn ip(arguments: &str) -> TestResult {
+    let ran = Command::new("ip").args(arguments.split(' ')).output()?;
+    if ran.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&ran.stderr);
+    Err(format!("ip {arguments}: {said}").into())
+}
+
+/// Both nodes listen on the same port of one host, each on devices of its own, and find
+/// each other by multicast alone on each network.
+#[tokio::test]
+#[ignore = "needs a Linux network namespace it may change: cargo xtask link-local"]
+async fn nodes_that_multicast_on_two_networks_link_on_each_over_its_own_device() -> TestResult {
+    for network in ["radio", "wire"] {
+        ip(&format!(
+            "link add {network}0 type veth peer name {network}1"
+        ))?;
+        for end in 0..2 {
+            ip(&format!("link set {network}{end} addrgenmode none"))?;
+            ip(&format!(
+                "-6 addr add fe80::{}/64 dev {network}{end} nodad",
+                end + 1
+            ))?;
+            ip(&format!("link set {network}{end} up"))?;
+        }
+    }
+    let mut running = Running::default();
+    for node in 0..2 {
+        let networks = ["radio", "wire"]
+            .map(|name| -> TestResult<_> {
+                let mut network = network(name, &format!("{name}{node}"))?;
+                network.discovery = Discovery::LINK_LOCAL;
+                Ok(network)
+            })
+            .into_iter()
+            .collect::<TestResult<_>>()?;
+        let mut quic = QuicConfig::new("[::]:7300".parse()?);
+        quic.networks = Networks::Listed(networks);
+        running.start(start(&config(node), quic)?.0.node);
+    }
+    linked_on(&mut running, ["radio", "wire"]).await
+}

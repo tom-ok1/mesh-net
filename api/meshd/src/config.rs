@@ -1,25 +1,26 @@
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use coordination_node::{
-    Discovery, MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig,
-    Topology,
+    AddressRange, Cost, Discovery, InterfacePattern, ListedNetwork, MemberRecord, MeshId,
+    NetworkName, Networks, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig, Topology,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
 
 use crate::Failure;
 use crate::cli::{RunArgs, usage};
-use crate::settings::{Layer, LogFilter, LogFormat, MetricsListen, Run, SocketConfig};
+use crate::settings::{Layer, LogFilter, LogFormat, MetricsListen, Run, Seed, SocketConfig};
 use crate::text::bytes32;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct File {
     node: NodeSection,
+    network: Vec<NetworkSection>,
     admin: AdminSection,
     discovery: DiscoverySection,
     protocol: ProtocolSection,
@@ -42,7 +43,39 @@ struct NodeSection {
     #[serde(deserialize_with = "records")]
     members: Vec<MemberRecord>,
     members_files: Vec<PathBuf>,
-    dial: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkSection {
+    #[serde(deserialize_with = "network_name")]
+    name: NetworkName,
+    #[serde(default, deserialize_with = "each_parsed")]
+    interfaces: Vec<InterfacePattern>,
+    #[serde(default, deserialize_with = "each_parsed")]
+    addresses: Vec<AddressRange>,
+    discovery: Option<FileDiscovery>,
+    #[serde(default)]
+    seeds: Vec<SocketAddr>,
+    #[serde(default, deserialize_with = "cost")]
+    cost: Cost,
+}
+
+impl NetworkSection {
+    fn listed(self) -> ListedNetwork {
+        let mut network = ListedNetwork::new(self.name);
+        network.interfaces = self.interfaces;
+        network.addresses = self.addresses;
+        network.seeds = self.seeds;
+        network.cost = self.cost;
+        if let Some(discovery) = self.discovery {
+            network.discovery = match discovery {
+                FileDiscovery::LinkLocal => Discovery::LINK_LOCAL,
+                FileDiscovery::None => Discovery::None,
+            };
+        }
+        network
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -106,6 +139,13 @@ struct MetricsSection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FileDiscovery {
+    LinkLocal,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum FileTopology {
     Fixed,
@@ -152,13 +192,26 @@ fn records<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<MemberRecor
         .collect()
 }
 
-const LONGEST_INTERFACE_NAME: usize = 15;
+fn network_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NetworkName, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    NetworkName::new(&text)
+        .map_err(|e| D::Error::custom(format!("{text:?} cannot name a network: {e}")))
+}
 
-fn can_name_an_interface(name: &str) -> bool {
-    (1..=LONGEST_INTERFACE_NAME).contains(&name.len())
-        && !name
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == ':')
+fn cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Cost, D::Error> {
+    let raw = u16::deserialize(deserializer)?;
+    Cost::new(raw).map_err(D::Error::custom)
+}
+
+fn each_parsed<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr<Err: Display>,
+{
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| text.parse().map_err(D::Error::custom))
+        .collect()
 }
 
 fn set<T>(slot: &mut T, value: Option<T>) {
@@ -187,7 +240,6 @@ impl File {
             issuer,
             members,
             members_files,
-            dial,
         } = self.node;
         Layer {
             seed_file,
@@ -200,7 +252,7 @@ impl File {
             issuer,
             members,
             members_files,
-            dial,
+            dial: Vec::new(),
             discover: self.discovery.enabled,
             log_filter: self.log.filter.map(|directives| LogFilter {
                 said_by: "filter under [log] in the configuration file",
@@ -308,7 +360,7 @@ pub fn resolve(
     rust_log: Option<&str>,
     file: Option<(&Path, File)>,
 ) -> Result<Run, Failure> {
-    let (place, file) = match file {
+    let (place, mut file) = match file {
         Some((path, file)) => (Some(path.display().to_string()), file),
         None => (None, File::default()),
     };
@@ -333,6 +385,7 @@ pub fn resolve(
                 .ok_or_else(|| refused(&"invalid link config: link_send_window must be positive"))
         })
         .transpose()?;
+    let listed = std::mem::take(&mut file.network);
     let layer = flags.over(Layer::rust_log(rust_log)).over(file.layer());
     let seed_file = layer
         .seed_file
@@ -342,10 +395,9 @@ pub fn resolve(
             .listen
             .ok_or_else(|| missing("listen address", "--listen", "listen under [node]"))?,
     );
-    quic.dial = layer.dial;
-    if !layer.discover.unwrap_or(true) {
-        quic.discovery = Discovery::Off;
-    }
+    let discover = layer.discover.unwrap_or(true);
+    quic.networks = networks(listed, layer.dial, discover).map_err(|e| refused(&e))?;
+    quic.validate().map_err(|e| refused(&e))?;
     set(&mut quic.send_window, send_window);
     let socket = SocketConfig {
         path: layer
@@ -395,6 +447,56 @@ pub fn resolve(
         protocol,
         runtime,
     })
+}
+
+fn networks(
+    listed: Vec<NetworkSection>,
+    dial: Vec<Seed>,
+    discover: bool,
+) -> Result<Networks, String> {
+    let listed: Vec<ListedNetwork> = listed.into_iter().map(NetworkSection::listed).collect();
+    let mut networks = if listed.is_empty() {
+        Networks::Unlisted {
+            discovery: Discovery::LINK_LOCAL,
+            seeds: Vec::new(),
+        }
+    } else {
+        Networks::Listed(listed)
+    };
+    for Seed { network, addr } in dial {
+        let seeds = match &mut networks {
+            Networks::Unlisted { seeds, .. } if network == NetworkName::DEFAULT => seeds,
+            Networks::Listed(listed) => {
+                &mut listed
+                    .iter_mut()
+                    .find(|listed| listed.name == network)
+                    .ok_or_else(|| no_network(network, addr))?
+                    .seeds
+            }
+            Networks::Unlisted { .. } => return Err(no_network(network, addr)),
+        };
+        if !seeds.contains(&addr) {
+            seeds.push(addr);
+        }
+    }
+    if !discover {
+        match &mut networks {
+            Networks::Unlisted { discovery, .. } => *discovery = Discovery::None,
+            Networks::Listed(listed) => {
+                for network in listed {
+                    network.discovery = Discovery::None;
+                }
+            }
+        }
+    }
+    Ok(networks)
+}
+
+fn no_network(network: NetworkName, addr: SocketAddr) -> String {
+    format!(
+        "--dial gives {addr} to the network {network}, which no [[network]] names: write \
+         --dial <network>={addr}"
+    )
 }
 
 fn one_file(a: &Path, b: &Path) -> bool {
@@ -546,11 +648,219 @@ mod tests {
         }
     }
 
+    fn shown_networks() -> String {
+        EXAMPLE
+            .lines()
+            .skip_while(|line| *line != "# The networks this mesh may use.")
+            .take_while(|line| *line != "[admin]")
+            .filter_map(|line| line.strip_prefix("#   "))
+            .fold(String::new(), |text, line| text + line + "\n")
+    }
+
+    #[test]
+    fn the_networks_the_example_shows_are_taken_and_hold_every_key() {
+        let shown = shown_networks();
+        let run = resolved(Layer::default(), &format!("{NODE}{shown}")).unwrap();
+        let mut radio = network("radio");
+        radio.interfaces = vec!["wlan*".parse().unwrap(), "wlp*".parse().unwrap()];
+        let mut wan = network("wan-a");
+        wan.addresses = vec!["10.20.0.0/16".parse().unwrap()];
+        wan.discovery = Discovery::None;
+        wan.seeds = vec![at("10.20.0.1:7300"), at("10.20.0.2:7300")];
+        wan.cost = Cost::new(50).unwrap();
+        assert_eq!(run.quic.networks, Networks::Listed(vec![radio, wan]));
+        for key in [
+            "name",
+            "interfaces",
+            "addresses",
+            "discovery",
+            "seeds",
+            "cost",
+        ] {
+            assert!(shown.contains(&format!("{key} = ")), "{key}: {shown}");
+        }
+    }
+
+    fn at(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn network(name: &str) -> ListedNetwork {
+        ListedNetwork::new(NetworkName::new(name).unwrap())
+    }
+
+    fn unlisted(discovery: Discovery, seeds: Vec<SocketAddr>) -> Networks {
+        Networks::Unlisted { discovery, seeds }
+    }
+
+    fn refused_networks(text: &str) -> String {
+        File::parse(text)
+            .and_then(|file| {
+                let path = Path::new("/etc/meshd/meshd.toml");
+                resolve(node_flags(), None, Some((path, file)))
+            })
+            .expect_err(text)
+            .to_string()
+    }
+
+    fn node_flags() -> Layer {
+        file(NODE).layer()
+    }
+
+    #[test]
+    fn a_network_that_says_little_is_discovered_by_multicast_at_the_default_cost() {
+        let run = resolved(
+            Layer::default(),
+            &format!("{NODE}[[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\n"),
+        )
+        .unwrap();
+        let mut wire = network("wire");
+        wire.interfaces = vec!["eth0".parse().unwrap()];
+        assert_eq!(wire.discovery, Discovery::LINK_LOCAL);
+        assert_eq!(wire.cost, Cost::DEFAULT);
+        assert_eq!(run.quic.networks, Networks::Listed(vec![wire]));
+    }
+
+    #[test]
+    fn a_network_that_cannot_be_is_refused_with_its_name_or_its_line() {
+        let one =
+            |line: &str| format!("[[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\n{line}\n");
+        let two = |first: &str, second: &str| {
+            format!(
+                "[[network]]\nname = \"radio\"\n{first}\n[[network]]\nname = \"wire\"\n{second}\n"
+            )
+        };
+        for (text, needles) in [
+            (one("cost = 0"), &["line 4", "cost"][..]),
+            (one("cost = 1001"), &["line 4", "cost"]),
+            (one("cost = \"low\""), &["line 4"]),
+            (
+                one("discovery = \"mdns\""),
+                &["line 4", "`link-local`", "`none`"],
+            ),
+            (one("seeds = [\"10.0.0.1\"]"), &["line 4"]),
+            (one("seeds = [\"10.0.0.1:0\"]"), &["10.0.0.1:0", "wire"]),
+            (one("seeds = [\"[fe80::1%2]:7300\"]"), &["wire", "machine"]),
+            (
+                one("addresses = [\"10.0.0.0/33\"]"),
+                &["line 4", "10.0.0.0/33"],
+            ),
+            (
+                one("addresses = [\"10.0.0.7/8\"]"),
+                &["line 4", "10.0.0.0/8"],
+            ),
+            (one("subnets = []"), &["unknown field `subnets`"]),
+            (
+                "[[network]]\nname = \"wire\"\ninterfaces = [\"eth 0\"]\n".to_owned(),
+                &["line 3", "\"eth 0\" cannot name an interface"],
+            ),
+            (
+                "[[network]]\nname = \"Wire\"\ninterfaces = [\"eth0\"]\n".to_owned(),
+                &["line 2", "\"Wire\" cannot name a network"],
+            ),
+            (
+                "[[network]]\ninterfaces = [\"eth0\"]\n".to_owned(),
+                &["missing field `name`"],
+            ),
+            (
+                "[[network]]\nname = \"wire\"\n".to_owned(),
+                &["wire", "neither interfaces nor addresses"],
+            ),
+            (one("") + &one(""), &["two networks are named wire"]),
+            (
+                two("interfaces = [\"wl*\"]", "interfaces = [\"eth0\", \"wl*\"]"),
+                &["wl*", "radio", "wire"],
+            ),
+            (
+                two(
+                    "addresses = [\"10.0.0.0/8\"]",
+                    "addresses = [\"10.1.0.0/16\"]",
+                ),
+                &["10.0.0.0/8", "10.1.0.0/16", "radio", "wire"],
+            ),
+        ] {
+            let reason = refused_networks(&text);
+            for needle in needles {
+                assert!(reason.contains(needle), "{text}: {needle}: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn networks_are_refused_where_the_node_listens_on_one_address() {
+        let text = format!("{NODE}[[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\n");
+        let flags = Layer {
+            listen: Some(at("10.0.0.7:7300")),
+            ..Layer::default()
+        };
+        let refused = resolved(flags, &text).unwrap_err().to_string();
+        assert!(refused.contains("[::]:7300"), "{refused}");
+    }
+
+    #[test]
+    fn a_seed_of_a_flag_joins_the_network_it_names_after_the_seeds_of_the_file() {
+        let text = format!(
+            "{NODE}[[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\nseeds = [\"10.0.0.1:7300\"]\n"
+        );
+        let dialing = |seeds: &[&str]| Layer {
+            dial: seeds.iter().map(|seed| seed.parse().unwrap()).collect(),
+            ..Layer::default()
+        };
+        let run = resolved(
+            dialing(&["wire=10.0.0.2:7300", "wire=10.0.0.1:7300"]),
+            &text,
+        );
+        let mut wire = network("wire");
+        wire.interfaces = vec!["eth0".parse().unwrap()];
+        wire.seeds = vec![at("10.0.0.1:7300"), at("10.0.0.2:7300")];
+        assert_eq!(run.unwrap().quic.networks, Networks::Listed(vec![wire]));
+
+        let run = resolved(dialing(&["10.0.0.2:7300"]), NODE).unwrap();
+        assert_eq!(
+            run.quic.networks,
+            unlisted(Discovery::LINK_LOCAL, vec![at("10.0.0.2:7300")])
+        );
+
+        for (seed, text) in [("radio=10.0.0.2:7300", NODE), ("10.0.0.2:7300", &text)] {
+            let refused = resolved(dialing(&[seed]), text).unwrap_err().to_string();
+            assert!(
+                refused.contains("--dial <network>=10.0.0.2:7300"),
+                "{seed}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_turned_off_is_off_on_every_network_and_a_flag_turns_it_on_again() {
+        let text = format!(
+            "{NODE}[discovery]\nenabled = false\n[[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\n\
+             [[network]]\nname = \"wan\"\naddresses = [\"10.0.0.0/8\"]\ndiscovery = \"none\"\n"
+        );
+        let discoveries = |discover| {
+            let flags = Layer {
+                discover,
+                ..Layer::default()
+            };
+            match resolved(flags, &text).unwrap().quic.networks {
+                Networks::Listed(listed) => listed
+                    .into_iter()
+                    .map(|on| on.discovery)
+                    .collect::<Vec<_>>(),
+                other @ Networks::Unlisted { .. } => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(discoveries(None), [Discovery::None, Discovery::None]);
+        assert_eq!(
+            discoveries(Some(true)),
+            [Discovery::LINK_LOCAL, Discovery::None]
+        );
+    }
+
     #[test]
     fn a_file_alone_says_what_the_flags_say_and_what_tunes_the_node() {
         let a = issued(1, 1, 1);
         let text = format!(
-            "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
+            "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\n\
              [discovery]\nenabled = false\nmax_neighbors = 3\nexpiry_ms = 20000\ninterface_poll_ms = 500\n\
              backoff_min_ms = 250\nbackoff_max_ms = 9000\nprobe_max_ms = 1000\n\
              [protocol]\nhello_interval_ms = 200\ndead_interval_ms = 900\nlsa_refresh_ms = 20000\n\
@@ -566,8 +876,7 @@ mod tests {
         assert_eq!(run.issuer, issuer_key());
         assert_eq!(run.members, vec![a]);
         assert_eq!(run.members_files, vec![PathBuf::from("/members")]);
-        assert_eq!(run.quic.dial, vec!["10.0.0.1:7300".parse().unwrap()]);
-        assert_eq!(run.quic.discovery, Discovery::Off);
+        assert_eq!(run.quic.networks, unlisted(Discovery::None, vec![]));
         assert_eq!(
             run.log_filter,
             LogFilter {
@@ -605,7 +914,7 @@ mod tests {
              [protocol]\nhello_interval_ms = 1003\ndead_interval_ms = 4001\nlsa_refresh_ms = 30002\n\
              lsa_lifetime_ms = 120001\nhop_decrement_ms = 101\nlsa_holddown_ms = 1004\ndefault_ttl = 63\n\
              link_message_bytes = 4194305\nlink_publish_bytes = 1048577\n\
-             [link]\nsend_window = 1048578\ninterface_preference = {{ eth0 = 7 }}\n"
+             [link]\nsend_window = 1048578\n"
         );
         let mut tuned = resolved(Layer::default(), NODE).unwrap();
         let neighbours = &mut tuned.neighbours;
@@ -631,49 +940,7 @@ mod tests {
         protocol.link_message_bytes = 4_194_305;
         protocol.link_publish_bytes = 1_048_577;
         tuned.quic.send_window = NonZeroU64::new(1_048_578).unwrap();
-        tuned.quic.interface_preference =
-            BTreeMap::from([("eth0".to_owned(), Preference::from_raw(7))]);
         assert_eq!(resolved(Layer::default(), &text), Ok(tuned));
-    }
-
-    #[test]
-    fn the_interface_preference_under_link_gives_each_interface_it_names_its_preference() {
-        let inline = format!(
-            "{NODE}[link]\ninterface_preference = {{ eth0 = 10, wlan0 = -5, \"eth0.100\" = 3 }}\n"
-        );
-        let header =
-            format!("{NODE}[link.interface_preference]\neth0 = 10\nwlan0 = -5\n\"eth0.100\" = 3\n");
-        let expected = BTreeMap::from([
-            ("eth0".to_owned(), Preference::from_raw(10)),
-            ("eth0.100".to_owned(), Preference::from_raw(3)),
-            ("wlan0".to_owned(), Preference::from_raw(-5)),
-        ]);
-        for text in [inline, header] {
-            let run = resolved(Layer::default(), &text).unwrap();
-            assert_eq!(run.quic.interface_preference, expected, "{text}");
-        }
-    }
-
-    #[test]
-    fn an_interface_preference_that_is_no_integer_or_names_no_possible_interface_is_refused() {
-        for (entry, needle) in [
-            ("eth0 = \"fast\"", "line 2"),
-            ("eth0 = 2147483648", "line 2"),
-            ("eth0 = 1.5", "line 2"),
-            ("\"\" = 1", "\"\" cannot name an interface"),
-            ("\"eth0 \" = 1", "\"eth0 \" cannot name an interface"),
-            ("\"en0:1\" = 1", "\"en0:1\" cannot name an interface"),
-            ("\"wl/an0\" = 1", "\"wl/an0\" cannot name an interface"),
-            (
-                "sixteen_bytes_00 = 1",
-                "\"sixteen_bytes_00\" cannot name an interface",
-            ),
-        ] {
-            let text = format!("[link]\ninterface_preference = {{ {entry} }}\n");
-            let reason = File::parse(&text).expect_err(&text).to_string();
-            assert!(reason.contains(needle), "{text}: {reason}");
-        }
-        assert!(File::parse("[link]\ninterface_preference = { fifteen_bytes_0 = 1 }\n").is_ok());
     }
 
     #[test]
@@ -685,7 +952,7 @@ mod tests {
             1,
         );
         let text = format!(
-            "{node}socket_group = \"operators\"\nmembers = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
+            "{node}socket_group = \"operators\"\nmembers = [\"{a}\"]\nmembers_files = [\"/members\"]\n\
              [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n\
              [metrics]\nlisten = \"127.0.0.1:9464\"\n"
         );
@@ -700,7 +967,10 @@ mod tests {
             issuer: Some([0x22; 32]),
             members: vec![b, a],
             members_files: vec!["/more".into(), "/members".into()],
-            dial: vec!["10.0.0.2:7300".parse().unwrap()],
+            dial: vec![
+                "10.0.0.2:7300".parse().unwrap(),
+                "10.0.0.1:7300".parse().unwrap(),
+            ],
             discover: Some(true),
             log_filter: Some(LogFilter {
                 said_by: "--log-filter",
@@ -738,13 +1008,12 @@ mod tests {
             vec![PathBuf::from("/members"), PathBuf::from("/more")]
         );
         assert_eq!(
-            run.quic.dial,
-            vec![
-                "10.0.0.1:7300".parse().unwrap(),
-                "10.0.0.2:7300".parse().unwrap()
-            ]
+            run.quic.networks,
+            unlisted(
+                Discovery::LINK_LOCAL,
+                vec![at("10.0.0.2:7300"), at("10.0.0.1:7300")]
+            )
         );
-        assert_ne!(run.quic.discovery, Discovery::Off);
         assert_eq!(
             run.log_filter,
             LogFilter {
@@ -884,7 +1153,7 @@ mod tests {
             ("[node]\nmesh = \"4d4d\"\n", "is not a mesh id"),
             ("[node]\nissuer = \"abcd\"\n", "is not a public key"),
             ("[node]\ntrust = []\n", "unknown field `trust`"),
-            ("[node]\ndial = \"10.0.0.1:7300\"\n", "line 2"),
+            ("[node]\ndial = []\n", "unknown field `dial`"),
             ("[discovery]\nenabled = \"yes\"\n", "line 2"),
             ("[discovery]\nmax_neighbors = -1\n", "line 2"),
             ("[protocol]\ndefault_ttl = 300\n", "line 2"),

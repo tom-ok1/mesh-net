@@ -7,6 +7,7 @@
 
 pub mod common;
 
+use std::net::UdpSocket;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -866,23 +867,38 @@ async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_lo
 }
 
 /// The whole path of an operator: an issuer's seed and two nodes' from `keygen`,
-/// a record for each from `issue`, the ledger named in both files, B's file dialing
-/// A, timing from the files. `meshd status` on B
-/// prints A as adjacent and reachable once the two are linked.
+/// a record for each from `issue`, the ledger named in both files, timing from the
+/// files, and one list of networks, the same in both. Its seeds are both nodes, so each
+/// dials itself too. `meshd status` on B prints A as adjacent and reachable once the two
+/// are linked, and `meshd links` the network of the link.
 #[tokio::test]
 async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() -> TestResult {
     let dir = Scratch::new("pair")?;
     dir.admit("a", 1).await?;
     dir.admit("b", 2).await?;
 
-    let a_config = dir.config("a", "", FAST)?;
+    let port = || Ok::<_, std::io::Error>(UdpSocket::bind("[::]:0")?.local_addr()?.port());
+    let (a_port, b_port) = (port()?, port()?);
+    let networks = format!(
+        "{FAST}\n[[network]]\nname = \"this-host\"\ninterfaces = [\"lo\", \"lo0\"]\n\
+         discovery = \"none\"\nseeds = [\"127.0.0.1:{a_port}\", \"127.0.0.1:{b_port}\"]\n"
+    );
+    let config = |name, port| -> TestResult<String> {
+        let path = dir.config(name, "", &networks)?;
+        let text = std::fs::read_to_string(&path)?;
+        std::fs::write(&path, text.replace("127.0.0.1:0", &format!("[::]:{port}")))?;
+        Ok(path)
+    };
+    let (a_config, b_config) = (config("a", a_port)?, config("b", b_port)?);
     let mut a = Daemon::run(&["--config", &a_config], None)?;
-    let a_listens = a.listen().await?;
-
-    let b_node = format!("dial = [\"{a_listens}\"]");
-    let b_config = dir.config("b", &b_node, FAST)?;
+    a.listen().await?;
     let checked = meshd(&["check-config", "--config", &b_config]).await?;
     assert!(checked.status.success(), "{checked:?}");
+    let checked = text(&checked.stdout);
+    assert!(
+        checked.ends_with(", on the networks this-host\n"),
+        "{checked}"
+    );
     let mut b = Daemon::run(&["--config", &b_config], None)?;
     b.listen().await?;
 
@@ -905,6 +921,13 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     assert!(
         printed.contains("nodes: 1 adjacent, 1 reachable, 2 known, 0 discovered\n"),
         "{printed}"
+    );
+
+    let links = meshd(&["links", "--config", &b_config]).await?;
+    let links = text(&links.stdout);
+    assert!(
+        links.contains(" peer=1 ") && links.contains(" network=this-host "),
+        "{links}"
     );
 
     let by_socket = meshd(&["status", "--admin-socket", &dir.path("a-admin.sock")]).await?;
@@ -1003,8 +1026,8 @@ impl Pair {
         let a_config = dir.config("a", "", PAIRED)?;
         let mut a = Daemon::run(&["--config", &a_config], None)?;
         let a_listens = a.listen().await?;
-        let b_config = dir.config("b", &format!("dial = [\"{a_listens}\"]"), PAIRED)?;
-        let mut b = Daemon::run(&["--config", &b_config], None)?;
+        let b_config = dir.config("b", "", PAIRED)?;
+        let mut b = Daemon::run(&["--config", &b_config, "--dial", &a_listens], None)?;
         b.listen().await?;
         let links = answer_once(
             &["links", "--json", "--config", &b_config],
@@ -1093,6 +1116,7 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
         peers,
         json!({"candidates": [{
             "peer": 1,
+            "network": "default",
             "static_address": {"index": 0},
             "discovered": null,
             "state": "CANDIDATE_STATE_LINKED",
@@ -1292,11 +1316,13 @@ async fn a_meshd_at_its_neighbour_limit_logs_each_refusal_and_drops_no_notice() 
     let mut a = Daemon::run(&["--config", &a_config], None)?;
     let a_listens = a.listen().await?;
 
-    let dial = format!("dial = [\"{a_listens}\"]");
     let mut dialers = Vec::new();
     for name in ["b", "c"] {
-        let config = dir.config(name, &dial, REDIAL_AT_ONCE)?;
-        dialers.push(Daemon::run(&["--config", &config], Some("error"))?);
+        let config = dir.config(name, "", REDIAL_AT_ONCE)?;
+        dialers.push(Daemon::run(
+            &["--config", &config, "--dial", &a_listens],
+            Some("error"),
+        )?);
     }
 
     let socket = PathBuf::from(dir.path("a-admin.sock"));

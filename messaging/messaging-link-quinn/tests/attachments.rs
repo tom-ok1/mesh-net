@@ -1,0 +1,630 @@
+//! A node on several networks: a socket for each interface, which says which network a
+//! link is on, and beacons that belong to a network. The host is made up: its
+//! interfaces hold addresses of loopback and come, go and change when the test says so,
+//! and a socket bound to one is a plain socket on its address. What the system does with
+//! a socket bound to a device is in devices.rs.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use messaging_link::{
+    AttachmentId, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, NetworkName,
+    NodeId, Transport,
+};
+use messaging_link_quinn::{
+    Attached, Attachment, Attachments, Coverage, Discovery, Host, Interface, InterfaceAddress,
+    Network, Over, QuicAddr, QuinnConfig, QuinnTransport, addresses, decode_addr,
+};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PATIENCE: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_millis(300);
+const WLAN: AttachmentId = AttachmentId::from_raw(3);
+const WWAN: AttachmentId = AttachmentId::from_raw(5);
+
+/// By the name of an interface, its number and its addresses.
+type Held = BTreeMap<String, (u32, Vec<InterfaceAddress>)>;
+
+/// The interfaces of a host. A socket on the name in `refused` is refused.
+#[derive(Clone, Default)]
+struct FakeHost {
+    interfaces: Arc<Mutex<Held>>,
+    refused: Arc<Mutex<Option<(String, io::ErrorKind)>>>,
+}
+
+impl FakeHost {
+    /// A host with `wlan0` at 127.0.0.1 and `wwan0` at `::1`.
+    fn on_both() -> TestResult<Self> {
+        let host = Self::default();
+        host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+        host.hold("wwan0", WWAN, "::1", 128)?;
+        Ok(host)
+    }
+
+    fn hold(&self, name: &str, id: AttachmentId, ip: &str, prefix: u8) -> TestResult {
+        let held = vec![InterfaceAddress {
+            ip: ip.parse()?,
+            prefix,
+        }];
+        self.interfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), (id.as_raw(), held));
+        Ok(())
+    }
+
+    fn lose(&self, name: &str) {
+        self.interfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
+
+    fn refuse(&self, refused: Option<(&str, io::ErrorKind)>) {
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
+            refused.map(|(name, kind)| (name.to_owned(), kind));
+    }
+}
+
+impl Host for FakeHost {
+    fn interfaces(&self) -> io::Result<Vec<Interface>> {
+        let interfaces = self
+            .interfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(interfaces
+            .iter()
+            .map(|(name, (index, addresses))| Interface {
+                index: *index,
+                name: name.clone(),
+                // Its addresses are loopback's, which are routable on loopback alone.
+                loopback: true,
+                multicast: true,
+                addresses: addresses.clone(),
+            })
+            .collect())
+    }
+
+    fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr> {
+        addresses(on, listen)
+    }
+
+    fn bind(&self, on: &Attachment, addr: SocketAddr) -> io::Result<UdpSocket> {
+        let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*refused {
+            Some((name, kind)) if *name == on.interface.name => Err((*kind).into()),
+            _ => UdpSocket::bind(addr),
+        }
+    }
+}
+
+fn name(text: &str) -> TestResult<NetworkName> {
+    Ok(NetworkName::new(text)?)
+}
+
+/// `radio` on wlan0 and `wan` on wwan0, each discovered as said.
+fn networks(radio: Discovery, wan: Discovery) -> TestResult<Coverage> {
+    let network = |text, interface: &str, discovery| -> TestResult<Network> {
+        let mut network = Network::new(name(text)?);
+        network.interfaces = vec![interface.parse()?];
+        network.discovery = discovery;
+        Ok(network)
+    };
+    Ok(Coverage::Networks(vec![
+        network("radio", "wlan0", radio)?,
+        network("wan", "wwan0", wan)?,
+    ]))
+}
+
+struct Node {
+    transport: QuinnTransport,
+    attachments: Attachments,
+    /// Where each network reaches the node.
+    at: BTreeMap<NetworkName, SocketAddr>,
+}
+
+fn attached(
+    seed: u8,
+    host: &FakeHost,
+    coverage: Coverage,
+) -> TestResult<(QuinnTransport, Attachments)> {
+    let members = messaging_testkit::members(&[1, 2])?;
+    Ok(QuinnTransport::attached(
+        "[::]:0".parse()?,
+        [seed; 32],
+        &members,
+        &QuinnConfig::default(),
+        coverage,
+        host.clone(),
+    )?)
+}
+
+async fn next(attachments: &Attachments) -> TestResult<BeaconEvent> {
+    Ok(timeout(PATIENCE, attachments.recv()).await??)
+}
+
+/// Asserts that `attachments` has nothing more to say.
+async fn quiet(attachments: &Attachments) -> TestResult {
+    match timeout(QUIET, attachments.recv()).await {
+        Err(_) => Ok(()),
+        Ok(said) => Err(format!("{said:?}").into()),
+    }
+}
+
+async fn up(attachments: &Attachments) -> TestResult<(AttachmentId, NetworkName, SocketAddr)> {
+    let event = next(attachments).await?;
+    let BeaconEvent::AttachmentUp {
+        attachment,
+        network,
+        routable,
+        ..
+    } = event
+    else {
+        return Err(format!("expected AttachmentUp, got {event:?}").into());
+    };
+    let [addr] = routable.as_slice() else {
+        return Err(format!("{routable:?}").into());
+    };
+    Ok((attachment, network, decode_addr(addr).ok_or("no address")?))
+}
+
+/// A node with seed `seed` on both networks, which nothing discovers.
+async fn on_both(seed: u8, host: &FakeHost) -> TestResult<Node> {
+    let coverage = networks(Discovery::None, Discovery::None)?;
+    let (transport, attachments) = attached(seed, host, coverage)?;
+    let mut at = BTreeMap::new();
+    for expected in [(WLAN, name("radio")?), (WWAN, name("wan")?)] {
+        let (attachment, network, addr) = up(&attachments).await?;
+        assert_eq!((attachment, network), expected);
+        at.insert(network, addr);
+    }
+    Ok(Node {
+        transport,
+        attachments,
+        at,
+    })
+}
+
+fn place<S, R>(link: &Link<S, R>) -> (Option<AttachmentId>, NetworkName) {
+    (link.attachment, link.network)
+}
+
+#[tokio::test]
+async fn a_link_has_the_network_and_the_attachment_of_the_socket_it_came_up_on_at_both_ends()
+-> TestResult {
+    let host = FakeHost::on_both()?;
+    let (a, b) = (on_both(1, &host).await?, on_both(2, &host).await?);
+    for (text, attachment) in [("radio", WLAN), ("wan", WWAN)] {
+        let network = name(text)?;
+        let there = *b.at.get(&network).ok_or("b is not on it")?;
+        for over in [Over::Network(network), Over::Attachment(attachment)] {
+            let to = QuicAddr { over, addr: there };
+            let (dialed, accepted) = tokio::join!(
+                timeout(PATIENCE, a.transport.connect(&to)),
+                timeout(PATIENCE, b.transport.accept())
+            );
+            let expected = (Some(attachment), network);
+            assert_eq!(place(&dialed??), expected, "dialed over {over:?}");
+            assert_eq!(
+                place(&accepted??),
+                expected,
+                "accepted, dialed over {over:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The address would be reached over the other network, so what refuses the dial is that
+/// no interface of the network named has a way there.
+#[tokio::test]
+async fn an_address_is_dialed_over_an_interface_of_its_network_or_not_at_all() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let b = on_both(2, &host).await?;
+    let only_wan = FakeHost::default();
+    only_wan.hold("wwan0", WWAN, "::1", 128)?;
+    let (a, _attachments) = attached(1, &only_wan, networks(Discovery::None, Discovery::None)?)?;
+    let there = *b.at.get(&name("wan")?).ok_or("b is not on it")?;
+    for (over, reached) in [
+        (Over::Network(name("radio")?), false),
+        (Over::Attachment(WLAN), false),
+        (Over::Network(NetworkName::DEFAULT), false),
+        (Over::Network(name("wan")?), true),
+    ] {
+        let to = QuicAddr { over, addr: there };
+        let (dialed, _) = tokio::join!(
+            timeout(PATIENCE, a.connect(&to)),
+            timeout(QUIET, b.transport.accept())
+        );
+        assert_eq!(dialed?.is_ok(), reached, "{over:?}");
+    }
+    Ok(())
+}
+
+/// Of two interfaces of one network, the one whose subnet holds the address goes first;
+/// the other is the fallback when the first reaches no one.
+#[tokio::test]
+async fn an_address_is_dialed_over_the_interface_whose_subnet_holds_it() -> TestResult {
+    let coverage = || -> TestResult<Coverage> {
+        let mut network = Network::new(name("wire")?);
+        network.interfaces = vec!["eth0".parse()?, "eth1".parse()?];
+        network.discovery = Discovery::None;
+        Ok(Coverage::Networks(vec![network]))
+    };
+    let host = FakeHost::default();
+    host.hold("eth0", WLAN, "::1", 128)?;
+    host.hold("eth1", WWAN, "127.0.0.1", 8)?;
+    let (a, _held) = attached(1, &host, coverage()?)?;
+    let elsewhere = FakeHost::default();
+    elsewhere.hold("eth0", WLAN, "127.0.0.1", 8)?;
+    let (b, attachments) = attached(2, &elsewhere, coverage()?)?;
+    let (_, _, there) = up(&attachments).await?;
+    let to = QuicAddr::on(name("wire")?, there);
+    let (dialed, _accepted) = tokio::join!(
+        timeout(PATIENCE, a.connect(&to)),
+        timeout(PATIENCE, b.accept())
+    );
+    assert_eq!(dialed??.attachment, Some(WWAN));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interface_that_goes_takes_its_links_and_one_that_comes_back_takes_new_ones()
+-> TestResult {
+    let (host, elsewhere) = (FakeHost::on_both()?, FakeHost::on_both()?);
+    let (a, b) = (on_both(1, &host).await?, on_both(2, &elsewhere).await?);
+    let mut links = Vec::new();
+    for text in ["radio", "wan"] {
+        let to = QuicAddr::on(
+            name(text)?,
+            *b.at.get(&name(text)?).ok_or("b is not on it")?,
+        );
+        let (dialed, accepted) = tokio::join!(a.transport.connect(&to), b.transport.accept());
+        links.push((dialed?, accepted?));
+    }
+
+    elsewhere.lose("wlan0");
+    b.attachments.rescan().await?;
+    assert_eq!(
+        next(&b.attachments).await?,
+        BeaconEvent::AttachmentDown { attachment: WLAN }
+    );
+    quiet(&b.attachments).await?;
+    let mut links = links.into_iter();
+    let (mut radio, _) = links.next().ok_or("no link")?;
+    let (mut wan, _still_held) = links.next().ok_or("no link")?;
+    assert!(
+        timeout(PATIENCE, radio.receiver.recv()).await?.is_err(),
+        "the link over the interface that went is up"
+    );
+    assert!(
+        timeout(QUIET, wan.receiver.recv()).await.is_err(),
+        "the link over the other interface went too"
+    );
+
+    elsewhere.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+    b.attachments.rescan().await?;
+    let (attachment, network, there) = up(&b.attachments).await?;
+    assert_eq!((attachment, network), (WLAN, name("radio")?));
+    let to = QuicAddr::on(network, there);
+    let (dialed, accepted) = tokio::join!(
+        timeout(PATIENCE, a.transport.connect(&to)),
+        timeout(PATIENCE, b.transport.accept())
+    );
+    assert_eq!(place(&dialed??), (Some(WLAN), network));
+    assert_eq!(place(&accepted??), (Some(WLAN), network));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interface_is_reported_again_when_its_address_changes_and_not_before() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let node = on_both(1, &host).await?;
+    node.attachments.rescan().await?;
+    quiet(&node.attachments).await?;
+    host.hold("wlan0", WLAN, "::1", 128)?;
+    node.attachments.rescan().await?;
+    let (attachment, network, addr) = up(&node.attachments).await?;
+    assert_eq!((attachment, network), (WLAN, name("radio")?));
+    assert_eq!(addr.ip().to_string(), "::1");
+    quiet(&node.attachments).await
+}
+
+/// Its links are of the network it left, so they end with it.
+#[tokio::test]
+async fn an_interface_that_moves_to_another_network_goes_down_before_it_comes_up() -> TestResult {
+    let ranged = |text, range: &str| -> TestResult<Network> {
+        let mut network = Network::new(name(text)?);
+        network.interfaces = vec![range.parse()?];
+        network.discovery = Discovery::None;
+        Ok(network)
+    };
+    let host = FakeHost::default();
+    host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+    let coverage = Coverage::Networks(vec![ranged("one", "wlan0")?, ranged("two", "wwan0")?]);
+    let (_transport, attachments) = attached(1, &host, coverage)?;
+    assert_eq!(up(&attachments).await?.1, name("one")?);
+    host.lose("wlan0");
+    host.hold("wwan0", WLAN, "127.0.0.1", 32)?;
+    attachments.rescan().await?;
+    assert_eq!(
+        next(&attachments).await?,
+        BeaconEvent::AttachmentDown { attachment: WLAN }
+    );
+    attachments.rescan().await?;
+    let (attachment, network, _) = up(&attachments).await?;
+    assert_eq!((attachment, network), (WLAN, name("two")?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_socket_stops_the_start_and_says_what_is_missing() -> TestResult {
+    let host = FakeHost::on_both()?;
+    host.refuse(Some(("wwan0", io::ErrorKind::PermissionDenied)));
+    let coverage = networks(Discovery::None, Discovery::None)?;
+    let refused = attached(1, &host, coverage)
+        .err()
+        .ok_or("started")?
+        .to_string();
+    for needle in ["wwan0", "wan", "5.7", "CAP_NET_RAW"] {
+        assert!(refused.contains(needle), "{needle}: {refused}");
+    }
+    assert!(!refused.contains("wlan0"), "{refused}");
+    Ok(())
+}
+
+/// A rescan comes every other second: what stays wrong is said once, not each time.
+#[tokio::test]
+async fn a_socket_refused_while_the_node_runs_is_reported_once_and_tried_again() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let node = on_both(1, &host).await?;
+    host.lose("wlan0");
+    node.attachments.rescan().await?;
+    let _down = next(&node.attachments).await?;
+    host.refuse(Some(("wlan0", io::ErrorKind::AddrInUse)));
+    host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+    let refused = node.attachments.rescan().await.err().ok_or("no error")?;
+    assert!(refused.to_string().contains("wlan0"), "{refused}");
+    node.attachments.rescan().await?;
+    quiet(&node.attachments).await?;
+    host.refuse(None);
+    node.attachments.rescan().await?;
+    assert_eq!(up(&node.attachments).await?.0, WLAN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interface_on_two_networks_stops_the_start_and_names_both() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let mut overlapping = Vec::new();
+    for (text, pattern) in [("one", "wlan0"), ("two", "wwan0")] {
+        let mut network = Network::new(name(text)?);
+        network.interfaces = vec![pattern.parse()?];
+        network.discovery = Discovery::None;
+        overlapping.push(network);
+    }
+    if let Some(network) = overlapping.last_mut() {
+        network.addresses = vec!["127.0.0.0/8".parse()?];
+    }
+    let ranged = Interface {
+        index: 9,
+        name: "wlan0".to_owned(),
+        loopback: false,
+        multicast: true,
+        addresses: vec![InterfaceAddress {
+            ip: "127.0.0.1".parse()?,
+            prefix: 8,
+        }],
+    };
+    let refused = attached_on(ranged, &host, Coverage::Networks(overlapping))
+        .err()
+        .ok_or("started")?
+        .to_string();
+    for needle in ["wlan0", "one", "two"] {
+        assert!(refused.contains(needle), "{needle}: {refused}");
+    }
+    Ok(())
+}
+
+/// A host with one interface, `only`, whose sockets are those of `host`.
+struct With(Interface, FakeHost);
+
+impl Host for With {
+    fn interfaces(&self) -> io::Result<Vec<Interface>> {
+        Ok(vec![self.0.clone()])
+    }
+
+    fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr> {
+        self.1.binds(on, listen)
+    }
+
+    fn bind(&self, on: &Attachment, addr: SocketAddr) -> io::Result<UdpSocket> {
+        self.1.bind(on, addr)
+    }
+}
+
+fn attached_on(
+    only: Interface,
+    host: &FakeHost,
+    coverage: Coverage,
+) -> TestResult<(QuinnTransport, Attachments)> {
+    Ok(QuinnTransport::attached(
+        "[::]:0".parse()?,
+        [1; 32],
+        &messaging_testkit::members(&[1, 2])?,
+        &QuinnConfig::default(),
+        coverage,
+        With(only, host.clone()),
+    )?)
+}
+
+/// A beacon that reads who is where from a list, writes addresses in its own way, and
+/// numbers its attachment as it likes.
+struct Lister {
+    on: Attached,
+    told: Arc<Told>,
+}
+
+#[derive(Default)]
+struct Told {
+    peer: Mutex<Option<(NodeId, SocketAddr)>>,
+    news: Notify,
+    sent: Mutex<Vec<(AttachmentId, Vec<u8>)>>,
+    made: Mutex<Vec<Attached>>,
+}
+
+impl Told {
+    fn find(&self, peer: NodeId, addr: SocketAddr) {
+        *self.peer.lock().unwrap_or_else(PoisonError::into_inner) = Some((peer, addr));
+        self.news.notify_one();
+    }
+
+    fn made(&self) -> Vec<Attached> {
+        self.made
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+const ITS_OWN_NUMBER: AttachmentId = AttachmentId::from_raw(77);
+
+impl Beacon for Lister {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        std::str::from_utf8(bytes).ok()?.parse().ok()
+    }
+
+    async fn send(&self, _attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
+        self.told
+            .sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.on.attachment, datagram));
+        Ok(())
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        loop {
+            let found = self
+                .told
+                .peer
+                .lock()
+                .map_err(|_| LinkError::new(LinkErrorKind::Closed))?
+                .take();
+            if let Some((peer, addr)) = found {
+                return Ok(BeaconEvent::PeerFound {
+                    attachment: ITS_OWN_NUMBER,
+                    peer,
+                    addrs: vec![addr.to_string().into_bytes()],
+                });
+            }
+            self.told.news.notified().await;
+        }
+    }
+}
+
+fn listing(told: &Arc<Told>) -> Discovery {
+    let told = Arc::clone(told);
+    Discovery::custom(move |on: &Attached| {
+        told.made.lock().map_err(|_| "poisoned")?.push(on.clone());
+        Ok::<_, &str>(Lister {
+            on: on.clone(),
+            told: Arc::clone(&told),
+        })
+    })
+}
+
+#[tokio::test]
+async fn what_a_beacon_of_ones_own_finds_is_dialed_over_the_interface_it_was_made_for() -> TestResult
+{
+    let host = FakeHost::on_both()?;
+    let b = on_both(2, &host).await?;
+    let there = *b.at.get(&name("wan")?).ok_or("b is not on it")?;
+    let told = Arc::new(Told::default());
+    let coverage = networks(Discovery::None, listing(&told))?;
+    let (a, attachments) = attached(1, &host, coverage)?;
+    let _radio = up(&attachments).await?;
+    let (_, network, here) = up(&attachments).await?;
+    let made = told.made();
+    let [on] = made.as_slice() else {
+        return Err(format!("made for {made:?}").into());
+    };
+    assert_eq!((on.attachment, on.network), (WWAN, network));
+    assert_eq!(
+        (on.interface.as_str(), on.addrs.as_slice()),
+        ("wwan0", &[here][..])
+    );
+
+    told.find(NodeId::from_raw(2), there);
+    let found = next(&attachments).await?;
+    let BeaconEvent::PeerFound {
+        attachment, addrs, ..
+    } = found
+    else {
+        return Err(format!("{found:?}").into());
+    };
+    assert_eq!(attachment, WWAN, "not the number the beacon made up");
+    let to = addrs
+        .first()
+        .and_then(|addr| attachments.decode_addr(attachment, addr))
+        .ok_or("an address the node cannot dial")?;
+    let (dialed, _accepted) = tokio::join!(
+        timeout(PATIENCE, a.connect(&to)),
+        timeout(PATIENCE, b.transport.accept())
+    );
+    assert_eq!(place(&dialed??), (Some(WWAN), network));
+
+    attachments.send(WLAN, b"radio".to_vec()).await?;
+    attachments.send(WWAN, b"wan".to_vec()).await?;
+    let sent = told.sent.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(sent, [(WWAN, b"wan".to_vec())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_beacon_is_gone_with_its_interface_and_made_again_when_the_address_changes() -> TestResult
+{
+    let host = FakeHost::on_both()?;
+    let told = Arc::new(Told::default());
+    let coverage = networks(Discovery::None, listing(&told))?;
+    let (_transport, attachments) = attached(1, &host, coverage)?;
+    for _ in 0..2 {
+        let _up = up(&attachments).await?;
+    }
+    quiet(&attachments).await?;
+    host.hold("wlan0", WLAN, "::1", 128)?;
+    attachments.rescan().await?;
+    let _radio = up(&attachments).await?;
+    assert_eq!(told.made().len(), 1, "made again for another interface");
+    host.hold("wwan0", WWAN, "127.0.0.1", 32)?;
+    attachments.rescan().await?;
+    let (_, _, here) = up(&attachments).await?;
+    quiet(&attachments).await?;
+    assert_eq!(
+        told.made().last().map(|on| on.addrs.clone()),
+        Some(vec![here])
+    );
+    host.lose("wwan0");
+    attachments.rescan().await?;
+    let _down = next(&attachments).await?;
+    told.find(NodeId::from_raw(2), here);
+    quiet(&attachments).await?;
+    assert_eq!(
+        Arc::strong_count(&told),
+        2,
+        "the test and the maker hold it: a beacon outlived its interface"
+    );
+    Ok(())
+}

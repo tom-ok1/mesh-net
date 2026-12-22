@@ -590,6 +590,7 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
         assert_eq!(at_a.origin(), admin::LinkOrigin::Accepted, "{at_a:?}");
         assert_eq!(at_b.origin(), admin::LinkOrigin::DialedStatic, "{at_b:?}");
         for link in [at_a, at_b] {
+            assert_eq!(link.network, "default", "{link:?}");
             assert!(link.heard, "{link:?}");
             let heard_ago_ms = link.heard_ago_ms.ok_or("two-way but never heard")?;
             assert!(
@@ -624,6 +625,7 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
             candidates,
             [admin::PeerCandidate {
                 peer: Some(1),
+                network: "default".to_owned(),
                 source: Some(admin::peer_candidate::Source::StaticAddress(
                     admin::StaticAddress { index: 0 }
                 )),

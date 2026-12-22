@@ -38,6 +38,7 @@ pub(super) struct Connections {
     replaced: BTreeSet<LinkId>,
     last_reached: BTreeMap<StaticId, NodeId>,
     statics: u32,
+    static_networks: BTreeMap<StaticId, NetworkName>,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, InFlight>,
     tried: BTreeSet<FindingId>,
@@ -65,6 +66,7 @@ impl Connections {
                 Topology::Adaptive => Some(Adaptive::default()),
             },
             statics: 0,
+            static_networks: BTreeMap::new(),
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             tried: BTreeSet::new(),
@@ -72,9 +74,10 @@ impl Connections {
         }
     }
 
-    pub(super) fn add_static(&mut self, now: Time, _network: NetworkName) -> StaticId {
+    pub(super) fn add_static(&mut self, now: Time, network: NetworkName) -> StaticId {
         let id = StaticId(self.statics);
         self.statics += 1;
+        self.static_networks.insert(id, network);
         self.targets.insert(DialTarget::Static(id), self.fresh(now));
         id
     }
@@ -596,6 +599,11 @@ impl Connections {
             };
             Some(PeerCandidate {
                 peer: self.last_reached.get(&id).copied(),
+                network: self
+                    .static_networks
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(NetworkName::DEFAULT),
                 source: CandidateSource::Static { index: id.0 },
                 state: self.state(now, *target, known, links),
                 last_failure: schedule.failed,
@@ -603,10 +611,14 @@ impl Connections {
         });
         let discovered = known.peers().map(|&peer| {
             let target = DialTarget::Peer(peer);
+            let attachment = known.latest_attachment(peer);
             PeerCandidate {
                 peer: Some(peer),
+                network: attachment
+                    .and_then(|heard_on| self.attachments.get(&heard_on).copied())
+                    .unwrap_or(NetworkName::DEFAULT),
                 source: CandidateSource::Discovered {
-                    attachment: known.latest_attachment(peer).map(AttachmentId::as_raw),
+                    attachment: attachment.map(AttachmentId::as_raw),
                 },
                 state: self.state(now, target, known, links),
                 last_failure: self

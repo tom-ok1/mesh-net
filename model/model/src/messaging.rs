@@ -91,6 +91,7 @@ pub struct LinkStateRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCandidate {
     pub peer: Option<NodeId>,
+    pub network: NetworkName,
     pub source: CandidateSource,
     pub state: CandidateState,
     pub last_failure: Option<DialFailure>,

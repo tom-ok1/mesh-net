@@ -93,6 +93,7 @@ pub(crate) fn link(info: LinkInfo) -> admin::Link {
         peer: node(info.peer),
         origin: origin.into(),
         attachment: info.attachment,
+        network: info.network.to_string(),
         heard: info.heard,
         two_way: info.two_way,
         up_for_ms: ms(info.up_for),
@@ -161,6 +162,7 @@ pub(crate) fn peer_candidate(candidate: PeerCandidate) -> admin::PeerCandidate {
     });
     admin::PeerCandidate {
         peer: candidate.peer.map(node),
+        network: candidate.network.to_string(),
         source: Some(source),
         state: state.into(),
         retry_in_ms,
@@ -365,6 +367,8 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 
 #[cfg(test)]
 mod tests {
+    use coordination_node::NetworkName;
+
     use super::*;
 
     fn messaging_status() -> MessagingStatus {
@@ -500,6 +504,7 @@ mod tests {
             peer: id(4),
             origin: LinkOrigin::DialedStatic,
             attachment: Some(3),
+            network: NetworkName::new("wan-a").unwrap(),
             heard: true,
             two_way: true,
             up_for: Duration::from_millis(12_345),
@@ -521,6 +526,7 @@ mod tests {
                 peer: 4,
                 origin: admin::LinkOrigin::DialedStatic.into(),
                 attachment: Some(3),
+                network: "wan-a".to_owned(),
                 heard: true,
                 two_way: true,
                 up_for_ms: 12_345,
@@ -545,6 +551,7 @@ mod tests {
             peer: id(0),
             origin: LinkOrigin::Accepted,
             attachment: None,
+            network: NetworkName::DEFAULT,
             heard: false,
             two_way: false,
             up_for: Duration::MAX,
@@ -659,6 +666,7 @@ mod tests {
         for (state, wanted, retry_in_ms) in cases {
             let candidate = PeerCandidate {
                 peer: Some(id(8)),
+                network: NetworkName::DEFAULT,
                 source: CandidateSource::Discovered { attachment: None },
                 state,
                 last_failure: None,
@@ -676,6 +684,7 @@ mod tests {
     fn a_candidate_says_where_it_came_from_whom_it_reached_and_why_its_dial_failed() {
         let unreached = PeerCandidate {
             peer: None,
+            network: NetworkName::new("radio").unwrap(),
             source: CandidateSource::Static { index: 2 },
             state: CandidateState::Waiting {
                 retry_in: Duration::from_millis(1_250),
@@ -686,6 +695,7 @@ mod tests {
             peer_candidate(unreached),
             admin::PeerCandidate {
                 peer: None,
+                network: "radio".to_owned(),
                 source: Some(admin::peer_candidate::Source::StaticAddress(
                     admin::StaticAddress { index: 2 }
                 )),
@@ -696,6 +706,7 @@ mod tests {
         );
         let distrusted = PeerCandidate {
             peer: Some(id(0)),
+            network: NetworkName::DEFAULT,
             source: CandidateSource::Discovered {
                 attachment: Some(0),
             },
@@ -706,6 +717,7 @@ mod tests {
             peer_candidate(distrusted),
             admin::PeerCandidate {
                 peer: Some(0),
+                network: "default".to_owned(),
                 source: Some(admin::peer_candidate::Source::Discovered(
                     admin::DiscoveredPeer {
                         attachment: Some(0)

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use coordination_node::{
     CoordinationHandle, DEFAULT_SEND_WINDOW, Discovery, EntityId, EntityKind, MemberRecord,
-    MeshConfig, MeshId, NewEntity, Outcome, QuicConfig, SeedError, ServerEvent, TaskKind,
+    MeshConfig, MeshId, Networks, NewEntity, Outcome, QuicConfig, SeedError, ServerEvent, TaskKind,
     TaskState,
 };
 
@@ -66,10 +66,14 @@ fn two_generated_seeds_differ() -> Result<(), SeedError> {
 #[test]
 fn a_new_config_dials_nothing_discovers_and_has_the_default_tuning() -> Result<(), Box<dyn Error>> {
     let config = QuicConfig::new("[::]:7300".parse()?);
-    assert!(config.dial.is_empty());
-    assert_ne!(config.discovery, Discovery::Off);
+    assert_eq!(
+        config.networks,
+        Networks::Unlisted {
+            discovery: Discovery::LINK_LOCAL,
+            seeds: Vec::new()
+        }
+    );
     assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
-    assert!(config.interface_preference.is_empty());
     Ok(())
 }
 

@@ -423,6 +423,7 @@ mod tests {
                     peer: 2,
                     origin: admin::LinkOrigin::DialedStatic.into(),
                     attachment: Some(3),
+                    network: "radio".to_owned(),
                     heard: true,
                     two_way: true,
                     up_for_ms: 1_500,
@@ -452,6 +453,7 @@ mod tests {
                     "peer": 2,
                     "origin": "LINK_ORIGIN_DIALED_STATIC",
                     "attachment": 3,
+                    "network": "radio",
                     "heard": true,
                     "two_way": true,
                     "up_for_ms": 1500,
@@ -471,6 +473,7 @@ mod tests {
                     "peer": 3,
                     "origin": "LINK_ORIGIN_UNSPECIFIED",
                     "attachment": null,
+                    "network": "",
                     "heard": false,
                     "two_way": false,
                     "up_for_ms": 0,
@@ -586,6 +589,7 @@ mod tests {
             candidates: vec![
                 admin::PeerCandidate {
                     peer: Some(1),
+                    network: "wan-a".to_owned(),
                     source: Some(admin::peer_candidate::Source::StaticAddress(
                         admin::StaticAddress { index: 0 },
                     )),
@@ -609,6 +613,7 @@ mod tests {
             json!({"candidates": [
                 {
                     "peer": 1,
+                    "network": "wan-a",
                     "static_address": {"index": 0},
                     "discovered": null,
                     "state": "CANDIDATE_STATE_WAITING",
@@ -617,6 +622,7 @@ mod tests {
                 },
                 {
                     "peer": 4,
+                    "network": "",
                     "static_address": null,
                     "discovered": {"attachment": null},
                     "state": "CANDIDATE_STATE_FULL",
@@ -625,6 +631,7 @@ mod tests {
                 },
                 {
                     "peer": null,
+                    "network": "",
                     "static_address": null,
                     "discovered": null,
                     "state": "CANDIDATE_STATE_UNSPECIFIED",
@@ -715,6 +722,7 @@ mod tests {
                 admin::Link {
                     id: 7,
                     peer: 2,
+                    network: "radio".to_owned(),
                     two_way: true,
                     transport: Some(admin::LinkSample {
                         rtt_us: 250,
@@ -737,6 +745,7 @@ mod tests {
             lines
                 .get(1)
                 .is_some_and(|line| line.starts_with("  id=7 peer=2 ")
+                    && line.contains(" network=radio ")
                     && line.contains(" two_way=true ")
                     && line.contains(" transport.rtt_us=250 ")),
             "{printed}"

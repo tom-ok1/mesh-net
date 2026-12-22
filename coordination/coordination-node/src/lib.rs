@@ -18,15 +18,16 @@ pub use coordination_proto::{
 };
 use coordination_proto::{Engine, Output, ServerId};
 pub use messaging_node::{
-    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
-    MemberRecord, MeshConfig, MeshId, NetworkName, Notice, Notices, PeeringConfig, QuicConfig,
-    RecordTextError, RuntimeConfig, StartError as MessagingStartError, Topology, public_key,
+    AddressRange, Attached, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError,
+    InterfacePattern, Issuer, ListedNetwork, MemberRecord, MeshConfig, MeshId, Networks,
+    NetworksError, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
+    StartError as MessagingStartError, Topology, public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{
-    CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
-    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
-    Status as MessagingStatus,
+    CandidateSource, CandidateState, Cost, Counters as MessagingCounters, DialFailure, LinkInfo,
+    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NetworkName, NetworkNameError, NodeId,
+    PeerCandidate, Route, RuntimeError, Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
