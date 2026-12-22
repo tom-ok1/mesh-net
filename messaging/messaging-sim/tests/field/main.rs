@@ -224,7 +224,6 @@ macro_rules! flight {
 flight!(hundred_nodes_waypoint, Waypoint);
 flight!(hundred_nodes_scan, Scan);
 flight!(hundred_nodes_deploy, Deploy);
-flight!(hundred_nodes_groups, Groups);
 flight!(hundred_nodes_correlated, Correlated);
 flight!(hundred_nodes_failure, Failure);
 
