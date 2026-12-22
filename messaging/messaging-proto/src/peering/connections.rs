@@ -17,13 +17,13 @@ struct Schedule {
     not_before: Time,
     backoff_ms: u64,
     failed: Option<DialFailure>,
+    found_untried: bool,
 }
 
 #[derive(Debug, Default)]
 struct InFlight {
     on: Option<AttachmentId>,
     next: VecDeque<(AttachmentId, Vec<u8>)>,
-    found_anew: bool,
 }
 
 #[derive(Debug)]
@@ -171,6 +171,7 @@ impl Connections {
         }
         if known.is_found(link.peer) {
             self.leave_first_dial_to_lower(now, link.peer);
+            self.bring_untried_forward(now, DialTarget::Peer(link.peer));
         }
         Some(link.peer)
     }
@@ -185,7 +186,6 @@ impl Connections {
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
         let rest = self.in_flight.remove(&target);
-        let found_anew = rest.as_ref().is_some_and(|dial| dial.found_anew);
         if let DialTarget::Peer(peer) = target
             && let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
             && let Some((attachment, addr)) = self.next_address(peer, &mut dial, known, links)
@@ -203,8 +203,10 @@ impl Connections {
             self.last_reached.remove(&id);
         }
         self.back_off(now, target, Some(why));
-        if found_anew {
-            self.shorten_backoff(now, target);
+        if let DialTarget::Peer(peer) = target
+            && !self.is_linked(links, peer)
+        {
+            self.bring_untried_forward(now, target);
         }
     }
 
@@ -221,17 +223,31 @@ impl Connections {
 
     pub(super) fn heard(&mut self, now: Time, accepted: Accepted, known: &Known, links: &Links) {
         match accepted {
-            Accepted::NewPeer => self.reselect(now, known),
-            Accepted::GainedAddrs(peer) => self.due_now(now, DialTarget::Peer(peer)),
+            Accepted::NewPeer(peer) => {
+                self.reselect(now, known);
+                let fresh = self.fresh(now.plus_millis(self.config.select_hold_ms));
+                if self.is_linked(links, peer)
+                    && let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
+                {
+                    *schedule = Schedule {
+                        found_untried: schedule.found_untried,
+                        ..fresh
+                    };
+                }
+            }
+            Accepted::GainedAddrs(peer) => {
+                if self.is_linked(links, peer) || self.dials_what_it_hears(peer, known) {
+                    self.due_now(now, DialTarget::Peer(peer));
+                }
+            }
             Accepted::KnownPeer(peer) => {
                 let waiting = self
                     .targets
                     .get(&DialTarget::Peer(peer))
                     .is_some_and(|schedule| schedule.failed.is_some());
-                let dials_what_it_hears = self.me < peer || !known.is_found(peer);
                 if waiting
-                    && dials_what_it_hears
-                    && known.is_addressed(peer)
+                    && self.dials_what_it_hears(peer, known)
+                    && known.announced_an_address(peer)
                     && !self.is_linked(links, peer)
                 {
                     self.due_now(now, DialTarget::Peer(peer));
@@ -251,18 +267,21 @@ impl Connections {
         if matches!(found, Found::First) {
             self.reselect(now, known);
         }
+        let target = DialTarget::Peer(peer);
+        if let Some(schedule) = self.targets.get_mut(&target) {
+            schedule.found_untried = true;
+        }
         if self.is_linked(links, peer) {
             return;
         }
         if matches!(found, Found::First) {
             self.leave_first_dial_to_lower(now, peer);
         }
-        let target = DialTarget::Peer(peer);
-        if let Some(dial) = self.in_flight.get_mut(&target) {
-            dial.found_anew = true;
-        } else {
-            self.shorten_backoff(now, target);
-        }
+        self.bring_untried_forward(now, target);
+    }
+
+    fn dials_what_it_hears(&self, peer: NodeId, known: &Known) -> bool {
+        self.me < peer || !known.is_found(peer)
     }
 
     pub(super) fn reselect(&mut self, now: Time, known: &Known) {
@@ -330,9 +349,13 @@ impl Connections {
                 InFlight {
                     on: Some(attachment),
                     next,
-                    found_anew: false,
                 },
             );
+            if !self.is_linked(links, peer)
+                && let Some(schedule) = self.targets.get_mut(&target)
+            {
+                schedule.found_untried = false;
+            }
         }
     }
 
@@ -350,6 +373,7 @@ impl Connections {
             not_before: Time::ZERO,
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
+            found_untried: false,
         }
     }
 
@@ -383,9 +407,9 @@ impl Connections {
             let delay = self.rng.jittered(base);
             *schedule = Schedule {
                 next_attempt: now.plus_millis(delay).max(schedule.not_before),
-                not_before: schedule.not_before,
                 backoff_ms: base.saturating_mul(2).min(cap),
                 failed,
+                ..*schedule
             };
         }
     }
@@ -411,9 +435,13 @@ impl Connections {
         }
     }
 
-    fn shorten_backoff(&mut self, now: Time, target: DialTarget) {
+    fn bring_untried_forward(&mut self, now: Time, target: DialTarget) {
+        if self.in_flight.contains_key(&target) {
+            return;
+        }
         let soon = now.plus_millis(self.config.backoff_min_ms);
         if let Some(schedule) = self.targets.get_mut(&target)
+            && schedule.found_untried
             && schedule.failed.is_some()
         {
             schedule.next_attempt = schedule.next_attempt.min(soon.max(schedule.not_before));
@@ -444,12 +472,12 @@ impl Connections {
                 last_failure: schedule.failed,
             })
         });
-        let discovered = known.peers().map(|peer| {
-            let target = DialTarget::Peer(*peer);
+        let discovered = known.peers().map(|&peer| {
+            let target = DialTarget::Peer(peer);
             PeerCandidate {
-                peer: Some(*peer),
+                peer: Some(peer),
                 source: CandidateSource::Discovered {
-                    attachment: known.latest_attachment(*peer).map(AttachmentId::as_raw),
+                    attachment: known.latest_attachment(peer).map(AttachmentId::as_raw),
                 },
                 state: self.state(now, target, known, links),
                 last_failure: self
@@ -531,20 +559,25 @@ impl Connections {
         let floor = to_peer().map(|(_, link)| link.preference).max();
         let unlinked =
             floor.is_none() && !self.last_reached.values().any(|reached| *reached == peer);
-        known
-            .addresses(peer)
-            .filter_map(move |(attachment, heard)| {
-                let first = unlinked && (self.me < peer || !heard.signed);
-                let preference = self
-                    .attachments
-                    .get(&attachment)
-                    .copied()
-                    .unwrap_or_default();
-                let preferred = heard.signed
-                    && floor.is_some_and(|floor| preference > floor)
-                    && !to_peer().any(|(_, link)| link.attachment == Some(attachment));
-                (first || preferred).then_some((attachment, heard, preference))
-            })
+        let on = move |attachment: AttachmentId| {
+            self.attachments
+                .get(&attachment)
+                .copied()
+                .unwrap_or_default()
+        };
+        let announced = known
+            .announced(peer)
+            .map(move |(attachment, heard)| (attachment, heard, on(attachment)))
+            .filter(move |(attachment, _, preference)| {
+                let preferred = floor.is_some_and(|floor| *preference > floor)
+                    && !to_peer().any(|(_, link)| link.attachment == Some(*attachment));
+                (unlinked && self.me < peer) || preferred
+            });
+        let found = known
+            .found(peer)
+            .filter(move |_| unlinked)
+            .map(move |(attachment, heard)| (attachment, heard, on(attachment)));
+        announced.chain(found)
     }
 
     fn linked<'a>(&'a self, links: &'a Links) -> impl Iterator<Item = (LinkId, &'a Link)> {

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
@@ -17,7 +17,6 @@ type PerAttachment = (NodeId, AttachmentId);
 pub(super) struct Heard {
     pub(super) addrs: AddrList,
     pub(super) last: Time,
-    pub(super) signed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -148,18 +147,22 @@ impl Pacing {
     }
 }
 
+type HeardOn = BTreeMap<AttachmentId, Heard>;
+
 #[derive(Debug, Default)]
 pub(super) struct Known {
-    by_peer: BTreeMap<NodeId, BTreeMap<AttachmentId, Heard>>,
+    announced: BTreeMap<NodeId, HeardOn>,
+    found: BTreeMap<NodeId, HeardOn>,
 }
 
 impl Known {
     pub(super) fn peers(&self) -> impl Iterator<Item = &NodeId> {
-        self.by_peer.keys()
+        let either: BTreeSet<&NodeId> = self.announced.keys().chain(self.found.keys()).collect();
+        either.into_iter()
     }
 
-    pub(super) fn addresses(&self, peer: NodeId) -> impl Iterator<Item = (AttachmentId, &Heard)> {
-        self.by_peer
+    pub(super) fn announced(&self, peer: NodeId) -> impl Iterator<Item = (AttachmentId, &Heard)> {
+        self.announced
             .get(&peer)
             .into_iter()
             .flatten()
@@ -167,26 +170,44 @@ impl Known {
             .map(|(attachment, heard)| (*attachment, heard))
     }
 
-    pub(super) fn is_addressed(&self, peer: NodeId) -> bool {
-        self.addresses(peer).next().is_some()
+    pub(super) fn found(&self, peer: NodeId) -> impl Iterator<Item = (AttachmentId, &Heard)> {
+        self.found
+            .get(&peer)
+            .into_iter()
+            .flatten()
+            .map(|(attachment, heard)| (*attachment, heard))
+    }
+
+    pub(super) fn announced_an_address(&self, peer: NodeId) -> bool {
+        self.announced(peer).next().is_some()
     }
 
     pub(super) fn is_found(&self, peer: NodeId) -> bool {
-        self.addresses(peer).any(|(_, heard)| !heard.signed)
+        self.found(peer).next().is_some()
     }
 
     pub(super) fn latest_attachment(&self, peer: NodeId) -> Option<AttachmentId> {
-        self.by_peer
-            .get(&peer)?
-            .iter()
+        [&self.announced, &self.found]
+            .into_iter()
+            .filter_map(|by_peer| by_peer.get(&peer))
+            .flatten()
             .min_by_key(|(attachment, heard)| (Reverse(heard.last), **attachment))
             .map(|(attachment, _)| *attachment)
+    }
+
+    fn forget_found(&mut self, peer: NodeId, attachment: AttachmentId) {
+        if let Some(on) = self.found.get_mut(&peer) {
+            on.remove(&attachment);
+            if on.is_empty() {
+                self.found.remove(&peer);
+            }
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Accepted {
-    NewPeer,
+    NewPeer(NodeId),
     GainedAddrs(NodeId),
     KnownPeer(NodeId),
 }
@@ -278,12 +299,16 @@ impl Announcements {
                 seen.give_back_due = None;
             }
         }
-        for heard in self.known.by_peer.values_mut() {
+        for heard in self.known.announced.values_mut() {
             heard.remove(&attachment);
         }
         self.known
-            .by_peer
+            .announced
             .retain(|peer, heard| !heard.is_empty() || linked(*peer));
+        self.known.found.retain(|_, heard| {
+            heard.remove(&attachment);
+            !heard.is_empty()
+        });
         true
     }
 
@@ -331,23 +356,21 @@ impl Announcements {
             bytes: bytes.to_vec(),
         });
         seen.give_back_due = None;
-        let was_known = self.known.by_peer.contains_key(&origin);
-        let addressed_before = self.known.is_addressed(origin);
-        self.known.by_peer.entry(origin).or_default().insert(
-            attachment,
-            Heard {
-                addrs,
-                last: now,
-                signed: true,
-            },
-        );
-        let addressed = self.known.is_addressed(origin);
+        let was_known = self.known.announced.contains_key(&origin);
+        let addressed_before = self.known.announced_an_address(origin);
+        self.known.forget_found(origin, attachment);
+        self.known
+            .announced
+            .entry(origin)
+            .or_default()
+            .insert(attachment, Heard { addrs, last: now });
+        let addressed = self.known.announced_an_address(origin);
         if addressed && could_link(origin) {
             self.pacing
                 .bring_forward(now, !was_known, &self.config, &mut self.rng);
         }
         Some(if !was_known {
-            Accepted::NewPeer
+            Accepted::NewPeer(origin)
         } else if addressed && !addressed_before {
             Accepted::GainedAddrs(origin)
         } else {
@@ -370,26 +393,20 @@ impl Announcements {
         {
             return None;
         }
-        let on = self.known.by_peer.entry(peer).or_default();
-        let first = on.values().all(|heard| heard.signed);
+        let announced = self.known.announced.get(&peer);
+        if announced.is_some_and(|on| on.contains_key(&attachment)) {
+            return None;
+        }
+        let on = self.known.found.entry(peer).or_default();
+        let first = on.is_empty();
         let Some(held) = on.get_mut(&attachment) else {
-            on.insert(
-                attachment,
-                Heard {
-                    addrs,
-                    last: now,
-                    signed: false,
-                },
-            );
+            on.insert(attachment, Heard { addrs, last: now });
             return Some(if first {
                 Found::First
             } else {
                 Found::OnNewAttachment
             });
         };
-        if held.signed {
-            return None;
-        }
         held.last = now;
         let before = std::mem::replace(&mut held.addrs, addrs);
         let anew = held
@@ -402,9 +419,12 @@ impl Announcements {
 
     #[must_use]
     pub(super) fn expire_unlinked(&mut self, now: Time, peer: NodeId) -> bool {
-        match self.known.by_peer.get_mut(&peer) {
+        for heard in self.known.found.get_mut(&peer).into_iter().flatten() {
+            heard.1.last = heard.1.last.max(now);
+        }
+        match self.known.announced.get_mut(&peer) {
             Some(heard) if heard.is_empty() => {
-                self.known.by_peer.remove(&peer);
+                self.known.announced.remove(&peer);
                 true
             }
             Some(heard) => {
@@ -453,22 +473,27 @@ impl Announcements {
     #[must_use]
     pub(super) fn expire(&mut self, now: Time, linked: impl Fn(NodeId) -> bool) -> bool {
         let expiry = self.config.expiry_ms;
-        let before = self.known.by_peer.len();
-        self.known.by_peer.retain(|peer, heard| {
-            if linked(*peer) {
-                return true;
-            }
-            heard.retain(|_, h| now.millis_since(h.last) < expiry);
-            !heard.is_empty()
-        });
-        self.known.by_peer.len() != before
+        let mut expired = false;
+        for by_peer in [&mut self.known.announced, &mut self.known.found] {
+            let before = by_peer.len();
+            by_peer.retain(|peer, heard| {
+                if linked(*peer) {
+                    return true;
+                }
+                heard.retain(|_, h| now.millis_since(h.last) < expiry);
+                !heard.is_empty()
+            });
+            expired |= by_peer.len() != before;
+        }
+        expired
     }
 
     pub(super) fn poll_timeout(&self, linked: impl Fn(NodeId) -> bool) -> Option<Time> {
         let announce = (!self.attachments.is_empty()).then_some(self.pacing.next_announce);
         self.known
-            .by_peer
+            .announced
             .iter()
+            .chain(&self.known.found)
             .filter(|(peer, _)| !linked(**peer))
             .flat_map(|(_, heard)| heard.values())
             .map(|h| h.last.plus_millis(self.config.expiry_ms))
