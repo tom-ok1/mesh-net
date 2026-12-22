@@ -80,8 +80,8 @@ impl Adaptive {
                         network: *network,
                     };
                     (
-                        *failed,
                         self.tried.get(&on).copied(),
+                        *failed,
                         graph.reached.contains(peer),
                         rank(me, *peer),
                     )

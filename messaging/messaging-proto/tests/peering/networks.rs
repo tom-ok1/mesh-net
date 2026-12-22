@@ -12,7 +12,7 @@ use crate::{
 use messaging_identity::public_key;
 use messaging_proto::{
     CandidateSource, CandidateState, Dial, DialTarget, LinkKind, NetworkName, PeeringConfig,
-    Refused, Run, StaticId, Time,
+    Refused, Run, StaticId, Time, Topology,
 };
 use messaging_wire::{
     AddrList, Announce, Cost, NeighborList, NetworkStatement, NetworkTable, NodeId,
@@ -265,6 +265,60 @@ fn a_dial_in_flight_takes_a_slot_on_its_own_network_only() -> TestResult {
         dialed.push(dialed_at(&drain(&mut d), ids[seed]).len());
     }
     assert_eq!(dialed, [1, 0, 1, 0]);
+    Ok(())
+}
+
+/// A dial into silence takes 18 s to fail, as over QUIC, and the peers that do not answer
+/// are heard all along. With one slot on each network, a peer that would answer is
+/// dialed once each of them had its turn, whatever its id.
+#[test]
+fn peers_that_are_heard_and_do_not_answer_leave_the_free_slot_to_the_others_in_turn() -> TestResult
+{
+    const SILENCE_MS: u64 = 18_000;
+    let seeds = seeds_ascending(5);
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        let config = PeeringConfig {
+            topology,
+            max_neighbors: 1,
+            ..CONFIG
+        };
+        let mut d = peering_side_with(seeds[0], &seeds, config)?;
+        d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+        let mut failing: BTreeMap<u64, Vec<DialTarget>> = BTreeMap::new();
+        let mut dialed: BTreeMap<DialTarget, Vec<u64>> = BTreeMap::new();
+        for ms in (0..400_000).step_by(100) {
+            for target in failing.remove(&ms).unwrap_or_default() {
+                d.dial_failed(at(ms), target);
+            }
+            if ms % CONFIG.announce_interval_ms == 0 {
+                for seed in &seeds[1..] {
+                    for attachment in [ATTACHMENT, ATTACHMENT2] {
+                        d.receive(at(ms), attachment, &announcement(*seed, 1 + ms, "a")?);
+                    }
+                }
+            }
+            d.handle_timeout(at(ms));
+            for output in drain(&mut d) {
+                if let PeeringOutput::Dial(dial) = output {
+                    failing
+                        .entry(ms + SILENCE_MS)
+                        .or_default()
+                        .push(dial.target());
+                    dialed.entry(dial.target()).or_default().push(ms);
+                }
+            }
+        }
+        assert_eq!(dialed.len(), 8, "{topology:?}: {dialed:?}");
+        let turn = 4 * (SILENCE_MS + CONFIG.backoff_max_ms);
+        for (target, times) in dialed {
+            let longest = times.windows(2).map(|two| two[1] - two[0]).max();
+            let first = times.first().copied();
+            assert!(
+                first.max(longest) <= Some(turn),
+                "{topology:?} {target:?}: {times:?}"
+            );
+        }
+    }
     Ok(())
 }
 

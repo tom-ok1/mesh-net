@@ -6,7 +6,7 @@ use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
     LsaRequestDrop, MessageClass, MessageError, NetworkName, PeeringConfig, PublishDrop,
-    RequestError, RequestId, Run, Time, Timeout, Unroutable,
+    RequestError, RequestId, Run, Time, Timeout, Topology, Unroutable,
 };
 use messaging_testkit::on_default;
 use messaging_wire::{
@@ -75,6 +75,7 @@ fn a_config_with_fast_hellos_is_valid_and_one_refreshing_lsas_too_slowly_is_not(
 fn the_default_peering_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_is_not() {
     assert!(PeeringConfig::default().validate().is_ok());
     assert_eq!(PeeringConfig::default().max_neighbors, 10);
+    assert_eq!(PeeringConfig::default().topology, Topology::Adaptive);
     let broken = PeeringConfig {
         expiry_ms: 1,
         ..PeeringConfig::default()

@@ -472,6 +472,45 @@ fn a_peer_whose_last_dial_failed_is_selected_after_the_others() -> TestResult {
     Ok(())
 }
 
+/// A peer whose dial failed is not passed over for good by one that is heard again after
+/// each failed dial: of the two, the one tried longest ago is selected.
+#[test]
+fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail() -> TestResult {
+    let node = node(&[1, 2, 3], Config::default())?;
+    let mut adaptive = Adaptive::default();
+    let mut select = |now: u64, failed: Option<u8>| {
+        let candidates = [2, 3].map(|peer| Candidate {
+            peer: id(peer),
+            failed: failed == Some(peer),
+        });
+        let crowd = Crowd {
+            known: 2,
+            candidates: candidates.into(),
+            releasable: Vec::new(),
+        };
+        let now = Time::from_millis(now);
+        adaptive.review(
+            now,
+            &node.surroundings(),
+            &BTreeMap::from([(NETWORK, crowd)]),
+        );
+        let on = |peer| PeerOn {
+            peer: id(peer),
+            network: NETWORK,
+        };
+        let selected = [2, 3].into_iter().find(|peer| adaptive.selects(on(*peer)));
+        if let Some(peer) = selected {
+            adaptive.dialed(now, on(peer));
+        }
+        selected.ok_or("none selected")
+    };
+    let first = select(1, None)?;
+    let second = select(2, Some(first))?;
+    assert_ne!(first, second);
+    assert_eq!(select(3, Some(first))?, first);
+    Ok(())
+}
+
 /// Every node of the crowd is on the radio and on the wire. On the radio all are linked
 /// to all, on the wire each to node 1 only: the radio is no detour for a wire.
 #[test]
