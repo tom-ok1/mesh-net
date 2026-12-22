@@ -152,7 +152,7 @@ impl Radio {
             .entry((from, to, application))
             .or_insert_with(|| {
                 let mut mix = SplitMix64::new(
-                    self.seed
+                    SplitMix64::new(self.seed).next_u64()
                         ^ u64::try_from(from).unwrap_or_default().rotate_left(32)
                         ^ u64::try_from(to).unwrap_or_default()
                         ^ (u64::from(application) << 63),
@@ -260,7 +260,7 @@ impl Radio {
 
 #[cfg(test)]
 mod tests {
-    use super::{QUEUE_US, Radio};
+    use super::{QUEUE_US, Radio, Reception, Time, Violation};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroU64;
@@ -272,6 +272,53 @@ mod tests {
         assert_eq!(radio.reserve_slot(0, 1, Some(2), 1), Some(QUEUE_US + 1));
         assert_eq!(radio.reserve_slot(0, 1, Some(3), 1), None);
         assert_eq!(radio.reserve_slot(0, 3, None, 1), Some(1));
+    }
+
+    fn draws(seed: u64, from: usize, to: usize) -> Result<Vec<bool>, Violation> {
+        let mut radio = Radio::new(seed, NonZeroU64::MIN, 0);
+        let half = Reception::new(500, 2, 100)?;
+        radio.profiles.insert((from, to), half);
+        Ok((0..64).map(|_| radio.heard(from, to, false)).collect())
+    }
+
+    #[test]
+    fn neighbouring_seeds_share_no_loss_pattern() -> Result<(), Violation> {
+        let mut patterns = BTreeSet::new();
+        for seed in 0..8 {
+            for from in 0..8 {
+                for to in (0..8).filter(|to| *to != from) {
+                    let new = patterns.insert(draws(seed, from, to)?);
+                    assert!(new, "seed {seed} repeats a pattern at {from} to {to}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_broadcast_takes_airtime_of_its_sender_alone_and_can_be_lost() -> Result<(), Violation> {
+        let mut radio = Radio::new(0, NonZeroU64::new(1_000).unwrap_or(NonZeroU64::MIN), 0);
+        radio.profiles.insert((0, 1), Reception::new(0, 2, 100)?);
+        let sent = radio.broadcast(Time::ZERO, 0, 10);
+        assert_eq!(sent, Some(Time::from_millis(10)));
+        assert_eq!(
+            radio.broadcast(Time::ZERO, 0, 10),
+            Some(Time::from_millis(20))
+        );
+        assert_eq!(radio.reserve_slot(0, 1, None, 1), Some(1));
+        assert_eq!(radio.receive_broadcast(Time::ZERO, 0, 1), None);
+        assert!(radio.receive_broadcast(Time::ZERO, 0, 2).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_handshake_needs_both_directions() -> Result<(), Violation> {
+        for (deaf, expected) in [((0, 1), false), ((1, 0), false), ((0, 2), true)] {
+            let mut radio = Radio::new(0, NonZeroU64::MIN, 0);
+            radio.profiles.insert(deaf, Reception::new(0, 2, 100)?);
+            assert_eq!(radio.handshake(0, 1), expected);
+        }
+        Ok(())
     }
 
     fn compare_with_microsecond_slots(
