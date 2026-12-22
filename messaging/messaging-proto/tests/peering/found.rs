@@ -8,7 +8,7 @@ use crate::{
 };
 use messaging_proto::{
     AttachmentId, CandidateSource, DialFailure, DialTarget, LinkKind, PeeringConfig, Preference,
-    Time,
+    Time, Topology,
 };
 use messaging_wire::{AddrList, NodeId};
 
@@ -1197,5 +1197,95 @@ fn a_peer_found_again_after_it_expired_is_dialed_at_once() -> TestResult {
     }
     d.found(at(now), ATTACHMENT, peer, addrs("old")?);
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("old")?)]);
+    Ok(())
+}
+
+/// On the adaptive topology either id dials what it knows, so neither waits for the
+/// other, and a peer is dialed at a review of the node.
+#[test]
+fn either_id_dials_a_found_peer_on_the_adaptive_topology_and_backs_off() -> TestResult {
+    const REVIEWS_MS: u64 = 2_000;
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        announce_interval_ms: 60_000,
+        expiry_ms: 200_000,
+        ..CONFIG
+    };
+    for (me, other) in [(low, high), (high, low)] {
+        let peer = id(other);
+        let mut d = peering_side_with(me, &[1, 2], config)?;
+        d.found(Time::ZERO, ATTACHMENT, peer, addrs("found")?);
+        let first = first_dial(&mut d, (0, 60_000)).ok_or("never dialed")?;
+        assert!(first <= REVIEWS_MS, "{me} waited {first} ms");
+        d.dial_failed(at(first), DialTarget::Peer(peer));
+
+        let mut made = Vec::new();
+        for ms in (first..60_000).step_by(10) {
+            d.found(at(ms), ATTACHMENT, peer, addrs("found")?);
+            d.handle_timeout(at(ms));
+            while !dials(&drain(&mut d)).is_empty() {
+                made.push(ms);
+                d.dial_failed(at(ms), DialTarget::Peer(peer));
+            }
+        }
+        let late = made.windows(2).skip(3).map(|two| two[1] - two[0]);
+        let shortest = late.min().ok_or("too few dials")?;
+        assert!(shortest >= CONFIG.backoff_max_ms / 2, "{me}: {made:?}");
+
+        let linked = 60_000;
+        assert!(d.link_up(at(linked), link(1), peer, None, LinkKind::Accepted));
+        d.found(at(linked + 10), ATTACHMENT, peer, addrs("new")?);
+        let while_linked = run(&mut d, at(linked + 10), at(linked + 20_000), 10);
+        assert_eq!(dials(&while_linked), []);
+        let ended = linked + 20_000;
+        d.link_down(at(ended), link(1));
+        let again = first_dial(&mut d, (ended, ended + 60_000)).ok_or("never dialed again")?;
+        assert!(again - ended <= REVIEWS_MS, "{me} waited {}", again - ended);
+    }
+    Ok(())
+}
+
+/// Peers that only a beacon found take turns on the adaptive topology, also while
+/// the beacon keeps finding others.
+#[test]
+fn found_peers_that_fail_take_turns_on_the_adaptive_topology() -> TestResult {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        backoff_min_ms: 10,
+        backoff_max_ms: 10,
+        probe_max_ms: 10,
+        announce_interval_ms: 60_000,
+        expiry_ms: 200_000,
+        ..CONFIG
+    };
+    let trust: Vec<u8> = (1..=20).collect();
+    let mut d = peering_side_with(1, &trust, config)?;
+    let mut linked = 4..=20_u8;
+    for failing in [2, 3] {
+        d.found(Time::ZERO, ATTACHMENT, id(failing), addrs("found")?);
+    }
+    let mut made = Vec::new();
+    for ms in (0..16_000).step_by(10) {
+        if ms % 1_000 == 500
+            && let Some(other) = linked.next()
+        {
+            assert!(d.link_up(
+                at(ms),
+                link(u64::from(other)),
+                id(other),
+                None,
+                LinkKind::Accepted
+            ));
+            d.found(at(ms), ATTACHMENT, id(other), addrs("other")?);
+        }
+        d.handle_timeout(at(ms));
+        for (peer, _) in dials(&drain(&mut d)) {
+            made.push(peer);
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+    }
+    assert!(made.len() >= 10, "{made:?}");
+    assert!(made.windows(2).all(|two| two[0] != two[1]), "{made:?}");
     Ok(())
 }

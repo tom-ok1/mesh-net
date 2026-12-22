@@ -164,6 +164,10 @@ pub(super) struct Known {
 }
 
 impl Known {
+    pub(super) fn contains(&self, peer: NodeId) -> bool {
+        self.announced.contains_key(&peer) || self.found.contains_key(&peer)
+    }
+
     pub(super) fn peers(&self) -> impl Iterator<Item = &NodeId> {
         let either: BTreeSet<&NodeId> = self.announced.keys().chain(self.found.keys()).collect();
         either.into_iter()

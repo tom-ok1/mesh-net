@@ -224,6 +224,9 @@ impl Core {
 
     pub fn handle_timeout(&mut self, now: Time) {
         self.node.handle_timeout(now);
+        if self.peering.review_due(now) {
+            self.peering.review(now, &self.node.surroundings());
+        }
         self.peering.handle_timeout(now, self.node.links());
         self.settle(now);
     }
@@ -470,6 +473,9 @@ impl Core {
                         reason: CloseReason::Replaced,
                     });
                     self.end(now, link);
+                }
+                PeeringOutput::OfferRelease { link, release } => {
+                    self.node.offer_release(link, release);
                 }
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs

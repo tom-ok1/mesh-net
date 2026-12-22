@@ -18,7 +18,7 @@ pub use messaging_link::{
 pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
 };
-pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig};
+pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{

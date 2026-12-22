@@ -157,7 +157,13 @@ fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
     h.node.link_up(h.now, link(5), h.id(1));
     h.hello(5, false);
     let frames = h.take_all(5)?;
-    assert_eq!(frames, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        frames,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
     Ok(())
 }
 
@@ -1175,7 +1181,13 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
-    assert_eq!(h.take_all(5)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(5)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
     assert_eq!(
         h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "lsa", "data"]
@@ -1215,7 +1227,13 @@ fn a_link_of_a_higher_preference_takes_what_waits_for_the_peer_once_it_is_two_wa
     h.hello(5, true);
     h.node.notify(h.now, h.id(1), None, payload(b"after"))?;
     owe_hellos(&mut h);
-    assert_eq!(h.take_all(1)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(1)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
     let frames = h.take_all(5)?;
     assert_eq!(
         frames.iter().map(kind).collect::<Vec<_>>(),
@@ -1249,7 +1267,13 @@ fn a_link_of_a_higher_preference_takes_over_while_the_one_it_replaces_is_still_s
     h.sent(long);
     h.node.notify(h.now, h.id(1), None, payload(b"later"))?;
     owe_hellos(&mut h);
-    assert_eq!(h.take_all(1)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(1)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
     assert_eq!(message_payloads(&h.take_all(5)?), ["later"]);
     Ok(())
 }
@@ -1270,7 +1294,13 @@ fn a_link_of_an_equal_preference_that_becomes_two_way_leaves_the_selection_where
     h.flush();
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     owe_hellos(&mut h);
-    assert_eq!(h.take_all(5)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(5)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
     assert_eq!(
         h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "data"]
@@ -1295,8 +1325,20 @@ fn when_the_selected_link_ends_the_two_way_link_of_the_highest_preference_left_t
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.node.link_down(h.now, link(5));
     owe_hellos(&mut h);
-    assert_eq!(h.take_all(1)?, [Frame::Hello(Hello { heard: true })]);
-    assert_eq!(h.take_all(7)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(1)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
+    assert_eq!(
+        h.take_all(7)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
     assert_eq!(
         h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "data"]
@@ -1584,7 +1626,13 @@ fn the_lsdb_goes_to_a_peer_once_when_it_becomes_adjacent_not_for_each_link() -> 
     h.node.link_up(h.now, link(5), h.id(1));
     h.hello(5, true);
     assert_eq!(h.take_all(1)?, []);
-    assert_eq!(h.take_all(5)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(5)?,
+        [Frame::Hello(Hello {
+            heard: true,
+            release: false
+        })]
+    );
 
     h.node.link_down(h.now, link(1));
     h.node.link_down(h.now, link(5));

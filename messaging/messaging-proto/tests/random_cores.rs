@@ -248,6 +248,7 @@ fn protocol(rng: &mut Rng) -> Config {
         default_ttl,
         link_message_bytes: rng.pick(&message_bytes).unwrap_or(LINK_MESSAGE_BYTES),
         link_publish_bytes: rng.pick(&publish_bytes).unwrap_or(LINK_PUBLISH_BYTES),
+        fast_contacts: rng.chance(50),
     }
 }
 
@@ -267,6 +268,11 @@ fn peering(rng: &mut Rng) -> PeeringConfig {
         backoff_max_ms,
         probe_max_ms: (backoff_min_ms * 4).min(backoff_max_ms),
         select_hold_ms: rng.range(0, 1_000.min(expiry_ms - 1)),
+        topology: if rng.chance(50) {
+            messaging_proto::Topology::Adaptive
+        } else {
+            messaging_proto::Topology::Fixed
+        },
         max_neighbors: usize::try_from(rng.range(1, 4)).unwrap_or(1),
         stable_link_ms: if rng.chance(20) {
             0
@@ -309,7 +315,10 @@ impl World {
             nodes.push(Node {
                 core,
                 stable_link_ms: peering.stable_link_ms,
-                max_neighbors: peering.max_neighbors,
+                max_neighbors: match peering.topology {
+                    messaging_proto::Topology::Fixed => peering.max_neighbors,
+                    messaging_proto::Topology::Adaptive => messaging_wire::MAX_NEIGHBORS,
+                },
                 statics: Vec::new(),
                 attached: BTreeSet::new(),
                 run: 1,

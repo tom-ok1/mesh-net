@@ -1,3 +1,4 @@
+mod adaptive;
 mod announcements;
 mod connections;
 #[cfg(test)]
@@ -13,13 +14,19 @@ use model::{AttachmentId, DialFailure, PeerCandidate, Preference};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
-use crate::node::{Link, LinkId, Links};
+use crate::node::{Link, LinkId, Links, Surroundings};
 use crate::rng::SplitMix64;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
 const START_SEQ_HEADROOM: u64 = 1 << 32;
 const DIAL_STREAM: u64 = 0x6469_616c_7374_7265;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Topology {
+    Fixed,
+    Adaptive,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeeringConfig {
@@ -31,6 +38,7 @@ pub struct PeeringConfig {
     pub backoff_max_ms: u64,
     pub probe_max_ms: u64,
     pub select_hold_ms: u64,
+    pub topology: Topology,
     pub max_neighbors: usize,
     pub stable_link_ms: u64,
 }
@@ -46,6 +54,7 @@ impl Default for PeeringConfig {
             backoff_max_ms: 30_000,
             probe_max_ms: 2_000,
             select_hold_ms: 1_000,
+            topology: Topology::Fixed,
             max_neighbors: 10,
             stable_link_ms: 10_000,
         }
@@ -153,6 +162,10 @@ pub(crate) enum PeeringOutput {
     Dial(Dial),
     Close {
         link: LinkId,
+    },
+    OfferRelease {
+        link: LinkId,
+        release: bool,
     },
 }
 
@@ -324,6 +337,20 @@ impl Peering {
             &mut self.outputs,
         );
         self.dial_due(now, links);
+    }
+
+    #[must_use]
+    pub(crate) fn review_due(&self, now: Time) -> bool {
+        self.connections.review_due(now)
+    }
+
+    pub(crate) fn review(&mut self, now: Time, surroundings: &Surroundings<'_>) {
+        self.connections.review(
+            now,
+            surroundings,
+            self.announcements.known(),
+            &mut self.outputs,
+        );
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Time, links: &Links) {
