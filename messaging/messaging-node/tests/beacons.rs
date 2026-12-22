@@ -11,12 +11,11 @@ use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
-    AttachmentId, BeaconEvent, LinkBeacon, LinkError, LinkErrorKind, MeshConfig, NodeId,
-    Preference, QuicConfig, StartError, start_quic_with,
+    Attached, AttachmentId, BeaconEvent, Discovery, LinkBeacon, LinkError, LinkErrorKind,
+    MeshConfig, Networks, NodeId, QuicConfig, StartError, start,
 };
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
-use tokio::sync::mpsc;
 
 const LISTED: AttachmentId = AttachmentId::from_raw(1);
 const REPEAT: Duration = Duration::from_millis(100);
@@ -28,24 +27,26 @@ type List = Arc<Mutex<Vec<(NodeId, SocketAddr)>>>;
 #[derive(Debug)]
 struct Lister {
     list: List,
-    first: tokio::sync::Mutex<mpsc::Receiver<BeaconEvent>>,
     turn: tokio::sync::Mutex<usize>,
 }
 
 impl Lister {
-    fn new(list: &List) -> Result<Self, mpsc::error::TrySendError<BeaconEvent>> {
-        let (tx, rx) = mpsc::channel(1);
-        tx.try_send(BeaconEvent::AttachmentUp {
-            attachment: LISTED,
-            addrs: Vec::new(),
-            preference: Preference::default(),
-        })?;
-        Ok(Self {
+    fn new(list: &List) -> Self {
+        Self {
             list: Arc::clone(list),
-            first: tokio::sync::Mutex::new(rx),
             turn: tokio::sync::Mutex::new(0),
-        })
+        }
     }
+}
+
+/// A node on 127.0.0.1 that `discovery` finds the peers of.
+fn discovered(discovery: Discovery) -> TestResult<QuicConfig> {
+    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic.networks = Networks::Unlisted {
+        discovery,
+        seeds: Vec::new(),
+    };
+    Ok(quic)
 }
 
 impl LinkBeacon for Lister {
@@ -64,9 +65,6 @@ impl LinkBeacon for Lister {
     }
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
-        if let Some(up) = self.first.lock().await.recv().await {
-            return Ok(up);
-        }
         let mut turn = self.turn.lock().await;
         loop {
             let mut ticks = tokio::time::interval(REPEAT);
@@ -111,8 +109,11 @@ fn listed_as([told_a, told_b]: [bool; 2], name: NodeId) -> TestResult<(Running, 
         let mut config = MeshConfig::new(seed, MESH, issuer(), members.clone());
         config.neighbours.announce_interval_ms = 1_000;
         config.neighbours.select_hold_ms = 100;
-        let quic = QuicConfig::new("127.0.0.1:0".parse()?).with_beacon(|_| Lister::new(own));
-        let (started, addr) = start_quic_with(&config, quic)?;
+        let own = Arc::clone(own);
+        let quic = discovered(Discovery::custom(move |_: &Attached| {
+            Ok::<_, StartError>(Lister::new(&own))
+        }))?;
+        let (started, addr) = start(&config, quic)?;
         if other_told {
             other.lock().map_err(|_| "poisoned")?.push((listed, addr));
         }
@@ -170,14 +171,18 @@ async fn a_beacon_is_made_once_the_address_quic_listens_on_is_known_and_its_erro
 -> TestResult {
     let (id, seed) = (NodeId::from_raw(1), [21; 32]);
     let config = MeshConfig::new(seed, MESH, issuer(), records(&[(id, seed)]));
-    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    let quic =
-        quic.with_beacon(|local| Err::<Lister, _>(format!("no beacon for port {}", local.port())));
-    let refused: StartError = start_quic_with(&config, quic)
+    let quic = discovered(Discovery::custom(|on: &Attached| {
+        let ports: Vec<u16> = on.addrs.iter().map(SocketAddr::port).collect();
+        Err::<Lister, _>(format!("no beacon for port {ports:?}"))
+    }))?;
+    let refused: StartError = start(&config, quic)
         .err()
         .ok_or("started without its beacon")?;
     let refused = refused.to_string();
-    assert!(refused.contains("no beacon for port "), "{refused}");
-    assert!(!refused.ends_with("port 0"), "{refused}");
+    assert!(refused.contains("no beacon for port ["), "{refused}");
+    assert!(
+        !refused.contains("[]") && !refused.contains("[0]"),
+        "{refused}"
+    );
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::time::Duration;
 use coordination_ddil::app::{App, Ended, Recorder};
 use coordination_ddil::player::{MESH, issuer};
 use coordination_ddil::transcript::{Command, Millis, Record, What, hex};
-use coordination_node::{Discovery, MeshConfig, NodeId, QuicConfig, Started};
+use coordination_node::{Discovery, MeshConfig, Networks, NodeId, QuicConfig, Started};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -106,10 +106,14 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
     let me = args.members.get(args.index).map(|record| record.node);
     let config = MeshConfig::new(seed, MESH, issuer(), args.members.clone());
     let mut quic = QuicConfig::new(args.listen);
-    quic.dial.clone_from(&args.dial);
-    if !args.discover {
-        quic.discovery = Discovery::Off;
-    }
+    quic.networks = Networks::Unlisted {
+        discovery: if args.discover {
+            Discovery::LINK_LOCAL
+        } else {
+            Discovery::None
+        },
+        seeds: args.dial.clone(),
+    };
     let started =
         coordination_node::start(&config, quic).map_err(|e| format!("did not start: {e}"))?;
     if me != Some(started.node_id) {

@@ -85,7 +85,10 @@ async fn handshake_at_9k6() -> TestResult<Tally> {
     let tally = RefCell::new(Tally::default());
     let link = async {
         tokio::time::timeout(PATIENCE, async {
-            tokio::try_join!(dialer.connect(&relay_addr), acceptor.accept())
+            tokio::try_join!(
+                async { dialer.connect(&relay_addr.into()).await },
+                acceptor.accept()
+            )
         })
         .await
     };

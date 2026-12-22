@@ -13,9 +13,9 @@ mod members;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event,
-    NewEntity, Outcome, Pattern, ProtocolConfig, QuicConfig, Seen, StartedOn, Subscription,
-    TaskKind, TaskState, TaskType, accepts, decode_body, encode_body,
+    CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event, NewEntity,
+    Outcome, Pattern, ProtocolConfig, QuicConfig, Seen, StartedOn, Subscription, TaskKind,
+    TaskState, TaskType, accepts, decode_body, encode_body,
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
@@ -394,16 +394,16 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
 async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult {
     let (sa, sb) = ([65; 32], [66; 32]);
     let records = members::records(&[sa, sb]);
-    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic.discovery = Discovery::Off;
+    let quic = |seeds| {
+        Ok::<_, Box<dyn std::error::Error>>(QuicConfig::dialing("127.0.0.1:0".parse()?, seeds))
+    };
     let b = coordination_node::start(
         &MeshConfig::new(sb, members::MESH, members::issuer(), records.clone()),
-        quic.clone(),
+        quic(Vec::new())?,
     )?;
-    quic.dial = vec![b.local_addr];
     let a = coordination_node::start(
         &MeshConfig::new(sa, members::MESH, members::issuer(), records),
-        quic,
+        quic(vec![b.local_addr])?,
     )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
 
@@ -440,8 +440,7 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         members::issuer(),
         members::records(&[[67; 32]]),
     );
-    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic.discovery = Discovery::Off;
+    let quic = QuicConfig::dialing("127.0.0.1:0".parse()?, Vec::new());
     config.protocol.lsa_refresh_ms = 200_000;
     let reason = "invalid config: lsa_refresh_ms must be shorter than lsa_lifetime_ms";
     assert_eq!(

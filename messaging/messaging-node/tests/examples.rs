@@ -1,7 +1,7 @@
 use messaging_link_memory::{RadioBeacon, RadioTransport};
 use messaging_node::{
-    Issuer, LinkBeacon, MeshConfig, MeshId, NodeId, QuicConfig, RawTransport, StartError, Topic,
-    public_key, start_with, start_with_static,
+    Issuer, LinkBeacon, MeshConfig, MeshId, Networks, NodeId, QuicConfig, RawTransport, StartError,
+    Topic, public_key, start_with, start_with_static,
 };
 
 async fn start_a_quic_node_that_subscribes_publishes_and_awaits_an_event()
@@ -63,6 +63,6 @@ fn a_node_over_raw_channels_that_dials_an_address_compiles() {
 #[test]
 fn a_new_quic_config_dials_no_one() -> Result<(), Box<dyn std::error::Error>> {
     let config = QuicConfig::new("[::]:7300".parse()?);
-    assert!(config.dial.is_empty());
+    assert!(matches!(config.networks, Networks::Unlisted { seeds, .. } if seeds.is_empty()));
     Ok(())
 }

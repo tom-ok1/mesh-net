@@ -20,8 +20,18 @@ socket = "/run/meshd/meshd.sock"
 #   issuer = "64 hex digits"
 #   members_files = ["/etc/meshd/members"]
 
-# Addresses to keep a link to whatever discovery finds, such as "192.0.2.7:7300".
-dial = []
+# The networks of the mesh, the same list on every machine: each node finds out from its
+# own interfaces which of them it is on. With none listed it is on one, by every interface
+# but loopback, and finds its neighbours there by IPv6 link-local multicast.
+#   [[network]]
+#   name = "radio"
+#   interfaces = ["wlan*", "wlp*"]
+#   [[network]]
+#   name = "wan-a"
+#   addresses = ["10.20.0.0/16"]
+#   discovery = "none"
+#   seeds = ["10.20.0.1:7300"]
+#   cost = 50
 
 # The operator's socket, with no group: the user meshd's alone, mode 0600, so that a
 # member of the group meshd, which may open the socket of applications, cannot read

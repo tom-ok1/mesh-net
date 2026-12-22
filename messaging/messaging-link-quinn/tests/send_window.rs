@@ -30,7 +30,7 @@ fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
         Some(bytes) => {
             let mut config = QuinnConfig::default();
             config.send_window = NonZeroU64::try_from(bytes)?;
-            QuinnTransport::bind_with(addr, [seed; 32], &trusted, config)?
+            QuinnTransport::bind_with(addr, [seed; 32], &trusted, &config)?
         }
     })
 }
@@ -58,7 +58,7 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
     let b_addr = b.local_addr()?;
     let (dialed, accepted) = sending.block_on(async {
         tokio::join!(
-            tokio::time::timeout(PATIENCE, a.connect(&b_addr)),
+            tokio::time::timeout(PATIENCE, async { a.connect(&b_addr.into()).await }),
             tokio::time::timeout(PATIENCE, b.accept())
         )
     });
@@ -151,7 +151,7 @@ fn taken_after_warm_up(send_window: Option<u64>) -> TestResult<usize> {
     let b_addr = b.local_addr()?;
     let (dialed, accepted) = sending.block_on(async {
         tokio::join!(
-            tokio::time::timeout(PATIENCE, a.connect(&b_addr)),
+            tokio::time::timeout(PATIENCE, async { a.connect(&b_addr.into()).await }),
             tokio::time::timeout(PATIENCE, b.accept())
         )
     });

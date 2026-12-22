@@ -1,11 +1,20 @@
+mod attachments;
 mod beacon;
 mod congestion;
+mod endpoints;
 mod interfaces;
+mod networks;
 mod pieces;
 
-pub use beacon::{
-    BeaconConfig, DEFAULT_PORT, GROUP, InterfaceSelection, LinkLocalBeacon, decode_addr,
-    encode_addr,
+pub use attachments::Attachments;
+pub use beacon::{DEFAULT_PORT, GROUP, LinkLocalBeacon, decode_addr, encode_addr};
+pub use endpoints::{Host, Over, QuicAddr, ThisHost, addresses};
+pub use interfaces::{
+    AddressRange, AddressRangeError, Attachment, Conflict, Interface, InterfaceAddress,
+    InterfacePattern, InterfacePatternError, Matched, attach,
+};
+pub use networks::{
+    Attached, Coverage, Discovery, MakeBeacon, Network, NetworksError, validate_networks,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +28,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use futures_util::stream::FuturesUnordered;
+use futures_util::stream::{BoxStream, FuturesUnordered, SelectAll, unfold};
 
 use messaging_identity::Membership;
 use messaging_link::{
@@ -29,10 +38,11 @@ use messaging_link::{
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use quinn::{Connection, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
 
 use congestion::{Gate, QueueDelayFactory};
+use endpoints::{Endpoints, Listener, Route};
 use pieces::{Pieces, Step};
 
 const TARGET: &str = "messaging_link_quinn";
@@ -111,15 +121,20 @@ impl Default for QuinnConfig {
 }
 
 pub struct QuinnTransport {
-    endpoint: Endpoint,
-    links: Links,
-    pending: tokio::sync::Mutex<FuturesUnordered<Handshake>>,
+    endpoints: Arc<Endpoints>,
+    accepting: tokio::sync::Mutex<Accepting>,
+}
+
+#[derive(Default)]
+struct Accepting {
+    dials: SelectAll<BoxStream<'static, (Listener, quinn::Incoming)>>,
+    pending: FuturesUnordered<Handshake>,
 }
 
 impl fmt::Debug for QuinnTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuinnTransport")
-            .field("local_addr", &self.endpoint.local_addr().ok())
+            .field("local_addr", &self.endpoints.local_addr().ok())
             .finish_non_exhaustive()
     }
 }
@@ -130,63 +145,82 @@ impl QuinnTransport {
         seed: [u8; 32],
         members: &Membership,
     ) -> Result<Self, SetupError> {
-        Self::bind_with(addr, seed, members, QuinnConfig::default())
+        Self::bind_with(addr, seed, members, &QuinnConfig::default())
     }
 
     pub fn bind_with(
         addr: SocketAddr,
         seed: [u8; 32],
         members: &Membership,
-        config: QuinnConfig,
+        config: &QuinnConfig,
     ) -> Result<Self, SetupError> {
-        let TlsConfigs {
-            client,
-            client_of,
-            server,
-            ..
-        } = tls_configs(seed, members, ALPN).map_err(SetupError::new)?;
-        let idle_timeout = IDLE_TIMEOUT.try_into().map_err(SetupError::new)?;
-        let server_crypto = Arc::new(QuicServerConfig::try_from(server).map_err(SetupError::new)?);
-        let quic = |client| {
-            QuicClientConfig::try_from(client)
-                .map(Arc::new)
-                .map_err(SetupError::new)
+        let links = Links::new(seed, members, config)?;
+        Self::one_endpoint(addr, links, Box::new(ThisHost)).map(Self::over)
+    }
+
+    pub fn attached(
+        listen: SocketAddr,
+        seed: [u8; 32],
+        members: &Membership,
+        config: &QuinnConfig,
+        coverage: Coverage,
+        host: impl Host,
+    ) -> Result<(Self, Attachments), SetupError> {
+        let links = Links::new(seed, members, config)?;
+        let endpoints = match &coverage {
+            Coverage::AnyInterface(discovery) => {
+                if let Discovery::LinkLocal { port } = discovery {
+                    beacon::needs_ipv6(*port)?;
+                }
+                Self::one_endpoint(listen, links, Box::new(host))?
+            }
+            Coverage::Networks(networks) => {
+                validate_networks(networks, listen).map_err(SetupError::new)?;
+                Arc::new(Endpoints::for_each_attachment(
+                    listen,
+                    links,
+                    Box::new(host),
+                ))
+            }
         };
-        let client_crypto = quic(client)?;
-        let client_crypto_of = client_of
-            .into_iter()
-            .map(|(peer, client)| Ok((peer, quic(client)?)))
-            .collect::<Result<_, SetupError>>()?;
-        let links = Links {
-            server_crypto,
-            client_crypto,
-            client_crypto_of: Arc::new(client_crypto_of),
-            idle_timeout,
-            send_window: config.send_window,
-        };
-        let socket = dual_stack_socket(addr).map_err(|error| match addr {
+        let attachments = Attachments::new(Arc::clone(&endpoints), coverage)?;
+        Ok((Self::over(endpoints), attachments))
+    }
+
+    fn one_endpoint(
+        addr: SocketAddr,
+        links: Links,
+        host: Box<dyn Host>,
+    ) -> Result<Arc<Endpoints>, SetupError> {
+        let socket = endpoints::udp_socket(addr, None).map_err(|error| match addr {
             SocketAddr::V6(v6) => {
                 SetupError::ipv6_socket(&error, v6.ip().is_unspecified(), LISTEN_WITHOUT_IPV6)
             }
             SocketAddr::V4(_) => SetupError::new(error),
         })?;
-        let endpoint = Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(links.server().1),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(SetupError::new)?;
-        Ok(Self {
-            endpoint,
-            links,
-            pending: tokio::sync::Mutex::new(FuturesUnordered::new()),
-        })
+        Endpoints::one(addr, links, host, socket)
+            .map(Arc::new)
+            .map_err(SetupError::new)
+    }
+
+    fn over(endpoints: Arc<Endpoints>) -> Self {
+        Self {
+            endpoints,
+            accepting: tokio::sync::Mutex::new(Accepting::default()),
+        }
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, SetupError> {
-        self.endpoint.local_addr().map_err(SetupError::new)
+        self.endpoints.local_addr().map_err(SetupError::new)
     }
+}
+
+fn dials(listener: Listener) -> BoxStream<'static, (Listener, quinn::Incoming)> {
+    unfold(listener, |listener| async move {
+        let incoming = listener.endpoint.accept().await?;
+        Some(((listener.clone(), incoming), listener))
+    })
+    .boxed()
 }
 
 #[derive(Clone)]
@@ -199,6 +233,31 @@ struct Links {
 }
 
 impl Links {
+    fn new(seed: [u8; 32], members: &Membership, config: &QuinnConfig) -> Result<Self, SetupError> {
+        let TlsConfigs {
+            client,
+            client_of,
+            server,
+            ..
+        } = tls_configs(seed, members, ALPN).map_err(SetupError::new)?;
+        let quic = |client| {
+            QuicClientConfig::try_from(client)
+                .map(Arc::new)
+                .map_err(SetupError::new)
+        };
+        let client_crypto_of = client_of
+            .into_iter()
+            .map(|(peer, client)| Ok((peer, quic(client)?)))
+            .collect::<Result<_, SetupError>>()?;
+        Ok(Self {
+            server_crypto: Arc::new(QuicServerConfig::try_from(server).map_err(SetupError::new)?),
+            client_crypto: quic(client)?,
+            client_crypto_of: Arc::new(client_crypto_of),
+            idle_timeout: IDLE_TIMEOUT.try_into().map_err(SetupError::new)?,
+            send_window: config.send_window,
+        })
+    }
+
     fn transport(
         &self,
         factory: QueueDelayFactory,
@@ -238,16 +297,6 @@ impl Links {
     }
 }
 
-fn dual_stack_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
-    let domain = socket2::Domain::for_address(addr);
-    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    if addr.is_ipv6() {
-        socket.set_only_v6(false)?;
-    }
-    socket.bind(&addr.into())?;
-    Ok(socket.into())
-}
-
 fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> LinkError {
     LinkError::with_source(LinkErrorKind::Transport, error)
 }
@@ -274,19 +323,27 @@ fn authenticated_peer(connection: &Connection) -> Result<PeerKey, LinkError> {
 }
 
 impl Transport for QuinnTransport {
-    type Addr = SocketAddr;
+    type Addr = QuicAddr;
     type Sender = QuinnSender;
     type Receiver = QuinnReceiver;
 
     async fn accept(&self) -> Result<QuinnLink, LinkError> {
-        let mut pending = self.pending.lock().await;
+        let mut accepting = self.accepting.lock().await;
+        let Accepting {
+            dials: incoming,
+            pending,
+        } = &mut *accepting;
         loop {
+            for listener in self.endpoints.take_fresh() {
+                incoming.push(dials(listener));
+            }
             tokio::select! {
-                incoming = self.endpoint.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
-                    let incoming = incoming.ok_or_else(|| LinkError::new(LinkErrorKind::Closed))?;
-                    pending.push(Box::pin(inbound_handshake(incoming, self.links.clone())));
+                () = self.endpoints.opened() => {}
+                Some((listener, dial)) = incoming.next(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                    let links = self.endpoints.links().clone();
+                    pending.push(Box::pin(inbound_handshake(dial, listener, links)));
                 }
-                Some(finished) = pending.next(), if !pending.is_empty() => {
+                Some(finished) = pending.next() => {
                     if let Ok(link) = finished {
                         return Ok(link);
                     }
@@ -295,28 +352,49 @@ impl Transport for QuinnTransport {
         }
     }
 
-    async fn connect(&self, addr: &SocketAddr) -> Result<QuinnLink, LinkError> {
-        self.reach(*addr, &self.links.client_crypto).await
+    async fn connect(&self, addr: &QuicAddr) -> Result<QuinnLink, LinkError> {
+        let crypto = &self.endpoints.links().client_crypto;
+        self.reach_over_any(addr, crypto).await
     }
 
-    async fn connect_to(&self, addr: &SocketAddr, peer: &PeerKey) -> Result<QuinnLink, LinkError> {
+    async fn connect_to(&self, addr: &QuicAddr, peer: &PeerKey) -> Result<QuinnLink, LinkError> {
         let crypto = self
-            .links
+            .endpoints
+            .links()
             .client_crypto_of
             .get(peer)
             .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
-        self.reach(*addr, crypto).await
+        self.reach_over_any(addr, crypto).await
     }
 }
 
 impl QuinnTransport {
+    async fn reach_over_any(
+        &self,
+        addr: &QuicAddr,
+        crypto: &Arc<QuicClientConfig>,
+    ) -> Result<QuinnLink, LinkError> {
+        let mut failed = LinkError::with_source(
+            LinkErrorKind::Transport,
+            format!("no interface this node dials {} from", addr.addr),
+        );
+        for route in self.endpoints.routes(addr) {
+            match self.reach(&route, crypto).await {
+                Ok(link) => return Ok(link),
+                Err(error) if error.kind() == LinkErrorKind::Untrusted => return Err(error),
+                Err(error) => failed = error,
+            }
+        }
+        Err(failed)
+    }
+
     async fn reach(
         &self,
-        addr: SocketAddr,
+        route: &Route,
         crypto: &Arc<QuicClientConfig>,
     ) -> Result<QuinnLink, LinkError> {
         let mut dials = FuturesUnordered::new();
-        dials.push(self.dial(addr, crypto));
+        dials.push(self.dial(route, crypto));
         let mut started = 1;
         let mut wait = FRESH_DIAL_AFTER;
         loop {
@@ -335,7 +413,7 @@ impl QuinnTransport {
                 Ok(Some(Err(_))) => {}
                 Ok(None) => return Err(LinkError::new(LinkErrorKind::Transport)),
                 Err(_) => {
-                    dials.push(self.dial(addr, crypto));
+                    dials.push(self.dial(route, crypto));
                     started += 1;
                     wait = wait.saturating_mul(2);
                 }
@@ -345,19 +423,21 @@ impl QuinnTransport {
 
     async fn dial(
         &self,
-        addr: SocketAddr,
+        route: &Route,
         crypto: &Arc<QuicClientConfig>,
     ) -> Result<QuinnLink, LinkError> {
-        let (gate, client) = self.links.client(crypto);
-        let connection = self
+        let links = self.endpoints.links();
+        let (gate, client) = links.client(crypto);
+        let connection = route
+            .from
             .endpoint
-            .connect_with(client, addr, SERVER_NAME)
+            .connect_with(client, route.to, SERVER_NAME)
             .map_err(transport_error)?
             .await
             .map_err(handshake_error)?;
         let peer = authenticated_peer(&connection)?;
-        let (send, recv) = while_quinn_keeps(&connection, take_stream(&connection)).await?;
-        Ok(link(&self.links, peer, connection, send, recv, gate))
+        let streams = while_quinn_keeps(&connection, take_stream(&connection)).await?;
+        Ok(link(&route.from, peer, connection, streams, gate))
     }
 }
 
@@ -408,6 +488,7 @@ async fn open_stream(connection: &Connection) -> Result<(SendStream, RecvStream)
 
 async fn inbound_handshake(
     incoming: quinn::Incoming,
+    listener: Listener,
     links: Links,
 ) -> Result<QuinnLink, LinkError> {
     let (gate, server) = links.server();
@@ -417,25 +498,31 @@ async fn inbound_handshake(
         .await
         .map_err(transport_error)?;
     let peer = authenticated_peer(&connection)?;
-    let (send, recv) = tokio::time::timeout(STREAM_DEADLINE, open_stream(&connection))
+    let streams = tokio::time::timeout(STREAM_DEADLINE, open_stream(&connection))
         .await
         .map_err(transport_error)??;
-    Ok(link(&links, peer, connection, send, recv, gate))
+    Ok(link(&listener, peer, connection, streams, gate))
 }
 
 fn link(
-    links: &Links,
+    through: &Listener,
     peer: PeerKey,
     connection: Connection,
-    send: SendStream,
-    recv: RecvStream,
+    (send, recv): (SendStream, RecvStream),
     gate: Arc<Gate>,
-) -> Link<QuinnSender, QuinnReceiver> {
+) -> QuinnLink {
+    let (attachment, network) = match through.on {
+        Some((attachment, network)) => (Some(attachment), network),
+        None => (
+            attachment_of(connection.remote_address()),
+            NetworkName::DEFAULT,
+        ),
+    };
     let handshake_lane = Arc::new(tokio::sync::Mutex::new(Some(send)));
     Link {
         peer,
-        attachment: attachment_of(connection.remote_address()),
-        network: NetworkName::DEFAULT,
+        attachment,
+        network,
         sender: QuinnSender {
             outgoing: Arc::new(Outgoing {
                 connection: connection.clone(),

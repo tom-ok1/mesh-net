@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
-use messaging_node::{Discovery, Issuer, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
+use messaging_node::{Issuer, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
 use model_testkit::running::{Delivery, Running, Source};
 
 const PROBE_MS: u64 = 200;
@@ -37,16 +37,13 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
     let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
 
-    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_b.discovery = Discovery::Off;
+    let quic_b = QuicConfig::dialing("127.0.0.1:0".parse()?, Vec::new());
     let (b, b_addr) = messaging_node::start(
         &MeshConfig::new(seed_b, MESH, issuer(), members.clone()),
         quic_b,
     )?;
 
-    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_a.discovery = Discovery::Off;
-    quic_a.dial = vec![b_addr];
+    let quic_a = QuicConfig::dialing("127.0.0.1:0".parse()?, vec![b_addr]);
     let (a, _) = messaging_node::start(&MeshConfig::new(seed_a, MESH, issuer(), members), quic_a)?;
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
     assert_eq!((a.node.node_id(), b.node.node_id()), (id_a, id_b));
@@ -105,15 +102,12 @@ async fn nodes_over_quic_list_their_link_with_what_quic_measures_on_it() -> Test
     let (seed_a, seed_b) = ([13; 32], [14; 32]);
     let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
     let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
-    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_b.discovery = Discovery::Off;
+    let quic_b = QuicConfig::dialing("127.0.0.1:0".parse()?, Vec::new());
     let (b, b_addr) = messaging_node::start(
         &MeshConfig::new(seed_b, MESH, issuer(), members.clone()),
         quic_b,
     )?;
-    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_a.discovery = Discovery::Off;
-    quic_a.dial = vec![b_addr];
+    let quic_a = QuicConfig::dialing("127.0.0.1:0".parse()?, vec![b_addr]);
     let (a, _) = messaging_node::start(&MeshConfig::new(seed_a, MESH, issuer(), members), quic_a)?;
     let mut running = Running::default();
     running.start(a.node);
