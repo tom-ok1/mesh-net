@@ -1475,3 +1475,50 @@ async fn expired_serve_offer_cannot_decide_a_fresh_start() -> TestResult {
     })
     .await
 }
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyTask {
+    #[prost(bool, tag = "13")]
+    lost: bool,
+}
+
+#[test]
+fn task_revision_and_legacy_lost_flag_are_independent() {
+    let bytes = pb::Task {
+        revision: 1,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let old = LegacyTask::decode(&bytes[..]).unwrap();
+    assert!(!old.lost, "old clients see lost=true when revision=1");
+    assert_eq!(bytes, [14 << 3, 1]);
+    let legacy = LegacyTask { lost: true }.encode_to_vec();
+    assert_eq!(pb::Task::decode(legacy.as_slice()).unwrap().revision, 0);
+}
+
+#[tokio::test]
+async fn malformed_task_id_is_rejected_before_waiting_for_an_entity() -> TestResult {
+    use api_grpc::mesh::v1::mesh_server::Mesh as _;
+    let seed = [1; 32];
+    let air = Air::new();
+    let issuer = issuer();
+    let members = vec![issuer.issue(MESH, NodeId::from_raw(1), public_key(seed), 1)?];
+    let config = MeshConfig::new(seed, MESH, issuer.public_key(), members);
+    let a = coordination_node::start_on(start_with_static(&config, vec![], air.radio(1).0)?.node)?;
+    let service = meshd::MeshService::new(a.handle);
+    let req = pb::RunTaskRequest {
+        task_id: vec![1; 15],
+        assignee: "absent".into(),
+        task_type: "test.Job".into(),
+        wait_ms: 50,
+        lifetime_ms: 500,
+        ..Default::default()
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("stopped {r:?}").into()),
+        r=service.call(tonic::Request::new(req))=>{
+            assert_eq!(r.unwrap_err().code(), Code::InvalidArgument);
+            Ok(())
+        }
+    }
+}

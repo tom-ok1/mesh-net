@@ -31,6 +31,17 @@ def test_the_stubs_are_the_ones_of_the_contract():
     assert type_name(StringValue(value="a value")) == NOTE
 
 
+def test_task_revision_keeps_the_legacy_lost_field_reserved():
+    from google.protobuf.descriptor_pb2 import DescriptorProto
+
+    descriptor = DescriptorProto()
+    pb.Task.DESCRIPTOR.CopyToProto(descriptor)
+    assert "lost" in descriptor.reserved_name
+    assert any(r.start <= 13 < r.end for r in descriptor.reserved_range)
+    assert pb.Task.FromString(b"\x68\x01").revision == 0
+    assert pb.Task(revision=1).SerializeToString() == b"\x70\x01"
+
+
 def test_connect_reaches_the_node_whose_seed_meshd_holds(meshd):
     with connect(meshd.socket) as mesh:
         node = mesh.GetNode(pb.GetNodeRequest(), timeout=WITHIN_S)

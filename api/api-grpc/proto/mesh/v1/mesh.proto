@@ -299,8 +299,10 @@ message Task {
   // Latest feedback or final result.
   bytes detail = 11;
   bool cancel_requested = 12;
+  reserved 13;
+  reserved "lost";
   // Sequence within this live call.
-  uint64 revision = 13;
+  uint64 revision = 14;
 }
 
 message CancelTaskRequest {

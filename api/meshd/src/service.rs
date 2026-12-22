@@ -250,6 +250,7 @@ impl Mesh for MeshService {
 
 impl MeshService {
     async fn begin(&self, request: pb::RunTaskRequest) -> Result<(RawTask, Names), Status> {
+        let id = optional_id(&request.task_id)?;
         let kind = TaskKind::named(type_name(&request.task_type, "task_type")?);
         let entity =
             (!request.entity_type.is_empty()).then(|| EntityKind::named(&request.entity_type));
@@ -278,7 +279,7 @@ impl MeshService {
             .node
             .run_with_timeout(
                 owner,
-                optional_id(&request.task_id)?,
+                id,
                 NewTask {
                     assignee: client.assignee().clone(),
                     kind,
