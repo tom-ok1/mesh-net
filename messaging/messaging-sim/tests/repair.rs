@@ -425,3 +425,18 @@ fn a_statement_waits_for_the_hold_down_and_is_sent_only_if_it_says_something_new
     assert_eq!(held(&s), Some(3));
     Ok(())
 }
+
+#[test]
+fn without_fast_contacts_an_unchanged_statement_is_sent_after_the_hold_down() -> Result {
+    let mut s = Sim::with_peering(3, 2, config(false), PeeringConfig::default())?;
+    s.connect(0, 1);
+    s.run_for(6000)?;
+    s.subscribe(0, "a".parse()?)?;
+    s.run_for(100)?;
+    let sent = s.lsa_originations_of(0);
+    s.unsubscribe(0, &"a".parse()?);
+    s.subscribe(0, "a".parse()?)?;
+    s.run_for(1500)?;
+    assert_eq!(s.lsa_originations_of(0), sent + 1);
+    Ok(())
+}
