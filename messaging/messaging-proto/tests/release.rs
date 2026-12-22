@@ -1,15 +1,16 @@
 //! Nodes of an adaptive topology on one segment, joined by links with a latency. A link
 //! one end closes takes with it what is on the way in both directions, so what is lost
-//! when a node joins and links are released is what an end gave up too early.
+//! when a node joins and links are released, or what is on a link when it is released, is
+//! what an end gave up too early.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    AttachmentId, Config, Core, CoreConfig, CoreOutput, Dial, Event, LinkId, LinkKind, NetworkName,
-    PeeringConfig, Run, Sending, Time,
+    AttachmentId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, Event, LinkId, LinkKind,
+    NetworkName, ORDERED, PeeringConfig, Run, Sending, SplitMix64, Time,
 };
-use messaging_wire::{AddrList, NodeId, Payload};
+use messaging_wire::{AddrList, Frame, NodeId, Payload};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -54,22 +55,32 @@ struct Net {
     latency_ms: u64,
     released: usize,
     heard: BTreeMap<Vec<u8>, usize>,
+    rng: SplitMix64,
+    /// The most that a frame of the ordered lane is late by, on one way in three.
+    slow_ms: u64,
+    /// When the last frame of the ordered lane of a wire arrives at a node.
+    last: BTreeMap<(usize, usize), Time>,
+    /// What was on a released link when an end closed it.
+    abandoned: Vec<String>,
 }
 
 impl Net {
-    fn new(n: u8, latency_ms: u64) -> TestResult<Self> {
+    fn new(n: u8, latency_ms: u64, fast_contacts: bool, salt: u64) -> TestResult<Self> {
         let seeds: Vec<u8> = (1..=n).collect();
         let members = messaging_testkit::members(&seeds)?;
         let cores = seeds.iter().map(|seed| {
             let config = CoreConfig {
                 key: NodeKey::new([*seed; 32], &members)?,
                 members: members.clone(),
-                protocol: Config::default(),
+                protocol: Config {
+                    fast_contacts,
+                    ..Config::default()
+                },
                 peering: PeeringConfig::default(),
                 networks: BTreeMap::new(),
                 started_ms: 1,
                 run: Run::from_raw(1),
-                rng_seed: u64::from(*seed),
+                rng_seed: salt + u64::from(*seed),
             };
             Ok(Core::new(config, Time::ZERO)?)
         });
@@ -82,6 +93,10 @@ impl Net {
             latency_ms,
             released: 0,
             heard: BTreeMap::new(),
+            rng: SplitMix64::new(salt),
+            slow_ms: 0,
+            last: BTreeMap::new(),
+            abandoned: Vec::new(),
         })
     }
 
@@ -122,8 +137,11 @@ impl Net {
                     let to = usize::from(*addr.first().ok_or("no address")?);
                     self.after(3 * latency_ms, Arrival::Connected { from: i, to, dial });
                 }
-                CoreOutput::Close { link, .. } => {
+                CoreOutput::Close { link, reason } => {
                     self.released += 1;
+                    if reason == CloseReason::Replaced {
+                        self.audit(i, link);
+                    }
                     self.cut(i, link);
                 }
                 CoreOutput::Diagnostic(_) => {}
@@ -141,10 +159,11 @@ impl Net {
                 while from == i
                     && let Some((sending, bytes)) = self.core(i)?.poll_transmit(now, link)
                 {
+                    let crossing_ms = self.crossing_ms(wire, to, &sending);
                     self.after(1, Arrival::Sent { at: i, sending });
                     let link = far;
                     self.after(
-                        latency_ms,
+                        crossing_ms,
                         Arrival::Frame {
                             to,
                             link,
@@ -154,6 +173,65 @@ impl Net {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn crossing_ms(&mut self, wire: usize, to: usize, sending: &Sending) -> u64 {
+        if sending.lane() != ORDERED || self.slow_ms == 0 {
+            return self.latency_ms;
+        }
+        let late = if (wire + to).is_multiple_of(3) {
+            self.rng.below(self.slow_ms)
+        } else {
+            0
+        };
+        let last = self.last.entry((wire, to)).or_default();
+        *last = self.now.plus_millis(self.latency_ms + late).max(*last);
+        last.millis_since(self.now)
+    }
+
+    /// Notes the messages on the wire of `link`, which node `i` closes, unless the two have
+    /// another one: the core gives up the second of two links on a network at once.
+    fn audit(&mut self, i: usize, link: LinkId) {
+        let nodes = |ends: &Wire| ends.map(|end| end.map(|(node, _)| node));
+        let ours = |(_, ends): &(usize, &Wire)| ends.contains(&Some((i, link)));
+        let Some((wire, ends)) = self.wires.iter().enumerate().find(ours) else {
+            return;
+        };
+        let pair = nodes(ends);
+        let has_another = self.wires.iter().enumerate().any(|(other, ends)| {
+            let [a, b] = nodes(ends);
+            other != wire && (pair == [a, b] || pair == [b, a])
+        });
+        let messages = self
+            .on_the_way
+            .values()
+            .filter(|arrival| match arrival {
+                Arrival::Frame {
+                    wire: on, bytes, ..
+                } => *on == wire && matches!(Frame::decode(bytes), Ok(Frame::Data(_))),
+                _ => false,
+            })
+            .count();
+        if messages > 0 && !has_another {
+            self.abandoned.push(format!(
+                "{messages} messages on the link of {pair:?} that {i} closed at {:?}",
+                self.now
+            ));
+        }
+    }
+
+    /// Cuts a link picked at random at both ends.
+    fn cut_any(&mut self) -> TestResult {
+        let up = self.wires.iter_mut().filter(|ends| !ends.contains(&None));
+        let mut up: Vec<&mut Wire> = up.collect();
+        let picked = usize::try_from(self.rng.below(u64::try_from(up.len())?))?;
+        let ends = std::mem::take(*up.get_mut(picked).ok_or("no link is up")?);
+        for (at, link) in ends.into_iter().flatten() {
+            let now = self.now;
+            self.core(at)?.link_down(now, link);
+            self.drain(at)?;
         }
         Ok(())
     }
@@ -267,33 +345,81 @@ impl Net {
 /// notification arrives, whatever the latency.
 #[test]
 fn no_message_is_lost_when_links_are_released_after_a_join() -> TestResult {
-    for latency_ms in [5, 40, 300] {
-        let mut net = Net::new(12, latency_ms)?;
-        for i in 0..11 {
-            net.join(i)?;
-        }
-        net.run_until(Time::from_millis(60_000))?;
-        let settled = net.released;
-        net.join(11)?;
-        let mut sent = BTreeSet::new();
-        for round in 0..1_200_u16 {
-            for from in 0..12_usize {
-                let to = (from + 1 + usize::from(round) % 11) % 12;
-                let payload = [&round.to_be_bytes()[..], &[u8::try_from(from)?]].concat();
-                let (now, dst) = (net.now, net.id(to)?);
-                let body = Payload::new(payload.clone())?;
-                if net.core(from)?.notify(now, dst, None, body).is_ok() {
-                    sent.insert(payload);
-                }
-                net.drain(from)?;
+    for latency_ms in [5, 40, 150, 300] {
+        for (fast_contacts, salt) in [(false, 0), (false, 1_000), (true, 0), (true, 1_000)] {
+            let mut net = Net::new(12, latency_ms, fast_contacts, salt)?;
+            for i in 0..11 {
+                net.join(i)?;
             }
-            net.run_until(net.now.plus_millis(50))?;
+            net.run_until(Time::from_millis(60_000))?;
+            let settled = net.released;
+            net.join(11)?;
+            let mut sent = BTreeSet::new();
+            for round in 0..1_200_u16 {
+                for from in 0..12_usize {
+                    let to = (from + 1 + usize::from(round) % 11) % 12;
+                    let payload = [&round.to_be_bytes()[..], &[u8::try_from(from)?]].concat();
+                    let (now, dst) = (net.now, net.id(to)?);
+                    let body = Payload::new(payload.clone())?;
+                    if net.core(from)?.notify(now, dst, None, body).is_ok() {
+                        sent.insert(payload);
+                    }
+                    net.drain(from)?;
+                }
+                net.run_until(net.now.plus_millis(50))?;
+            }
+            net.run_until(net.now.plus_millis(10_000))?;
+            assert!(net.released > settled, "no link was released");
+            assert!(sent.len() > 14_000, "{} were sent", sent.len());
+            let lost = sent.iter().filter(|sent| !net.heard.contains_key(*sent));
+            assert_eq!(
+                lost.count(),
+                0,
+                "at {latency_ms} ms one way, fast contacts {fast_contacts}, salt {salt}"
+            );
         }
-        net.run_until(net.now.plus_millis(10_000))?;
-        assert!(net.released > settled, "no link was released");
-        assert!(sent.len() > 14_000, "{} were sent", sent.len());
-        let lost = sent.iter().filter(|sent| !net.heard.contains_key(*sent));
-        assert_eq!(lost.count(), 0, "at {latency_ms} ms one way");
+    }
+    Ok(())
+}
+
+/// A link is cut every 1.5 s, so that ends offer links, withdraw and offer them again,
+/// while the ordered lane runs seconds behind the Hellos on one way in three. What an end
+/// said of an earlier offer then arrives in the middle of a later one, and no link closes
+/// for it with messages on the way.
+#[test]
+fn a_link_that_is_offered_again_is_not_closed_for_what_was_said_of_an_earlier_offer() -> TestResult
+{
+    for slow_ms in [3_000, 8_000] {
+        for salt in [0, 1_000, 2_000, 3_000] {
+            let mut net = Net::new(12, 40, false, salt)?;
+            for i in 0..12 {
+                net.join(i)?;
+            }
+            net.run_until(Time::from_millis(40_000))?;
+            net.slow_ms = slow_ms;
+            let settled = net.released;
+            for round in 0..2_400_u16 {
+                for from in 0..12_usize {
+                    let to = (from + 1 + usize::from(round) % 11) % 12;
+                    let payload = [&round.to_be_bytes()[..], &[u8::try_from(from)?]].concat();
+                    let (now, dst) = (net.now, net.id(to)?);
+                    let body = Payload::new(payload)?;
+                    let _ = net.core(from)?.notify(now, dst, None, body);
+                    net.drain(from)?;
+                }
+                if round % 30 == 0 {
+                    net.cut_any()?;
+                }
+                net.run_until(net.now.plus_millis(50))?;
+            }
+            let released = net.released - settled;
+            assert!(released > 20, "only {released} links were released");
+            assert_eq!(
+                net.abandoned,
+                Vec::<String>::new(),
+                "up to {slow_ms} ms late, salt {salt}"
+            );
+        }
     }
     Ok(())
 }

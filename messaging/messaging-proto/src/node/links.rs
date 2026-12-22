@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use messaging_wire::{LsaBody, NodeId};
+use messaging_wire::{LsaBody, NodeId, Offer, Round};
 use model::{AttachmentId, Cost, LinkInfo, LinkOrigin, NetworkName};
 
 use super::LinkId;
 use super::lane::LaneIndex;
 use super::queue::Queue;
+use super::release::Release;
 use crate::peering::{DialTarget, LinkKind, PeerOn};
 use crate::spf::edge_cost;
 use crate::time::Time;
@@ -21,6 +22,7 @@ pub(crate) struct Link {
     pub(crate) network: NetworkName,
     cost: Cost,
     hello: Option<Hello>,
+    release: Release,
     in_flight: BytesInFlight,
     carried_lsa: bool,
 }
@@ -29,9 +31,9 @@ pub(super) type BytesInFlight = BTreeMap<LaneIndex, u64>;
 
 impl Link {
     pub(crate) fn new(
-        peer: NodeId,
+        me: NodeId,
+        PeerOn { peer, network }: PeerOn,
         attachment: Option<AttachmentId>,
-        network: NetworkName,
         kind: LinkKind,
         up_at: Time,
     ) -> Self {
@@ -44,6 +46,7 @@ impl Link {
             network,
             cost: Cost::DEFAULT,
             hello: None,
+            release: Release::new(me, peer),
             in_flight: BytesInFlight::new(),
             carried_lsa: false,
         }
@@ -71,13 +74,12 @@ impl Link {
 
     fn quality(&self) -> Option<Quality> {
         let hello = self.hello.as_ref()?;
-        (hello.state == HelloState::TwoWay && !hello.intent.is_retiring())
+        (hello.state == HelloState::TwoWay && self.release.is_used())
             .then_some(hello.window.quality)
     }
 
     pub(crate) fn is_retiring(&self) -> bool {
-        let hello = self.hello.as_ref();
-        hello.is_some_and(|hello| hello.intent.is_retiring())
+        self.hello.is_some() && !self.release.is_used()
     }
 
     pub(crate) fn two_way_since(&self) -> Option<Time> {
@@ -85,13 +87,19 @@ impl Link {
     }
 
     pub(crate) fn offers_release(&self) -> bool {
-        self.hello
-            .as_ref()
-            .is_some_and(|hello| hello.intent != Intent::Keep)
+        self.release.offer().is_some()
     }
 
     pub(crate) fn peer_offers_release(&self) -> bool {
-        self.hello.as_ref().is_some_and(|hello| hello.peer_releases)
+        self.release.peer_offers()
+    }
+
+    fn lose_two_way(&mut self, state: HelloState) {
+        if let Some(hello) = &mut self.hello {
+            hello.state = state;
+            hello.two_way_since = None;
+        }
+        self.release.lose_contact();
     }
 
     fn handed(&self) -> u64 {
@@ -157,20 +165,6 @@ impl HelloWindow {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Intent {
-    Keep,
-    Release,
-    Retire,
-    RetiredAndDrained,
-}
-
-impl Intent {
-    fn is_retiring(self) -> bool {
-        matches!(self, Self::Retire | Self::RetiredAndDrained)
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct Hello {
     state: HelloState,
@@ -178,9 +172,6 @@ pub(super) struct Hello {
     last_heard: Time,
     window: HelloWindow,
     two_way_since: Option<Time>,
-    intent: Intent,
-    peer_releases: bool,
-    peer_drained: bool,
 }
 
 impl Hello {
@@ -191,43 +182,22 @@ impl Hello {
             last_heard: now,
             window: HelloWindow::new(),
             two_way_since: None,
-            intent: Intent::Keep,
-            peer_releases: false,
-            peer_drained: false,
         }
     }
 
-    pub(super) fn take_owed(&mut self) -> Option<messaging_wire::Hello> {
+    pub(super) fn take_owed(&mut self, offer: Option<Offer>) -> Option<messaging_wire::Hello> {
+        let heard = self.state != HelloState::Unheard;
         std::mem::take(&mut self.owed).then_some(messaging_wire::Hello {
-            heard: self.state != HelloState::Unheard,
-            release: self.intent != Intent::Keep,
+            heard,
+            release: offer.filter(|_| heard),
         })
-    }
-
-    fn lose_two_way(&mut self, state: HelloState) {
-        self.state = state;
-        self.two_way_since = None;
-        self.peer_releases = false;
-        self.intend(Intent::Keep);
-    }
-
-    fn intend(&mut self, intent: Intent) {
-        self.intent = intent;
-        self.peer_drained = false;
-    }
-
-    pub(super) fn take_drained(&mut self, speaks_first: bool) -> bool {
-        let drained = self.intent == Intent::Retire && (speaks_first || self.peer_drained);
-        if drained {
-            self.intent = Intent::RetiredAndDrained;
-        }
-        drained
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Sender<'a> {
     pub(super) hello: &'a mut Hello,
+    pub(super) release: &'a mut Release,
     pub(super) in_flight: &'a mut BytesInFlight,
     pub(super) carried_lsa: &'a mut bool,
     pub(super) queue: Option<&'a mut Queue>,
@@ -259,9 +229,9 @@ pub(super) struct Ended {
     pub(super) queue: Option<Queue>,
 }
 
-#[derive(Debug)]
-pub(super) struct Heard {
-    pub(super) came_up: bool,
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Change {
+    pub(super) came_up: Option<NodeId>,
     pub(super) peers: Peers,
 }
 
@@ -337,6 +307,7 @@ impl Links {
     ) {
         link.cost = cost;
         link.hello = hello_from.map(Hello::new);
+        link.release.start_over();
         link.carried_lsa = false;
         if link.hello.is_some() {
             self.adjacencies
@@ -388,39 +359,27 @@ impl Links {
         Some((ended, peers))
     }
 
-    #[must_use]
     pub(super) fn hear(
         &mut self,
         now: Time,
         id: LinkId,
         said: messaging_wire::Hello,
-    ) -> Option<Heard> {
-        let peer = self.peer(id)?;
-        let network = self.by_id.get(&id)?.network;
-        let was_up = self.is_up(peer);
-        let before = self.quality(peer, network);
-        let hello = self.hello_mut(id)?;
-        hello.window.observe();
-        if hello.state == HelloState::Unheard {
-            hello.owed = true;
-        }
-        if said.heard {
-            hello.state = HelloState::TwoWay;
-            hello.two_way_since.get_or_insert(now);
-            hello.peer_releases = said.release;
-            if !said.release {
-                hello.peer_drained = false;
-                if hello.intent.is_retiring() {
-                    hello.intent = Intent::Release;
-                }
+    ) -> Option<Change> {
+        self.change(id, |link| {
+            let Some(hello) = &mut link.hello else {
+                return;
+            };
+            hello.window.observe();
+            if hello.state == HelloState::Unheard {
+                hello.owed = true;
             }
-        } else {
-            hello.lose_two_way(HelloState::OneWay);
-        }
-        self.reselect(peer);
-        Some(Heard {
-            came_up: !was_up && self.is_up(peer),
-            peers: Peers::between(&before, &self.quality(peer, network)),
+            link.release.hear(said.release.filter(|_| said.heard));
+            if said.heard {
+                hello.state = HelloState::TwoWay;
+                hello.two_way_since.get_or_insert(now);
+            } else {
+                link.lose_two_way(HelloState::OneWay);
+            }
         })
     }
 
@@ -441,13 +400,14 @@ impl Links {
         let selected = self.link(peer);
         let Self { by_id, adjacencies } = self;
         let link = by_id.get_mut(&id)?;
-        let empties = selected.is_none() && link.is_retiring();
+        let empties = selected.is_none() && link.release.is_emptying();
         let queue = adjacencies
             .get_mut(&peer)
             .filter(|_| selected == Some(id) || empties)
             .map(|adjacency| &mut adjacency.queue);
         Some(Sender {
             hello: link.hello.as_mut()?,
+            release: &mut link.release,
             in_flight: &mut link.in_flight,
             carried_lsa: &mut link.carried_lsa,
             queue,
@@ -477,52 +437,41 @@ impl Links {
             .filter_map(|(id, link)| link.hello.as_ref().map(|hello| (*id, hello.last_heard)))
     }
 
-    #[must_use]
-    pub(super) fn offer_release(&mut self, id: LinkId, release: bool) -> Peers {
-        self.changing(id, |hello| {
-            hello.intend(if release {
-                Intent::Release
-            } else {
-                Intent::Keep
-            });
-            hello.owed = true;
-        })
-    }
-
-    #[must_use]
-    pub(super) fn retire(&mut self, id: LinkId) -> Peers {
-        self.changing(id, |hello| {
-            if hello.intent == Intent::Release && hello.peer_releases {
-                hello.intent = Intent::Retire;
+    pub(super) fn offer_release(&mut self, id: LinkId, release: bool) -> Option<Change> {
+        self.change(id, |link| {
+            if link.release.propose(release)
+                && let Some(hello) = &mut link.hello
+            {
+                hello.owed = true;
             }
         })
     }
 
+    pub(super) fn retire(&mut self, id: LinkId) -> Option<Change> {
+        self.change(id, |link| link.release.retire())
+    }
+
     #[must_use]
-    pub(super) fn hear_drained(&mut self, id: LinkId) -> bool {
+    pub(super) fn hear_drained(&mut self, id: LinkId, round: Round) -> bool {
         let Some(link) = self.by_id.get_mut(&id) else {
             return false;
         };
-        let Some(hello) = &mut link.hello else {
-            return false;
-        };
-        hello.peer_drained = hello.intent != Intent::Keep;
-        let is_over = hello.peer_drained && hello.intent == Intent::RetiredAndDrained;
+        let is_over = link.hello.is_some() && link.release.hear_drained(round);
         link.carried_lsa &= !is_over;
         is_over
     }
 
-    fn changing(&mut self, id: LinkId, change: impl FnOnce(&mut Hello)) -> Peers {
-        let Some(link) = self.by_id.get_mut(&id) else {
-            return Peers::Same;
-        };
-        let (peer, before) = (link.peer, link.quality());
-        if let Some(hello) = &mut link.hello {
-            change(hello);
-        }
-        let after = link.quality();
+    fn change(&mut self, id: LinkId, change: impl FnOnce(&mut Link)) -> Option<Change> {
+        let peer = self.peer(id)?;
+        let network = self.by_id.get(&id)?.network;
+        let was_up = self.is_up(peer);
+        let before = self.quality(peer, network);
+        change(self.by_id.get_mut(&id)?);
         self.reselect(peer);
-        Peers::between(&before, &after)
+        Some(Change {
+            came_up: (!was_up && self.is_up(peer)).then_some(peer),
+            peers: Peers::between(&before, &self.quality(peer, network)),
+        })
     }
 
     fn quality(&self, peer: NodeId, network: NetworkName) -> Option<Quality> {
@@ -557,11 +506,11 @@ impl Links {
             hello.window.advance();
             let silent = hello.state != HelloState::Unheard
                 && now.millis_since(hello.last_heard) >= silence_ms;
-            if silent {
-                hello.lose_two_way(HelloState::Unheard);
-            }
             if silent || quality != hello.window.quality {
                 touched.insert(link.peer);
+            }
+            if silent {
+                link.lose_two_way(HelloState::Unheard);
             }
         }
         for peer in touched {
@@ -594,14 +543,10 @@ impl Links {
     }
 
     pub(super) fn owe_hellos(&mut self) {
-        for hello in self
-            .by_id
-            .values_mut()
-            .filter_map(|link| link.hello.as_mut())
-        {
-            hello.owed = true;
-            if hello.intent == Intent::RetiredAndDrained {
-                hello.intent = Intent::Retire;
+        for link in self.by_id.values_mut() {
+            if let Some(hello) = &mut link.hello {
+                hello.owed = true;
+                link.release.ask_again();
             }
         }
     }
@@ -683,7 +628,8 @@ mod tests {
     use messaging_wire::Hello;
 
     use super::{
-        Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Peers, Quality, Time,
+        Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Offer, PeerOn,
+        Peers, Quality, Time,
     };
 
     #[test]
@@ -718,7 +664,24 @@ mod tests {
     }
 
     fn says(heard: bool, release: bool) -> Hello {
-        Hello { heard, release }
+        Hello {
+            heard,
+            release: release.then_some(Offer::from_raw(1)),
+        }
+    }
+
+    fn accepted() -> Link {
+        let peer = PeerOn {
+            peer: NodeId::from_raw(8),
+            network: NetworkName::DEFAULT,
+        };
+        let me = NodeId::from_raw(1);
+        Link::new(me, peer, None, LinkKind::Accepted, Time::ZERO)
+    }
+
+    fn offers(links: &mut Links, id: LinkId) {
+        let change = links.offer_release(id, true).map(|change| change.peers);
+        assert_eq!(change, Some(Peers::Same));
     }
 
     #[test]
@@ -726,16 +689,10 @@ mod tests {
         for silent in [false, true] {
             let mut links = Links::default();
             let id = LinkId::from_raw(1);
-            let link = Link::new(
-                NodeId::from_raw(8),
-                None,
-                NetworkName::DEFAULT,
-                LinkKind::Accepted,
-                Time::ZERO,
-            );
+            let link = accepted();
             links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
             assert!(links.hear(Time::ZERO, id, says(true, true)).is_some());
-            assert_eq!(links.offer_release(id, true), Peers::Same);
+            offers(&mut links, id);
             let seen = |links: &Links| {
                 links.iter().next().map(|(_, link)| {
                     (
@@ -764,13 +721,7 @@ mod tests {
     fn the_latest_hello_of_the_peer_decides_whether_it_offers_release() {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);
-        let link = Link::new(
-            NodeId::from_raw(8),
-            None,
-            NetworkName::DEFAULT,
-            LinkKind::Accepted,
-            Time::ZERO,
-        );
+        let link = accepted();
         links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
         for offer in [true, false, true] {
             assert!(links.hear(Time::ZERO, id, says(true, offer)).is_some());
@@ -783,19 +734,16 @@ mod tests {
     fn an_offer_is_said_at_once_and_not_again_before_the_next_hello_is_owed() {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);
-        let link = Link::new(
-            NodeId::from_raw(8),
-            None,
-            NetworkName::DEFAULT,
-            LinkKind::Accepted,
-            Time::ZERO,
-        );
+        let link = accepted();
         links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
         assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
-        let owed = |links: &mut Links| links.sending(id)?.hello.take_owed();
+        let owed = |links: &mut Links| {
+            let sender = links.sending(id)?;
+            sender.hello.take_owed(sender.release.offer())
+        };
         assert_eq!(owed(&mut links), Some(says(true, false)));
         assert_eq!(owed(&mut links), None);
-        assert_eq!(links.offer_release(id, true), Peers::Same);
+        offers(&mut links, id);
         assert_eq!(owed(&mut links), Some(says(true, true)));
         assert_eq!(owed(&mut links), None);
     }

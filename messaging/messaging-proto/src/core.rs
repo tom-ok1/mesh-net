@@ -501,7 +501,7 @@ impl Core {
                     self.end(now, link);
                 }
                 PeeringOutput::OfferRelease { link, release } => {
-                    self.node.offer_release(link, release);
+                    self.node.offer_release(now, link, release);
                 }
                 PeeringOutput::Retire { link } => self.node.retire(now, link),
                 PeeringOutput::Announce { attachment, bytes } => self

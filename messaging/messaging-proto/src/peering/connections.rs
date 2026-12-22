@@ -289,10 +289,7 @@ impl Connections {
             schedule.not_before = now;
         }
         self.due_now(now, DialTarget::Peer(peer));
-        Ok((
-            Link::new(peer.peer, attachment, peer.network, kind, now),
-            closed,
-        ))
+        Ok((Link::new(self.me, peer, attachment, kind, now), closed))
     }
 
     #[must_use]

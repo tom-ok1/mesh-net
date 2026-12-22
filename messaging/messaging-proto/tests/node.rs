@@ -83,7 +83,7 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
 
     let not_heard = Frame::Hello(Hello {
         heard: false,
-        release: false,
+        release: None,
     });
     h.node
         .receive(h.now, LinkId::from_raw(1), &not_heard.encode());
@@ -91,7 +91,7 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
 
     let heard = Frame::Hello(Hello {
         heard: true,
-        release: false,
+        release: None,
     });
     h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
     assert_eq!(
@@ -111,7 +111,7 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
 
     let hello = Frame::Hello(Hello {
         heard: false,
-        release: false,
+        release: None,
     });
     h.node.receive(h.now, link, &hello.encode());
     let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();

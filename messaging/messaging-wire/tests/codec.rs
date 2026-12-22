@@ -5,8 +5,8 @@ use messaging_wire::{
     AddrList, CapacityError, ChannelId, ChannelStamp, Class, Cost, Data, DecodeErrorKind, Frame,
     Hello, Lsa, LsaBody, LsaRequest, MAX_ADDR_LEN, MAX_ANNOUNCE_ADDRS, MAX_FRAME_LEN,
     MAX_NEIGHBORS, MAX_NETWORKS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshId,
-    NeighborList, NetworkName, NetworkStatement, NetworkTable, NodeId, Pattern, Payload, Publish,
-    PublishBody, RequestId, Signature, Subscriptions, Topic, VERSION,
+    NeighborList, NetworkName, NetworkStatement, NetworkTable, NodeId, Offer, Pattern, Payload,
+    Publish, PublishBody, RequestId, Round, Signature, Subscriptions, Topic, VERSION,
 };
 use proptest::prelude::*;
 
@@ -131,12 +131,14 @@ fn lsa_of(networks: NetworkTable) -> Frame {
 }
 
 fn frame() -> impl Strategy<Value = Frame> {
-    let hello = any::<bool>().prop_map(|heard| {
-        Frame::Hello(Hello {
-            heard,
-            release: false,
-        })
-    });
+    let offer = || any::<u32>().prop_map(Offer::from_raw);
+    let hello = prop_oneof![
+        any::<bool>().prop_map(|heard| (heard, None)),
+        offer().prop_map(|offer| (true, Some(offer))),
+    ]
+    .prop_map(|(heard, release)| Frame::Hello(Hello { heard, release }));
+    let drained =
+        (offer(), offer()).prop_map(|(lower, higher)| Frame::Drained(Round { lower, higher }));
     let lsa = (
         any::<u32>(),
         node_id(),
@@ -215,7 +217,7 @@ fn frame() -> impl Strategy<Value = Frame> {
             })
         },
     );
-    prop_oneof![hello, lsa, data, publish, lsa_request, Just(Frame::Drained)]
+    prop_oneof![hello, lsa, data, publish, lsa_request, drained]
 }
 
 fn class() -> impl Strategy<Value = Class> {
@@ -333,7 +335,7 @@ proptest! {
 fn unsupported_version_is_rejected() {
     let mut bytes = Frame::Hello(Hello {
         heard: false,
-        release: false,
+        release: None,
     })
     .encode();
     bytes[0] = 8;
@@ -381,7 +383,7 @@ fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_includ
     for f in [
         Frame::Hello(Hello {
             heard: true,
-            release: false,
+            release: None,
         }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
@@ -417,7 +419,7 @@ fn a_version_3_frame_is_rejected_every_kind_included() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
-            release: false,
+            release: None,
         }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
@@ -439,7 +441,7 @@ fn a_version_2_frame_is_rejected_hello_and_data_included() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
-            release: false,
+            release: None,
         }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
@@ -464,7 +466,7 @@ fn a_version_1_frame_is_rejected_hello_included() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
-            release: false,
+            release: None,
         }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
@@ -503,7 +505,7 @@ fn unknown_kind_is_rejected() {
 fn invalid_heard_flag_is_rejected() {
     let mut bytes = Frame::Hello(Hello {
         heard: false,
-        release: false,
+        release: None,
     })
     .encode();
     bytes[2] = 2;
@@ -944,7 +946,7 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 fn hello_matches_the_adr_layout() {
     let f = Frame::Hello(Hello {
         heard: true,
-        release: false,
+        release: None,
     });
     let golden = [7, 1, 1];
     assert_eq!(f.encode(), golden);
@@ -952,7 +954,7 @@ fn hello_matches_the_adr_layout() {
 
     let f = Frame::Hello(Hello {
         heard: false,
-        release: false,
+        release: None,
     });
     let golden = [7, 1, 0];
     assert_eq!(f.encode(), golden);
@@ -960,9 +962,9 @@ fn hello_matches_the_adr_layout() {
 
     let f = Frame::Hello(Hello {
         heard: true,
-        release: true,
+        release: Some(Offer::from_raw(0x0102_0304)),
     });
-    let golden = [7, 1, 3];
+    let golden = [7, 1, 3, 1, 2, 3, 4];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
@@ -973,7 +975,7 @@ fn a_hello_is_three_bytes_and_names_no_node() {
         assert_eq!(
             Frame::Hello(Hello {
                 heard,
-                release: false
+                release: None
             })
             .encode()
             .len(),
@@ -1414,7 +1416,7 @@ fn oversized_non_data_frames_are_rejected_as_too_long() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
-            release: false,
+            release: None,
         }),
         golden_lsa().unwrap(),
     ] {
@@ -1481,11 +1483,20 @@ fn golden_lsa_request() -> Frame {
 }
 
 #[test]
-fn a_drained_frame_is_its_version_and_kind() {
-    assert_eq!(Frame::Drained.encode(), [7, 7]);
-    assert_eq!(Frame::decode(&[7, 7]), Ok(Frame::Drained));
+fn a_drained_frame_names_the_offer_of_the_lower_id_and_then_that_of_the_higher() {
+    let drained = Frame::Drained(Round {
+        lower: Offer::from_raw(0x0102_0304),
+        higher: Offer::from_raw(5),
+    });
+    let golden = [7, 7, 1, 2, 3, 4, 0, 0, 0, 5];
+    assert_eq!(drained.encode(), golden);
+    assert_eq!(Frame::decode(&golden), Ok(drained));
     assert_eq!(
-        Frame::decode(&[7, 7, 0]).unwrap_err().kind(),
+        Frame::decode(&golden[..9]).unwrap_err().kind(),
+        DecodeErrorKind::Truncated
+    );
+    assert_eq!(
+        Frame::decode(&cat(&[&golden, &[0]])).unwrap_err().kind(),
         DecodeErrorKind::TrailingBytes
     );
 }

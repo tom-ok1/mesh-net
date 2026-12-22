@@ -188,7 +188,7 @@ impl PeeringSide {
         if let Some(given) = self.given.get(&link).copied() {
             let hello = Frame::Hello(Hello {
                 heard: true,
-                release: false,
+                release: None,
             });
             self.core.receive(now, given, &hello.encode());
         }

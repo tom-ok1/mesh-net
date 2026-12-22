@@ -43,7 +43,7 @@ pub enum Frame {
     Data(Data),
     Publish(Publish),
     LsaRequest(LsaRequest),
-    Drained,
+    Drained(Round),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +57,30 @@ pub struct LsaRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     pub heard: bool,
-    pub release: bool,
+    pub release: Option<Offer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Offer(u32);
+
+impl Offer {
+    const LEN: usize = 4;
+
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Round {
+    pub lower: Offer,
+    pub higher: Offer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -340,12 +363,15 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
-                out.push(match (hello.heard, hello.release) {
-                    (false, _) => HELLO_UNHEARD,
-                    (true, false) => HELLO_HEARD,
-                    (true, true) => HELLO_HEARD_AND_RELEASES,
-                });
+                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + Offer::LEN);
+                match (hello.heard, hello.release) {
+                    (false, _) => out.push(HELLO_UNHEARD),
+                    (true, None) => out.push(HELLO_HEARD),
+                    (true, Some(offer)) => {
+                        out.push(HELLO_HEARD_AND_RELEASES);
+                        out.extend_from_slice(&offer.0.to_be_bytes());
+                    }
+                }
                 out
             }
             Frame::Lsa(lsa) => {
@@ -372,7 +398,12 @@ impl Frame {
                 out.push(request.ttl);
                 out
             }
-            Frame::Drained => header(KIND_DRAINED, FRAME_HEADER_LEN),
+            Frame::Drained(round) => {
+                let mut out = header(KIND_DRAINED, FRAME_HEADER_LEN + 2 * Offer::LEN);
+                out.extend_from_slice(&round.lower.0.to_be_bytes());
+                out.extend_from_slice(&round.higher.0.to_be_bytes());
+                out
+            }
             Frame::Publish(publish) => {
                 let topic = publish.body.topic.as_bytes();
                 let payload = publish.body.payload.as_bytes();
@@ -406,9 +437,9 @@ impl Frame {
         let frame = match r.u8()? {
             KIND_HELLO => {
                 let (heard, release) = match r.u8()? {
-                    HELLO_UNHEARD => (false, false),
-                    HELLO_HEARD => (true, false),
-                    HELLO_HEARD_AND_RELEASES => (true, true),
+                    HELLO_UNHEARD => (false, None),
+                    HELLO_HEARD => (true, None),
+                    HELLO_HEARD_AND_RELEASES => (true, Some(Offer(r.u32()?))),
                     flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
                 };
                 Frame::Hello(Hello { heard, release })
@@ -455,7 +486,10 @@ impl Frame {
                     ttl,
                 })
             }
-            KIND_DRAINED => Frame::Drained,
+            KIND_DRAINED => Frame::Drained(Round {
+                lower: Offer(r.u32()?),
+                higher: Offer(r.u32()?),
+            }),
             kind => return Err(DecodeError::new(DecodeErrorKind::UnknownKind(kind))),
         };
         r.finish()?;
