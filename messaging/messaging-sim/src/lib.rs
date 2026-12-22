@@ -1,3 +1,4 @@
+mod network;
 mod radio;
 pub use radio::{Reception, Traffic};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -51,11 +52,14 @@ impl std::error::Error for Violation {}
 pub enum MediumKind {
     Switched,
     Radio,
+    Routed,
 }
 
 #[derive(Debug, Clone)]
 struct Medium {
     radio: Option<radio::Radio>,
+    latency_ms: Option<u64>,
+    silent: bool,
     kind: MediumKind,
     attached: BTreeSet<usize>,
     preferences: BTreeMap<usize, Preference>,
@@ -335,6 +339,7 @@ pub struct Sim {
     publish_transmissions: u64,
     data_originations: u64,
     data_transmissions: u64,
+    data_over: BTreeMap<Option<usize>, u64>,
     transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
     timers: BTreeSet<(Time, usize)>,
     rng: SplitMix64,
@@ -421,6 +426,7 @@ impl Sim {
             publish_transmissions: 0,
             data_originations: 0,
             data_transmissions: 0,
+            data_over: BTreeMap::new(),
             transmissions: BTreeMap::new(),
             timers,
             rng,
@@ -466,6 +472,8 @@ impl Sim {
     pub fn add_medium(&mut self, kind: MediumKind) -> usize {
         self.media.push(Medium {
             radio: None,
+            latency_ms: None,
+            silent: false,
             kind,
             attached: BTreeSet::new(),
             preferences: BTreeMap::new(),
@@ -545,7 +553,7 @@ impl Sim {
             && self.media.get(medium).is_some_and(|m| {
                 m.attached.contains(&a)
                     && m.attached.contains(&b)
-                    && (m.kind == MediumKind::Switched || m.in_range.contains(&pair(a, b)))
+                    && m.carries_unicast(m.in_range.contains(&pair(a, b)))
             })
     }
 
@@ -904,7 +912,8 @@ impl Sim {
     ) -> WireId {
         let id = self.next_wire();
         self.next_link += 1;
-        let latency_ms = 1 + self.rng.below(10);
+        let drawn = 1 + self.rng.below(10);
+        let latency_ms = self.medium_latency(medium).unwrap_or(drawn);
         self.links.insert(
             id,
             SimLink {
@@ -1843,6 +1852,7 @@ impl Sim {
                 let hearers: Vec<usize> = self
                     .media
                     .get(medium)
+                    .filter(|m| m.carries_multicast())
                     .map(|m| {
                         m.attached
                             .iter()
@@ -1851,6 +1861,9 @@ impl Sim {
                             .collect()
                     })
                     .unwrap_or_default();
+                let latency = self
+                    .medium_latency(Some(medium))
+                    .unwrap_or(SEGMENT_LATENCY_MS);
                 let radio = self.media.get_mut(medium).and_then(|m| m.radio.as_mut());
                 let mut broadcast = match radio {
                     Some(radio) => {
@@ -1868,7 +1881,7 @@ impl Sim {
                         };
                         at
                     } else {
-                        self.now.plus_millis(SEGMENT_LATENCY_MS)
+                        self.now.plus_millis(latency)
                     };
                     let bytes = bytes.clone();
                     self.datagrams.insert(
@@ -1892,7 +1905,7 @@ impl Sim {
                 if let Some(to) = to {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
                 }
-                let arrival = self.now.plus_millis(DIAL_MS);
+                let arrival = self.now.plus_millis(self.dial_ms(from, &dial));
                 self.datagrams
                     .insert((arrival, self.next_event), Datagram::Dial { from, dial });
                 self.next_event += 1;
@@ -1925,7 +1938,7 @@ impl Sim {
         let answered = l.other(from).is_some_and(|to| self.is_running(to))
             && !cut
             && !l.silent
-            && !self.blocked.contains(&pair(l.a, l.b));
+            && self.reaches(&l);
         let target = DialTarget::Static(index);
         if !answered {
             self.dial_failed(from, target, DialFailure::Unreachable);
@@ -2118,6 +2131,7 @@ impl Sim {
             .collect();
         for (link, key) in fixtures {
             let index = core.add_static(now);
+            let attachment = self.fixture_attachment(link);
             let Some(l) = self.links.get_mut(&link) else {
                 continue;
             };
@@ -2139,7 +2153,7 @@ impl Sim {
             }
             let kind = LinkKind::Dialed(DialTarget::Static(index));
             if let Some(Ok((local, _))) =
-                key.map(|key| core.link_up(now, &key, None, preference, kind))
+                key.map(|key| core.link_up(now, &key, attachment, preference, kind))
             {
                 if let Some(slot) = l.ends.get_mut(side) {
                     *slot = Some(local);
@@ -2183,11 +2197,8 @@ impl Sim {
         bytes: Vec<u8>,
         cargo: Cargo,
     ) -> Option<InFlight> {
-        let to = self
-            .links
-            .get(&link)
-            .filter(|l| self.carries(l))?
-            .other(from)?;
+        let on = self.links.get(&link).filter(|l| self.carries(l))?;
+        let (to, medium) = (on.other(from)?, on.medium);
         match cargo {
             Cargo::Publish(origin, seq) => {
                 self.publish_transmissions += 1;
@@ -2197,6 +2208,7 @@ impl Sim {
                     .push((from, to));
             }
             Cargo::Data { originated } => {
+                *self.data_over.entry(medium).or_default() += 1;
                 self.data_transmissions += 1;
                 self.data_originations += u64::from(originated);
             }
