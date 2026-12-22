@@ -250,9 +250,12 @@ impl Connections {
     ) {
         if matches!(found, Found::First) {
             self.reselect(now, known);
-            if !self.is_linked(links, peer) {
-                self.leave_first_dial_to_lower(now, peer);
-            }
+        }
+        if self.is_linked(links, peer) {
+            return;
+        }
+        if matches!(found, Found::First) {
+            self.leave_first_dial_to_lower(now, peer);
         }
         let target = DialTarget::Peer(peer);
         if let Some(dial) = self.in_flight.get_mut(&target) {

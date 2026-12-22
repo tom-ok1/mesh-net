@@ -599,3 +599,43 @@ fn an_address_found_after_a_late_failure_does_not_cut_the_patience() -> TestResu
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("new")?)]);
     Ok(())
 }
+
+/// Counts the upgrade dials of a linked peer whose better attachment never answers.
+#[test]
+fn findings_about_a_linked_peer_add_no_dial_to_it() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut counts = Vec::new();
+    for finds in [false, true] {
+        let mut d = peering_side(low, &[1, 2])?;
+        d.attachment_up_with(
+            Time::ZERO,
+            ATTACHMENT2,
+            Preference::from_raw(1),
+            addrs("me")?,
+        );
+        assert!(d.link_up(
+            Time::ZERO,
+            link(1),
+            peer,
+            Some(ATTACHMENT),
+            LinkKind::Accepted
+        ));
+        d.receive(at(1), ATTACHMENT2, &announcement(high, 5, "better")?);
+        let mut made = 0;
+        for ms in (10..40_000).step_by(10) {
+            if finds && ms % 1_000 == 0 {
+                d.found(at(ms), ATTACHMENT, peer, addrs(&format!("at-{ms}"))?);
+            }
+            d.handle_timeout(at(ms));
+            for _ in dials(&drain(&mut d)) {
+                made += 1;
+                d.dial_failed(at(ms), DialTarget::Peer(peer));
+            }
+        }
+        counts.push(made);
+    }
+    assert!(counts[0] > 0, "no upgrade was dialed");
+    assert_eq!(counts[0], counts[1], "without and with findings");
+    Ok(())
+}
