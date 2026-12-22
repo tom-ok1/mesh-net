@@ -396,3 +396,32 @@ fn the_first_renewal_after_a_change_waits_one_period_and_slow_contacts_keep_its_
     }
     Ok(())
 }
+
+#[test]
+fn a_statement_waits_for_the_hold_down_and_is_sent_only_if_it_says_something_new() -> Result {
+    let mut s = Sim::with_peering(3, 2, config(true), PeeringConfig::default())?;
+    s.connect(0, 1);
+    s.run_for(6000)?;
+    let origin = s.id(0).ok_or("origin")?;
+    let held = |s: &Sim| {
+        s.node(1)?
+            .lsdb()
+            .find(|statement| statement.origin == origin)
+            .map(|statement| statement.subscriptions.len())
+    };
+    s.subscribe(0, "a".parse()?)?;
+    s.run_for(100)?;
+    s.subscribe(0, "b".parse()?)?;
+    s.run_for(3000)?;
+    assert_eq!(held(&s), Some(2));
+
+    s.subscribe(0, "c".parse()?)?;
+    s.run_for(100)?;
+    let sent = s.lsa_originations_of(0);
+    s.unsubscribe(0, &"c".parse()?);
+    s.subscribe(0, "c".parse()?)?;
+    s.run_for(1500)?;
+    assert_eq!(s.lsa_originations_of(0), sent);
+    assert_eq!(held(&s), Some(3));
+    Ok(())
+}

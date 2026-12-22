@@ -141,6 +141,7 @@ link_publish_bytes = 1048576
 # statements are renewed at moments spread between the nodes. It costs more
 # traffic. A node from before this setting rejects the statements of a node that
 # has a poor link: upgrade every node, then turn it on on every node.
+# Until both ends of a link have it on, that link goes up and down.
 fast_contacts = false
 
 [link]
