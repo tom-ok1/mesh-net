@@ -17,7 +17,6 @@ struct Schedule {
     not_before: Time,
     backoff_ms: u64,
     failed: Option<DialFailure>,
-    found_untried: bool,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +36,7 @@ pub(super) struct Connections {
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, InFlight>,
+    tried: BTreeSet<(NodeId, AttachmentId, Vec<u8>)>,
     rng: SplitMix64,
 }
 
@@ -52,6 +52,7 @@ impl Connections {
             statics: 0,
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            tried: BTreeSet::new(),
             rng,
         }
     }
@@ -171,7 +172,7 @@ impl Connections {
         }
         if known.is_found(link.peer) {
             self.leave_first_dial_to_lower(now, link.peer);
-            self.bring_untried_forward(now, DialTarget::Peer(link.peer));
+            self.bring_untried_forward(now, link.peer, known);
         }
         Some(link.peer)
     }
@@ -190,11 +191,7 @@ impl Connections {
             && let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
             && let Some((attachment, addr)) = self.next_address(peer, &mut dial, known, links)
         {
-            outputs.push_back(PeeringOutput::Dial(Dial::Peer {
-                peer,
-                attachment,
-                addr,
-            }));
+            outputs.push_back(self.dial_peer(peer, attachment, addr, known));
             dial.on = Some(attachment);
             self.in_flight.insert(target, dial);
             return;
@@ -206,7 +203,7 @@ impl Connections {
         if let DialTarget::Peer(peer) = target
             && !self.is_linked(links, peer)
         {
-            self.bring_untried_forward(now, target);
+            self.bring_untried_forward(now, peer, known);
         }
     }
 
@@ -226,13 +223,12 @@ impl Connections {
             Accepted::NewPeer(peer) => {
                 self.reselect(now, known);
                 let fresh = self.fresh(now.plus_millis(self.config.select_hold_ms));
-                if self.is_linked(links, peer)
+                let dials_it =
+                    self.dials_what_it_hears(peer, known) && known.announced_an_address(peer);
+                if (dials_it || self.is_linked(links, peer))
                     && let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
                 {
-                    *schedule = Schedule {
-                        found_untried: schedule.found_untried,
-                        ..fresh
-                    };
+                    *schedule = fresh;
                 }
             }
             Accepted::GainedAddrs(peer) => {
@@ -267,17 +263,19 @@ impl Connections {
         if matches!(found, Found::First) {
             self.reselect(now, known);
         }
-        let target = DialTarget::Peer(peer);
-        if let Some(schedule) = self.targets.get_mut(&target) {
-            schedule.found_untried = true;
-        }
+        self.forget_tried(known);
         if self.is_linked(links, peer) {
             return;
         }
         if matches!(found, Found::First) {
             self.leave_first_dial_to_lower(now, peer);
         }
-        self.bring_untried_forward(now, target);
+        self.bring_untried_forward(now, peer, known);
+    }
+
+    fn forget_tried(&mut self, known: &Known) {
+        self.tried
+            .retain(|(peer, attachment, addr)| known.is_found_at(*peer, *attachment, addr));
     }
 
     fn dials_what_it_hears(&self, peer: NodeId, known: &Known) -> bool {
@@ -339,11 +337,7 @@ impl Connections {
             let Some((attachment, addr)) = next.pop_front() else {
                 continue;
             };
-            outputs.push_back(PeeringOutput::Dial(Dial::Peer {
-                peer,
-                attachment,
-                addr,
-            }));
+            outputs.push_back(self.dial_peer(peer, attachment, addr, known));
             self.in_flight.insert(
                 target,
                 InFlight {
@@ -351,12 +345,24 @@ impl Connections {
                     next,
                 },
             );
-            if !self.is_linked(links, peer)
-                && let Some(schedule) = self.targets.get_mut(&target)
-            {
-                schedule.found_untried = false;
-            }
         }
+    }
+
+    fn dial_peer(
+        &mut self,
+        peer: NodeId,
+        attachment: AttachmentId,
+        addr: Vec<u8>,
+        known: &Known,
+    ) -> PeeringOutput {
+        if known.is_found_at(peer, attachment, &addr) {
+            self.tried.insert((peer, attachment, addr.clone()));
+        }
+        PeeringOutput::Dial(Dial::Peer {
+            peer,
+            attachment,
+            addr,
+        })
     }
 
     pub(super) fn next_dial(&self, known: &Known, links: &Links) -> Option<Time> {
@@ -373,7 +379,6 @@ impl Connections {
             not_before: Time::ZERO,
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
-            found_untried: false,
         }
     }
 
@@ -435,13 +440,19 @@ impl Connections {
         }
     }
 
-    fn bring_untried_forward(&mut self, now: Time, target: DialTarget) {
-        if self.in_flight.contains_key(&target) {
+    fn bring_untried_forward(&mut self, now: Time, peer: NodeId, known: &Known) {
+        let untried = known.found(peer).any(|(attachment, heard)| {
+            heard
+                .addrs
+                .as_slice()
+                .iter()
+                .any(|addr| !self.tried.contains(&(peer, attachment, addr.clone())))
+        });
+        if !untried {
             return;
         }
         let soon = now.plus_millis(self.config.backoff_min_ms);
-        if let Some(schedule) = self.targets.get_mut(&target)
-            && schedule.found_untried
+        if let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
             && schedule.failed.is_some()
         {
             schedule.next_attempt = schedule.next_attempt.min(soon.max(schedule.not_before));

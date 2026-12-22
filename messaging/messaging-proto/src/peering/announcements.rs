@@ -186,6 +186,12 @@ impl Known {
         self.found(peer).next().is_some()
     }
 
+    pub(super) fn is_found_at(&self, peer: NodeId, attachment: AttachmentId, addr: &[u8]) -> bool {
+        self.found(peer).any(|(on, heard)| {
+            on == attachment && heard.addrs.as_slice().iter().any(|known| known == addr)
+        })
+    }
+
     pub(super) fn latest_attachment(&self, peer: NodeId) -> Option<AttachmentId> {
         [&self.announced, &self.found]
             .into_iter()
