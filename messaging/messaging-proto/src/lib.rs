@@ -24,7 +24,7 @@ pub use model::{
 };
 pub use node::{CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, Sending};
 pub use peering::{
-    Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId, Topology,
+    Dial, DialTarget, LinkKind, PeerOn, PeeringConfig, PeeringConfigError, StaticId, Topology,
 };
 pub use rng::SplitMix64;
 pub use seq::MAX_SEQ;

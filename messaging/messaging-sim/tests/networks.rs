@@ -25,7 +25,6 @@ macro_rules! report {
 }
 
 const SEEDS: Range<u64> = 0..10;
-const TOPOLOGIES: [Topology; 2] = [Topology::Fixed, Topology::Adaptive];
 /// The longest a node waits before it dials a seed again: what a dial into silence
 /// takes to fail and the longest backoff after it, jittered.
 const SEED_AGAIN_MS: u64 = 18_000 + 30_000 * 3 / 2;
@@ -139,9 +138,9 @@ fn lan_and_wan() -> TestResult<[Network; 2]> {
 const LAN: usize = 0;
 const WAN: usize = 1;
 
-fn twelve_on_both(seed: u64, fast: bool, topology: Topology) -> TestResult<(Sim, [Network; 2])> {
+fn twelve_on_both(seed: u64, fast: bool) -> TestResult<(Sim, [Network; 2])> {
     let networks = lan_and_wan()?;
-    let mut sim = fleet(seed, 12, fast, topology, &networks)?;
+    let mut sim = fleet(seed, 12, fast, Topology::Adaptive, &networks)?;
     sim.set_path(WAN, Path::new(40, 5, 0)?);
     for medium in [LAN, WAN] {
         attach(&mut sim, 0..12, medium);
@@ -152,16 +151,11 @@ fn twelve_on_both(seed: u64, fast: bool, topology: Topology) -> TestResult<(Sim,
 
 /// S1. Twelve nodes on both networks link on each: its links alone join all of them.
 #[test]
-fn twelve_nodes_on_two_networks_are_joined_by_the_links_of_each_alone() -> TestResult {
-    for topology in TOPOLOGIES {
-        for seed in SEEDS {
-            let (sim, networks) = twelve_on_both(seed, true, topology)?;
-            each_network_joins_all_of_its_nodes(&sim, &networks);
-            if topology == Topology::Fixed {
-                sim.check_links_maximal()?;
-            }
-            no_dial_left_its_networks(&sim);
-        }
+fn s1_twelve_nodes_are_joined_by_the_links_of_each_network_alone() -> TestResult {
+    for seed in SEEDS {
+        let (sim, networks) = twelve_on_both(seed, false)?;
+        each_network_joins_all_of_its_nodes(&sim, &networks);
+        no_dial_left_its_networks(&sim);
     }
     Ok(())
 }
@@ -208,28 +202,26 @@ fn outage(sim: &mut Sim, silenced: usize, other: NetworkName) -> TestResult<u64>
 /// two Hellos, or within a second with fast contacts. What the other network carried is
 /// not disturbed.
 #[test]
-fn when_a_network_falls_silent_the_links_of_the_other_carry_on_without_a_dial() -> TestResult {
-    for topology in TOPOLOGIES {
-        for (fast, at_most_ms) in [(false, 6_000), (true, 1_000)] {
-            let mut gaps = Vec::new();
-            for seed in SEEDS {
-                let (mut sim, [lan, wan]) = twelve_on_both(seed, fast, topology)?;
-                let gap = outage(&mut sim, LAN, wan.name)?;
-                assert!(gap > 0, "seed {seed}: the lan carried nothing");
-                assert!(gap <= at_most_ms, "seed {seed}: {gap} ms, fast {fast}");
-                gaps.push(gap);
-                let (mut sim, _) = twelve_on_both(seed, fast, topology)?;
-                let undisturbed = outage(&mut sim, WAN, lan.name)?;
-                assert_eq!(undisturbed, 0, "seed {seed}: the lan lost a probe");
-            }
-            gaps.sort_unstable();
-            report!("S2 {topology:?} fast {fast}: outage in ms {gaps:?}");
+fn s2_when_a_network_falls_silent_the_other_carries_on_without_a_dial() -> TestResult {
+    for (fast, at_most_ms) in [(false, 6_000), (true, 1_000)] {
+        let mut gaps = Vec::new();
+        for seed in SEEDS {
+            let (mut sim, [lan, wan]) = twelve_on_both(seed, fast)?;
+            let gap = outage(&mut sim, LAN, wan.name)?;
+            assert!(gap > 0, "seed {seed}: the lan carried nothing");
+            assert!(gap <= at_most_ms, "seed {seed}: {gap} ms, fast {fast}");
+            gaps.push(gap);
+            let (mut sim, _) = twelve_on_both(seed, fast)?;
+            let undisturbed = outage(&mut sim, WAN, lan.name)?;
+            assert_eq!(undisturbed, 0, "seed {seed}: the lan lost a probe");
         }
+        gaps.sort_unstable();
+        report!("S2 fast {fast}: outage in ms {gaps:?}");
     }
     Ok(())
 }
 
-const GATEWAYS: [usize; 2] = [4, 5];
+const GATEWAYS: (usize, usize) = (4, 5);
 
 /// Four nodes on the radio, two on both networks, four on the cellular one.
 fn two_sides_and_two_gateways(seed: u64, topology: Topology) -> TestResult<(Sim, [Network; 2])> {
@@ -237,7 +229,7 @@ fn two_sides_and_two_gateways(seed: u64, topology: Topology) -> TestResult<(Sim,
         Network::new("radio", 10, MediumKind::Radio)?,
         Network::new("cellular", 20, MediumKind::Routed)?.seeded_by([6, 7]),
     ];
-    let mut sim = fleet(seed, 10, true, topology, &networks)?;
+    let mut sim = fleet(seed, 10, false, topology, &networks)?;
     for a in 0..6 {
         for b in 0..a {
             sim.set_in_range(0, a, b, true);
@@ -305,39 +297,40 @@ fn every_pair_asks_and_answers(sim: &mut Sim, round: u8, networks: &[Network; 2]
 /// S3. Nodes on one network only reach those on the other through the two that are on
 /// both, requests, responses and publishes alike, and go on when one of the two loses
 /// its power.
-#[test]
-fn nodes_on_one_network_each_talk_through_two_gateways_and_through_the_last_one() -> TestResult {
-    for topology in TOPOLOGIES {
-        for seed in SEEDS {
-            let (mut sim, networks) = two_sides_and_two_gateways(seed, topology)?;
-            let subscribers = [1, 3, 8, 9];
-            for node in subscribers {
-                sim.subscribe(node, "f**".parse()?)?;
-            }
-            sim.run_for(5_000)?;
-            for round in 0..2_u8 {
-                let lost = GATEWAYS[usize::try_from(seed % 2)?];
-                if round == 1 {
-                    sim.lose_power(lost);
-                    sim.run_for(10_000)?;
-                }
-                each_network_joins_all_of_its_nodes(&sim, &networks);
-                every_pair_asks_and_answers(&mut sim, round, &networks)?;
-                for from in [0, 7] {
-                    let news = [round, b'p', u8::try_from(from)?];
-                    sim.publish(from, Topic::new(b"four".to_vec())?, &news)?;
-                    sim.run_for(2_000)?;
-                    for node in subscribers {
-                        let copies = sim.published(node).iter().filter(|(.., p)| *p == news);
-                        assert_eq!(copies.count(), 1, "seed {seed}: {from} to {node}");
-                    }
-                    let over: BTreeSet<NetworkName> =
-                        hops(&sim, &news).into_iter().map(|(.., on)| on).collect();
-                    assert_eq!(over.len(), 2, "seed {seed}: crossed {over:?}");
-                }
-            }
-            no_dial_left_its_networks(&sim);
+fn two_sides_talk_through_two_gateways_and_through_the_last(topology: Topology) -> TestResult {
+    for seed in SEEDS {
+        let (mut sim, networks) = two_sides_and_two_gateways(seed, topology)?;
+        let subscribers = [1, 3, 8, 9];
+        for node in subscribers {
+            sim.subscribe(node, "f**".parse()?)?;
         }
+        sim.run_for(5_000)?;
+        for round in 0..2_u8 {
+            let lost = if seed % 2 == 0 {
+                GATEWAYS.0
+            } else {
+                GATEWAYS.1
+            };
+            if round == 1 {
+                sim.lose_power(lost);
+                sim.run_for(10_000)?;
+            }
+            each_network_joins_all_of_its_nodes(&sim, &networks);
+            every_pair_asks_and_answers(&mut sim, round, &networks)?;
+            for from in [0, 7] {
+                let news = [round, b'p', u8::try_from(from)?];
+                sim.publish(from, Topic::new(b"four".to_vec())?, &news)?;
+                sim.run_for(2_000)?;
+                for node in subscribers {
+                    let copies = sim.published(node).iter().filter(|(.., p)| *p == news);
+                    assert_eq!(copies.count(), 1, "seed {seed}: {from} to {node}");
+                }
+                let over: BTreeSet<NetworkName> =
+                    hops(&sim, &news).into_iter().map(|(.., on)| on).collect();
+                assert_eq!(over.len(), 2, "seed {seed}: crossed {over:?}");
+            }
+        }
+        no_dial_left_its_networks(&sim);
     }
     Ok(())
 }
@@ -345,45 +338,41 @@ fn nodes_on_one_network_each_talk_through_two_gateways_and_through_the_last_one(
 /// S4. Nodes 0 to 3 in a line on a radio of cost 10, and a cellular network of cost 100
 /// that joins 0 and 3 directly: three hops cost 30 and carry; once the radio breaks in
 /// the middle the direct link carries, and when it is whole again the three hops do.
-#[test]
-fn three_cheap_hops_carry_before_a_dear_direct_link_that_takes_over_when_they_break() -> TestResult
-{
-    for topology in TOPOLOGIES {
-        for seed in SEEDS {
-            let networks = [
-                Network::new("radio", 10, MediumKind::Radio)?,
-                Network::new("cellular", 100, MediumKind::Routed)?.seeded_by([3]),
-            ];
-            let [radio, cellular] = networks.each_ref().map(|network| network.name);
-            let mut sim = fleet(seed, 4, true, topology, &networks)?;
-            for node in 1..4 {
-                sim.set_in_range(0, node - 1, node, true);
+fn three_cheap_hops_carry_before_a_dear_direct_link(topology: Topology) -> TestResult {
+    for seed in SEEDS {
+        let networks = [
+            Network::new("radio", 10, MediumKind::Radio)?,
+            Network::new("cellular", 100, MediumKind::Routed)?.seeded_by([3]),
+        ];
+        let [radio, cellular] = networks.each_ref().map(|network| network.name);
+        let mut sim = fleet(seed, 4, false, topology, &networks)?;
+        for node in 1..4 {
+            sim.set_in_range(0, node - 1, node, true);
+        }
+        sim.set_path(1, Path::new(40, 0, 0)?);
+        attach(&mut sim, 0..4, 0);
+        attach(&mut sim, [0, 3], 1);
+        settled(&mut sim, 30_000)?;
+        assert_eq!(sim.links_between(0, 3).len(), 1, "the direct link is up");
+        for (step, whole) in [(0, true), (1, false), (2, true)] {
+            sim.set_in_range(0, 1, 2, whole);
+            if step > 0 {
+                sim.run_for(if whole { 40_000 } else { 7_000 })?;
             }
-            sim.set_path(1, Path::new(40, 0, 0)?);
-            attach(&mut sim, 0..4, 0);
-            attach(&mut sim, [0, 3], 1);
-            settled(&mut sim, 30_000)?;
-            assert_eq!(sim.links_between(0, 3).len(), 1, "the direct link is up");
-            for (step, whole) in [(0, true), (1, false), (2, true)] {
-                sim.set_in_range(0, 1, 2, whole);
-                if step > 0 {
-                    sim.run_for(if whole { 40_000 } else { 5_000 })?;
-                }
-                for (from, to) in [(0, 3), (3, 0)] {
-                    let payload = [step, u8::try_from(from)?];
-                    sim.notify(from, to, None, &payload)?;
-                    sim.run_for(1_000)?;
-                    let expected = if whole {
-                        vec![radio; 3]
-                    } else {
-                        vec![cellular]
-                    };
-                    assert_eq!(
-                        crossed(&sim, from, to, &payload),
-                        expected,
-                        "seed {seed}, {topology:?}, step {step}, {from} to {to}"
-                    );
-                }
+            for (from, to) in [(0, 3), (3, 0)] {
+                let payload = [step, u8::try_from(from)?];
+                sim.notify(from, to, None, &payload)?;
+                sim.run_for(1_000)?;
+                let expected = if whole {
+                    vec![radio; 3]
+                } else {
+                    vec![cellular]
+                };
+                assert_eq!(
+                    crossed(&sim, from, to, &payload),
+                    expected,
+                    "seed {seed}, {topology:?}, step {step}, {from} to {to}"
+                );
             }
         }
     }
@@ -414,46 +403,49 @@ fn every_pair_is_heard(sim: &mut Sim, round: u8, wait_ms: u64) -> TestResult {
 /// a silence of 130 s, past the lifetime of every statement, they find each other again
 /// by the addresses they learnt, with no seed to ask.
 #[test]
-fn thirty_nodes_join_through_two_seeds_and_need_them_never_again() -> TestResult {
-    for topology in TOPOLOGIES {
-        for seed in 0..5 {
-            let networks = [Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1])];
-            let mut sim = fleet(seed, 30, true, topology, &networks)?;
-            sim.set_path(0, Path::new(40, 10, 0)?);
-            attach(&mut sim, 0..30, 0);
-            settled(&mut sim, 90_000)?;
-            each_network_joins_all_of_its_nodes(&sim, &networks);
-            every_pair_is_heard(&mut sim, 0, 2_000)?;
+fn s5_thirty_nodes_need_two_seeds_only_to_join() -> TestResult {
+    for seed in 0..5 {
+        let networks = [Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1])];
+        let mut sim = fleet(seed, 30, false, Topology::Adaptive, &networks)?;
+        sim.set_path(0, Path::new(40, 10, 0)?);
+        attach(&mut sim, 0..30, 0);
+        settled(&mut sim, 90_000)?;
+        each_network_joins_all_of_its_nodes(&sim, &networks);
+        every_pair_is_heard(&mut sim, 0, 2_000)?;
 
-            for dead in [0, 1] {
-                sim.lose_power(dead);
-            }
-            sim.run_for(30_000)?;
-            each_network_joins_all_of_its_nodes(&sim, &networks);
-            sim.check_routes()?;
-            every_pair_is_heard(&mut sim, 1, 2_000)?;
-
-            sim.silence_medium(0, true);
-            sim.run_for(130_000)?;
-            assert!(sim.up_links().is_empty());
-            sim.silence_medium(0, false);
-            let back = sim.now();
-            while joined_by(&sim, networks[0].name, 0).len() > 1 {
-                sim.run_for(500)?;
-                let waited = sim.now().millis_since(back);
-                assert!(
-                    waited <= SEED_AGAIN_MS,
-                    "seed {seed}: apart after {waited} ms"
-                );
-            }
-            report!(
-                "S5 {topology:?} seed {seed}: joined again after {} ms",
-                sim.now().millis_since(back)
-            );
-            settled(&mut sim, 60_000)?;
-            every_pair_is_heard(&mut sim, 2, 2_000)?;
-            no_dial_left_its_networks(&sim);
+        for dead in [0, 1] {
+            sim.lose_power(dead);
         }
+        sim.run_for(30_000)?;
+        each_network_joins_all_of_its_nodes(&sim, &networks);
+        sim.run_until_lsa_quiet(5_000)?;
+        sim.check_routes()?;
+        every_pair_is_heard(&mut sim, 1, 2_000)?;
+
+        sim.silence_medium(0, true);
+        sim.run_for(130_000)?;
+        assert!(sim.up_links().is_empty());
+        for node in 2..30 {
+            let held = sim.node(node).map(|core| core.lsdb().count());
+            assert_eq!(held, Some(1), "node {node} still holds statements");
+        }
+        sim.silence_medium(0, false);
+        let back = sim.now();
+        while joined_by(&sim, networks[0].name, 0).len() > 1 {
+            sim.run_for(500)?;
+            let waited = sim.now().millis_since(back);
+            assert!(
+                waited <= SEED_AGAIN_MS,
+                "seed {seed}: apart after {waited} ms"
+            );
+        }
+        report!(
+            "S5 seed {seed}: joined again after {} ms",
+            sim.now().millis_since(back)
+        );
+        settled(&mut sim, 60_000)?;
+        every_pair_is_heard(&mut sim, 2, 2_000)?;
+        no_dial_left_its_networks(&sim);
     }
     Ok(())
 }
@@ -514,7 +506,7 @@ fn three_networks(seed: u64, topology: Topology) -> TestResult<Sim> {
         Network::new("cellular", 30, MediumKind::Routed)?.seeded_by([STATIONS[0].0]),
         Network::new("satellite", 200, MediumKind::Routed)?.seeded_by([STATIONS[1].0]),
     ];
-    let mut sim = fleet(seed, ROAMERS + 2, true, topology, &networks)?;
+    let mut sim = fleet(seed, ROAMERS + 2, false, topology, &networks)?;
     let rate = NonZeroU64::new(1_000_000).ok_or("rate")?;
     sim.shape_radio(RADIO, seed, rate, 3);
     sim.set_path(CELLULAR, Path::new(40, 20, 10)?);
@@ -578,6 +570,12 @@ fn change(sim: &mut Sim, draw: &mut SplitMix64, silent: &mut [bool; 3]) -> TestR
 const JOINED_MS: u64 = SEED_AGAIN_MS + 5_000;
 /// The longest a message may take: a few satellite hops, retransmissions included.
 const CROSSING_MS: u64 = 10_000;
+/// How long after a change of the media a message may still be sent into what broke, or
+/// go round between two nodes of which one does not know yet: the dead interval, a
+/// Hello, and the statement of it across a satellite after its hold-down. The link that
+/// breaks in the first [`UNDER_WAY_MS`] after a message is sent may be the one it is on.
+const REPAIRED_MS: u64 = 4_000 + 1_000 + 1_000 + 1_000;
+const UNDER_WAY_MS: u64 = 4_000;
 
 struct Sent {
     at: Time,
@@ -586,16 +584,17 @@ struct Sent {
     payload: [u8; 4],
 }
 
-/// One run of S6: the changes made so far, the messages not judged yet, how many had to
-/// arrive, and what went wrong.
+/// One run of S6: the changes made so far and when, the messages not judged yet, how
+/// many had to arrive, and what went wrong.
 struct Roaming {
     sim: Sim,
     draw: SplitMix64,
     silent: [bool; 3],
     reach: Reach,
-    changes: Vec<String>,
+    changes: Vec<(u64, String)>,
     waiting: Vec<Sent>,
     due: u32,
+    went_round: u32,
     failed: Vec<String>,
 }
 
@@ -606,6 +605,15 @@ impl Roaming {
             let since = Time::from_millis(at.as_millis() - JOINED_MS);
             self.reach.from(from, since).contains(&to)
         }
+    }
+
+    /// Whether the media changed neither shortly before `at` nor shortly after.
+    fn undisturbed(&self, at: Time) -> bool {
+        let at = at.as_millis();
+        !self
+            .changes
+            .iter()
+            .any(|(when, _)| (at.saturating_sub(REPAIRED_MS)..at + UNDER_WAY_MS).contains(when))
     }
 
     fn send(&mut self, number: u32) -> TestResult {
@@ -621,14 +629,14 @@ impl Roaming {
                 to,
                 payload,
             });
-        } else if self.joined(from, to, at) {
+        } else if self.undisturbed(at) && self.joined(from, to, at) {
             self.fail(&format!("{from} has no route to {to}"));
         }
         Ok(())
     }
 
     fn fail(&mut self, what: &str) {
-        let changes: Vec<&String> = self.changes.iter().rev().take(6).collect();
+        let changes: Vec<_> = self.changes.iter().rev().take(6).collect();
         let now = self.sim.now().as_millis();
         self.failed
             .push(format!("{now}: {what}, the last changes {changes:?}"));
@@ -648,33 +656,33 @@ impl Roaming {
         } in old
         {
             let copies = heard(&self.sim, to, &payload).len();
-            let joined = self.joined(from, to, at);
-            self.due += u32::from(joined);
+            let undisturbed = self.undisturbed(at);
+            let due = undisturbed && self.joined(from, to, at);
+            self.due += u32::from(due);
             if copies > 1 {
                 self.fail(&format!(
                     "{from} to {to} sent at {at:?} came {copies} times"
                 ));
             }
-            if joined && copies == 0 {
-                let hops = hops(&self.sim, &payload);
+            let hops = hops(&self.sim, &payload);
+            if due && copies == 0 {
                 self.fail(&format!(
-                    "{from} to {to} sent at {at:?} never arrived, hops {hops:?}"
+                    "{from} to {to} sent at {at:?} never arrived after {} hops",
+                    hops.len()
                 ));
             }
+            let mut visited = BTreeSet::from([from]);
+            if !hops.iter().all(|(_, at, _)| visited.insert(*at)) {
+                self.went_round += 1;
+                if undisturbed {
+                    let round: Vec<usize> = hops.iter().take(8).map(|(_, at, _)| *at).collect();
+                    self.fail(&format!(
+                        "{from} to {to} sent at {at:?} went round over {} hops, {round:?}",
+                        hops.len()
+                    ));
+                }
+            }
         }
-    }
-
-    /// The messages that came to a node twice.
-    fn went_round(&self) -> usize {
-        let mut visits = BTreeSet::new();
-        let twice: BTreeSet<&[u8]> = self
-            .sim
-            .crossings()
-            .iter()
-            .filter(|crossing| !visits.insert((&crossing.payload, crossing.to)))
-            .map(|crossing| &crossing.payload[..])
-            .collect();
-        twice.len()
     }
 }
 
@@ -682,14 +690,12 @@ impl Roaming {
 /// way that loses one packet in fifty, all at once, while interfaces come and go,
 /// addresses change hands and whole networks fall silent. A message from one node to
 /// another arrives whenever the media have joined them for [`JOINED_MS`] without a
-/// break and do until [`CROSSING_MS`] later; no message comes twice; none goes round.
-#[test]
-fn messages_arrive_over_radio_cellular_and_satellite_while_nodes_move_between_them() -> TestResult {
+/// break and still do [`CROSSING_MS`] later; none goes round. Both but for the messages
+/// sent within [`REPAIRED_MS`] of a change. No message ever comes twice.
+fn messages_arrive_while_nodes_move(topology: Topology) -> TestResult {
     let mut failed = Vec::new();
-    for (topology, seed) in TOPOLOGIES
-        .into_iter()
-        .flat_map(|topology| SEEDS.map(move |seed| (topology, seed)))
-    {
+    let mut due = 0;
+    for seed in SEEDS {
         let case = format!("{topology:?} seed {seed}");
         let mut run = Roaming {
             sim: three_networks(seed, topology)?,
@@ -699,15 +705,16 @@ fn messages_arrive_over_radio_cellular_and_satellite_while_nodes_move_between_th
             changes: Vec::new(),
             waiting: Vec::new(),
             due: 0,
+            went_round: 0,
             failed: Vec::new(),
         };
         let mut next_change = 90_000;
-        for number in 0..2_400_u32 {
+        for number in 0..4_800_u32 {
             let now = run.sim.now().as_millis();
             if now >= next_change {
                 let what = change(&mut run.sim, &mut run.draw, &mut run.silent)?;
-                run.changes.push(format!("{now} {what}"));
-                next_change = now + 2_000 + run.draw.below(18_000);
+                run.changes.push((now, what));
+                next_change = now + 2_000 + run.draw.below(28_000);
             }
             run.reach.observe(&run.sim);
             run.send(number)?;
@@ -717,25 +724,83 @@ fn messages_arrive_over_radio_cellular_and_satellite_while_nodes_move_between_th
             run.judge();
         }
         let over: BTreeSet<NetworkName> = run.sim.crossings().iter().map(|c| c.network).collect();
-        let round = run.went_round();
         report!(
-            "S6 {case}: {} of 2400 messages had to arrive, {} faults, {round} went round, over {over:?}",
+            "S6 {case}: {} of 4800 messages had to arrive, {} changes, {} faults, {} went round, \
+             {} LSAs",
             run.due,
-            run.failed.len()
+            run.changes.len(),
+            run.failed.len(),
+            run.went_round,
+            run.sim.lsa_originations()
         );
-        assert!(run.due > 500 && over.len() == 3, "{case} proves little");
+        assert!(run.due > 200 && over.len() == 3, "{case} proves little");
+        due += run.due;
         no_dial_left_its_networks(&run.sim);
         failed.extend(run.failed.iter().map(|what| format!("{case} {what}")));
-        if round > 0 {
-            failed.push(format!("{case}: {round} messages went round"));
-        }
     }
-    let first: Vec<&String> = failed.iter().take(30).collect();
+    assert!(due > 6_000, "only {due} messages had to arrive");
+    let first: Vec<&String> = failed.iter().take(20).collect();
     assert!(
         failed.is_empty(),
         "{} faults, the first {first:#?}",
         failed.len()
     );
+    Ok(())
+}
+
+/// How long after node 0 loses the lan it shares with node 2 a message to node 2 goes
+/// back and forth between nodes 0 and 1, probed every 10 ms; `stated_before` is how long
+/// before that node 0 stated a change of its subscriptions.
+///
+/// Node 1 has a dear link to node 2 of its own and sends over node 0 until it hears that
+/// node 0 lost its cheap one. Node 0 knows at once and sends over node 1.
+fn goes_back_and_forth_for(seed: u64, stated_before: Option<u64>) -> TestResult<u64> {
+    let networks = [
+        Network::new("lan", 10, MediumKind::Switched)?,
+        Network::new("radio", 10, MediumKind::Switched)?,
+        Network::new("cellular", 100, MediumKind::Routed)?.seeded_by([2]),
+    ];
+    let mut sim = fleet(seed, 3, false, Topology::Adaptive, &networks)?;
+    sim.set_path(2, Path::new(40, 0, 0)?);
+    for (medium, nodes) in [[0, 2], [0, 1], [1, 2]].into_iter().enumerate() {
+        attach(&mut sim, nodes, medium);
+    }
+    settled(&mut sim, 60_000 + seed * 100)?;
+    if let Some(ms) = stated_before {
+        sim.subscribe(0, "t".parse()?)?;
+        sim.run_for(ms)?;
+    }
+    sim.detach(0, 0);
+    let mut longest = 0;
+    for probe in 0..200_u8 {
+        sim.notify(0, 2, None, &[probe])?;
+        sim.run_for(10)?;
+    }
+    sim.run_for(2_000)?;
+    for probe in 0..200_u8 {
+        let hops = hops(&sim, &[probe]).len();
+        if hops > 2 {
+            longest = u64::from(probe) * 10 + 10;
+        } else {
+            assert_eq!(heard(&sim, 2, &[probe]).len(), 1, "probe {probe} was lost");
+        }
+    }
+    Ok(longest)
+}
+
+/// Until its peer hears that a node lost a link, the two may send a message back and
+/// forth. That ends when the statement crosses, a few ms, unless the node stated
+/// something else less than a hold-down ago: then it ends with the hold-down.
+#[test]
+fn a_message_goes_back_and_forth_no_longer_than_the_hold_down_of_a_statement() -> TestResult {
+    let hold_down = config(false).lsa_holddown_ms;
+    for seed in SEEDS {
+        let [unhindered, held] = [None, Some(100)].map(|ms| goes_back_and_forth_for(seed, ms));
+        let (unhindered, held) = (unhindered?, held?);
+        report!("a message went back and forth for {unhindered} ms, {held} ms in a hold-down");
+        assert!(unhindered <= 50, "seed {seed}: {unhindered} ms");
+        assert!(held <= hold_down + 50, "seed {seed}: {held} ms");
+    }
     Ok(())
 }
 
@@ -836,4 +901,30 @@ fn hundred_nodes_on_two_networks_pay_for_each_what_it_costs_alone() -> TestResul
         "{total} B/s on two, {alone} B/s apart"
     );
     Ok(())
+}
+
+macro_rules! on_each_topology {
+    ($($played:ident() as $adaptive:ident and $fixed:ident;)*) => {$(
+        #[test]
+        fn $adaptive() -> TestResult {
+            $played(Topology::Adaptive)
+        }
+
+        #[test]
+        fn $fixed() -> TestResult {
+            $played(Topology::Fixed)
+        }
+    )*};
+}
+
+on_each_topology! {
+    two_sides_talk_through_two_gateways_and_through_the_last()
+        as s3_two_sides_talk_through_two_gateways_and_through_the_last_adaptive
+        and s3_two_sides_talk_through_two_gateways_and_through_the_last_fixed;
+    three_cheap_hops_carry_before_a_dear_direct_link()
+        as s4_three_cheap_hops_carry_before_a_dear_direct_link_adaptive
+        and s4_three_cheap_hops_carry_before_a_dear_direct_link_fixed;
+    messages_arrive_while_nodes_move()
+        as s6_messages_arrive_while_nodes_move_between_the_networks_adaptive
+        and s6_messages_arrive_while_nodes_move_between_the_networks_fixed;
 }

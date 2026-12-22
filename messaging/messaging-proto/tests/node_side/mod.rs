@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreConfigError, CoreOutput, Counters, DeliveryTree, Diagnostic,
-    LinkId, LinkInfo, LinkKind, MessageError, PeeringConfig, Preference, RequestError, Run,
-    Sending, Time,
+    Config, Core, CoreConfig, CoreConfigError, CoreOutput, Cost, Counters, DeliveryTree,
+    Diagnostic, LinkId, LinkInfo, LinkKind, MessageError, NetworkName, PeeringConfig, RequestError,
+    Run, Sending, Time,
 };
 use messaging_wire::{
     ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -29,6 +29,21 @@ pub enum Output {
     /// The peering of the node decided something, which no test of the node side
     /// expects.
     Peering(CoreOutput),
+}
+
+/// The costs a node of [`NodeSide`] knows networks of, two of each, beside the default.
+const COSTS: [u16; 4] = [1, 5, 10, 20];
+
+/// The network `which` of the two that cost `cost`.
+#[must_use]
+pub fn network(cost: u16, which: char) -> NetworkName {
+    NetworkName::new(&format!("cost-{cost}-{which}")).unwrap_or(NetworkName::DEFAULT)
+}
+
+/// The network of a second link to a peer.
+#[must_use]
+pub fn second() -> NetworkName {
+    network(10, 'a')
 }
 
 /// The name of a link the test never brought up.
@@ -64,6 +79,11 @@ impl NodeSide {
                 members,
                 protocol,
                 peering,
+                networks: COSTS
+                    .into_iter()
+                    .flat_map(|cost| ['a', 'b'].map(|which| (network(cost, which), cost)))
+                    .filter_map(|(name, cost)| Some((name, Cost::new(cost).ok()?)))
+                    .collect(),
                 started_ms,
                 run,
                 rng_seed: 0,
@@ -78,25 +98,26 @@ impl NodeSide {
     }
 
     /// Brings up a link to `peer` and names it `link`. A peer without a member
-    /// record gets no link, and a later use of `link` does nothing.
+    /// record gets no link, and a later use of `link` does nothing. The link is on the
+    /// default network, or on another that costs the same when one to `peer` is there.
     pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
-        self.link_up_with_preference(now, link, peer, Preference::default());
+        let there = self.core.links(now).iter().any(|info| info.peer == peer);
+        let on = if there {
+            second()
+        } else {
+            NetworkName::DEFAULT
+        };
+        self.link_up_on(now, link, peer, on);
     }
 
-    /// Like [`link_up`](Self::link_up), for a link of `preference`.
-    pub fn link_up_with_preference(
-        &mut self,
-        now: Time,
-        link: LinkId,
-        peer: NodeId,
-        preference: Preference,
-    ) {
+    /// Like [`link_up`](Self::link_up), for a link on `network`.
+    pub fn link_up_on(&mut self, now: Time, link: LinkId, peer: NodeId, network: NetworkName) {
         let Some(key) = self.core.membership().key_of(peer) else {
             return;
         };
         if let Ok((given, _)) = self
             .core
-            .link_up(now, &key, None, preference, LinkKind::Accepted)
+            .link_up(now, &key, None, network, LinkKind::Accepted)
         {
             self.given.insert(link, given);
             self.named.insert(given, link);

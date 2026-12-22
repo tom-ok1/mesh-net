@@ -120,12 +120,15 @@ fn since(at: Time, start: Time) -> u64 {
     at.as_millis() - start.as_millis()
 }
 
-/// Two nodes, and a network of `cost` beside the default one for the fast link.
+/// Two nodes, both on a network of `cost` beside the default one, for the fast link.
 fn pair_beside_a_network_of(seed: u64, cost: u16) -> TestResult<(Sim, Network)> {
     let fast = Network::new("fast", cost, MediumKind::Cable)?;
     let peering = PeeringConfig::default();
     let networks = std::slice::from_ref(&fast);
-    let sim = Sim::with_fleet(seed, 2, Config::default(), peering, networks)?;
+    let mut sim = Sim::with_fleet(seed, 2, Config::default(), peering, networks)?;
+    for node in [0, 1] {
+        sim.attach(node, 0);
+    }
     Ok((sim, fast))
 }
 
@@ -353,11 +356,18 @@ struct AfterRestart {
     old_run: Vec<(Time, u64)>,
 }
 
-/// Node 0 crashes and comes back with a new run; its link to node 1 returns
+/// Node 0 states a few changes, so that the LSA node 1 holds of it is ahead of the first
+/// of its next run. Then it crashes and comes back with a new run; its link to node 1 returns
 /// [`AWAY_MS`] later, and as soon as node 0 has a route to node 1 again it hands over
 /// the backlog and the link of 1 MB/s on the network of `cost` comes up.
 fn restarted_sender(seed: u64, cost: u16) -> TestResult<AfterRestart> {
     let (mut sim, slow, network) = slow_pair(seed, cost)?;
+    for _ in 0..3 {
+        sim.subscribe(0, "t".parse()?)?;
+        sim.run_for(AWAY_MS)?;
+        sim.unsubscribe(0, &"t".parse()?);
+        sim.run_for(AWAY_MS)?;
+    }
     sim.crash(0);
     sim.revive(0)?;
     let new_run = sim.run(0).ok_or("no node 0")?.as_raw();

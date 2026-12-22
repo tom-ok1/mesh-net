@@ -9,7 +9,7 @@ use messaging_proto::{
     CandidateSource, CandidateState, Config, Core, DialFailure, LinkId, LinkInfo, LinkOrigin,
     PeerCandidate, PeeringConfig, Route,
 };
-use messaging_sim::{Sim, Violation};
+use messaging_sim::{NetworkName, Sim, Violation};
 use messaging_wire::NodeId;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -289,6 +289,7 @@ fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(),
                 candidates_of(&sim, 0)?,
                 vec![PeerCandidate {
                     peer: Some(id(&sim, 1)?),
+                    network: NetworkName::DEFAULT,
                     source: CandidateSource::Static { index: 0 },
                     state: CandidateState::Linked,
                     last_failure: None,

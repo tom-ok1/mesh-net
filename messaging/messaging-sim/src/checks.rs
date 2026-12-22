@@ -6,6 +6,8 @@ use super::link::{SimLink, WireId};
 use super::network::MediumKind;
 use super::{NetworkName, Sim, Violation, pair};
 
+const DEGRADED_COST: u64 = 5;
+
 impl Sim {
     pub fn check_links_maximal(&self) -> Result<(), Violation> {
         let networks: BTreeSet<NetworkName> = self.media.iter().map(|m| m.network).collect();
@@ -146,7 +148,23 @@ impl Sim {
             return u64::MAX;
         };
         let [a, b] = [l.a, l.b].map(|end| self.cost_of(end, network));
-        u64::from(a.max(b).as_raw())
+        let cost = u64::from(a.max(b).as_raw());
+        if self.marks_degraded(l.a, l.b, network) || self.marks_degraded(l.b, l.a, network) {
+            cost * DEGRADED_COST
+        } else {
+            cost
+        }
+    }
+
+    fn marks_degraded(&self, at: usize, peer: usize, network: NetworkName) -> bool {
+        let (Some(own), Some(peer), Some(node)) = (self.id(at), self.id(peer), self.node(at))
+        else {
+            return false;
+        };
+        node.lsdb()
+            .find(|body| body.origin == own)
+            .and_then(|body| body.networks.get(network))
+            .is_some_and(|stated| stated.neighbors.degraded(peer))
     }
 
     pub fn check_routes(&self) -> Result<(), Violation> {

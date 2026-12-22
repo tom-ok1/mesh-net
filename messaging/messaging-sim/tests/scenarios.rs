@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
 use messaging_sim::{Event, MediumKind, Network, PeeringConfig, Sim, SplitMix64, Violation};
-use messaging_wire::{Frame, NeighborList, NodeId, Pattern, Subscriptions};
+use messaging_wire::{Frame, NetworkTable, NodeId, Pattern, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -384,10 +384,12 @@ const NO_REFRESH: Config = Config {
     ..FAST
 };
 
-/// L13: of two links to one peer, when the one that carries the traffic
-/// ends, the other takes over and neither end originates an LSA.
+/// L13: of two links to one peer, each on its network, when the one that carries the
+/// traffic ends, the other takes over at once and each end states the loss once, since
+/// a statement says on which networks its origin reaches the peer.
 #[test]
-fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(), String> {
+fn losing_the_parallel_link_that_carries_traffic_is_stated_once_by_each_end() -> Result<(), String>
+{
     for seed in SEEDS {
         let mut sim = at(seed, Sim::new(seed, 3, NO_REFRESH))?;
         let first = sim.connect(0, 1);
@@ -400,12 +402,13 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
         let before = originated(&sim);
 
         sim.disconnect(carrying);
+        assert_eq!(sim.next_hop(0, &id2), Some(other), "seed {seed}");
         at(seed, sim.run_for(5 * NO_REFRESH.lsa_holddown_ms))?;
         assert_eq!(sim.next_hop(0, &id2), Some(other), "seed {seed}");
         assert_eq!(
             originated(&sim),
-            before,
-            "seed {seed}: an end of the lost link originated an LSA"
+            before.map(|count| count + 1),
+            "seed {seed}: LSAs of the ends of the lost link"
         );
     }
     Ok(())
@@ -422,7 +425,7 @@ fn an_lsa_the_first_of_two_parallel_links_took_reaches_the_peer_when_that_link_i
 
         at(seed, sim.subscribe(0, "t".parse().unwrap()))?;
         sim.disconnect(first);
-        at(seed, sim.run_for(NO_REFRESH.lsa_holddown_ms))?;
+        at(seed, sim.run_for(2 * NO_REFRESH.lsa_holddown_ms))?;
         at(seed, sim.check_converged())?;
     }
     Ok(())
@@ -993,7 +996,7 @@ fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
         let poisoned = key.sign_lsa(
             u64::MAX,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             FAST.lsa_lifetime_ms,
         );

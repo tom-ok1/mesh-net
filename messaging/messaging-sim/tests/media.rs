@@ -3,7 +3,7 @@
 //! detached interface, a lost power and a dial that no one answers look like to a node.
 use std::num::NonZeroU64;
 
-use messaging_proto::{CandidateSource, CandidateState};
+use messaging_proto::{CandidateSource, CandidateState, DialFailure};
 use messaging_sim::{Config, Event, MediumKind, Network, Path, PeeringConfig, Sim, Time};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -102,16 +102,35 @@ fn one_address_on_two_networks_is_two_nodes() -> TestResult {
     Ok(())
 }
 
-/// After an exchange of addresses, the one a node learnt reaches the other: the
-/// handshake names another key, and no link comes of it.
+/// While a network is silent two nodes come to hold each other's address. The addresses
+/// the others learnt now reach the wrong node, whose key is not the one expected, so no
+/// such dial links; the seed, now node 2, tells the new ones and all link again.
 #[test]
 fn an_address_given_to_another_node_reaches_that_node() -> TestResult {
-    let mut sim = on_one(3, 3, MediumKind::Routed, None)?;
-    let [zero, two] = [0, 2].map(|node| sim.address(node, 0));
-    sim.exchange_addresses(0, 0, 2);
-    assert_eq!([sim.address(2, 0), sim.address(0, 0)], [zero, two]);
-    sim.run_for(30_000)?;
-    assert!(sim.dial_attempts(1, 2) > 0, "the seed is node 2 now");
+    for seed in 0..5 {
+        let mut sim = on_one(seed, 4, MediumKind::Routed, None)?;
+        sim.run_for(60_000)?;
+        sim.check_links_maximal()?;
+        let [zero, two] = [0, 2].map(|node| sim.address(node, 0));
+        sim.silence_medium(0, true);
+        sim.run_for(10_000)?;
+        assert!(sim.up_links().is_empty());
+        sim.exchange_addresses(0, 0, 2);
+        assert_eq!([sim.address(2, 0), sim.address(0, 0)], [zero, two]);
+        sim.silence_medium(0, false);
+        sim.run_for(5_000)?;
+        let refused = (0..4).any(|node| {
+            sim.node(node).is_some_and(|core| {
+                core.peering(sim.now())
+                    .iter()
+                    .any(|candidate| candidate.last_failure == Some(DialFailure::Untrusted))
+            })
+        });
+        assert!(refused, "seed {seed}: no stale address was dialed");
+        sim.run_for(120_000)?;
+        sim.check_links_maximal()?;
+        sim.check_converged()?;
+    }
     Ok(())
 }
 

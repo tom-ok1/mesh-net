@@ -27,6 +27,8 @@ pub(super) enum Reason {
     NeighbourLimit,
     NoAddress,
     Replaced,
+    Detached,
+    OtherNetwork,
 }
 
 impl Reason {
@@ -35,6 +37,7 @@ impl Reason {
             CloseReason::Dead => Reason::Dead,
             CloseReason::FullQueue => Reason::FullQueue,
             CloseReason::Replaced => Reason::Replaced,
+            CloseReason::Detached => Reason::Detached,
         }
     }
 
@@ -52,6 +55,8 @@ impl Reason {
             Reason::NeighbourLimit => "neighbour-limit",
             Reason::NoAddress => "no-address",
             Reason::Replaced => "replaced",
+            Reason::Detached => "detached",
+            Reason::OtherNetwork => "other-network",
         }
     }
 }

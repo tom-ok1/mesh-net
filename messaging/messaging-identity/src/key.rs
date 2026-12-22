@@ -2,7 +2,7 @@ use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};
 use messaging_wire::{
-    AddrList, Announce, AnnounceBody, Lsa, LsaBody, MemberRecord, MeshId, NeighborList, NodeId,
+    AddrList, Announce, AnnounceBody, Lsa, LsaBody, MemberRecord, MeshId, NetworkTable, NodeId,
     Payload, Publish, PublishBody, Signature, Subscriptions, Topic,
 };
 
@@ -56,7 +56,7 @@ impl NodeKey {
         &self,
         seq: u64,
         run: u64,
-        neighbors: NeighborList,
+        networks: NetworkTable,
         subscriptions: Subscriptions,
         lifetime_ms: u32,
     ) -> VerifiedLsa {
@@ -64,7 +64,7 @@ impl NodeKey {
             origin: self.id,
             seq,
             run,
-            neighbors,
+            networks,
             subscriptions,
         };
         let signature = self.signing.sign(&body.signing_bytes(&self.mesh));

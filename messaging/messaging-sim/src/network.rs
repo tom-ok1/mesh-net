@@ -390,6 +390,7 @@ impl Sim {
                 peer,
                 attachment,
                 addr,
+                ..
             } => {
                 let medium = medium_of(*attachment)?;
                 let node = self.media.get(medium)?.host_at(addr)?;

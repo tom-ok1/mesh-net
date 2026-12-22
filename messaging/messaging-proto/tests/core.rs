@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreOutput, Diagnostic, Dial, DialTarget, LIVENESS, LinkKind,
-    PeeringConfig, Preference, Refused, Run, StaticId, Time,
+    AttachmentId, Config, Core, CoreConfig, CoreOutput, Diagnostic, Dial, DialTarget, LIVENESS,
+    LinkKind, NetworkName, PeeringConfig, Refused, Run, StaticId, Time,
 };
-use messaging_wire::{MAX_NEIGHBORS, MeshId, NodeId};
+use messaging_wire::{AddrList, MAX_NEIGHBORS, MeshId, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -45,6 +45,7 @@ fn a_link_id_is_never_given_twice() -> TestResult {
             members: trusted,
             protocol: TIGHT,
             peering: PEERING,
+            networks: BTreeMap::new(),
             started_ms: 1,
             run: Run::from_raw(1),
             rng_seed: 1,
@@ -57,7 +58,7 @@ fn a_link_id_is_never_given_twice() -> TestResult {
     for round in 0..50u64 {
         now = now.plus_millis(round);
         if let Ok((link, _)) =
-            core.link_up(now, &peer, None, Preference::default(), LinkKind::Accepted)
+            core.link_up(now, &peer, None, NetworkName::DEFAULT, LinkKind::Accepted)
         {
             assert!(given.insert(link), "link {link:?} given twice");
             if round % 2 == 0 {
@@ -81,6 +82,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
             members: trusted,
             protocol: TIGHT,
             peering: PEERING,
+            networks: BTreeMap::new(),
             started_ms: 1,
             run: Run::from_raw(1),
             rng_seed: 1,
@@ -93,7 +95,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
                 Time::ZERO,
                 &public_key([seed; 32]),
                 None,
-                Preference::default(),
+                NetworkName::DEFAULT,
                 LinkKind::Accepted
             )
             .is_ok()
@@ -108,7 +110,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
             Time::ZERO,
             &third,
             None,
-            Preference::default(),
+            NetworkName::DEFAULT,
             LinkKind::Accepted
         ),
         Err(Refused::NeighbourLimit { peer })
@@ -122,7 +124,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
             Time::ZERO,
             &public_key([9; 32]),
             None,
-            Preference::default(),
+            NetworkName::DEFAULT,
             LinkKind::Accepted
         ),
         Err(Refused::Untrusted)
@@ -140,6 +142,7 @@ fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestRes
             members: trusted,
             protocol: TIGHT,
             peering: PEERING,
+            networks: BTreeMap::new(),
             started_ms: 1,
             run: Run::from_raw(1),
             rng_seed: 1,
@@ -151,7 +154,7 @@ fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestRes
             Time::ZERO,
             &public_key([2; 32]),
             None,
-            Preference::default(),
+            NetworkName::DEFAULT,
             LinkKind::Accepted,
         )
         .map_err(|refused| format!("{refused:?}"))?;
@@ -190,23 +193,27 @@ fn a_static_dial_refused_at_the_wire_limit_waits_before_the_next_try() -> TestRe
             members: trusted,
             protocol: Config::default(),
             peering: PEERING,
+            networks: BTreeMap::new(),
             started_ms: 1,
             run: Run::from_raw(1),
             rng_seed: 1,
         },
         Time::ZERO,
     )?;
+    let nothing = AddrList::default;
+    let on = AttachmentId::from_raw(1);
+    core.attachment_up(Time::ZERO, on, NetworkName::DEFAULT, nothing(), nothing());
     let connect = |core: &mut Core, now: Time, member: u16, id: StaticId| {
         let kind = LinkKind::Dialed(DialTarget::Static(id));
         let key = public_key(seed_of(member));
-        core.link_up(now, &key, None, Preference::default(), kind)
+        core.link_up(now, &key, None, NetworkName::DEFAULT, kind)
             .is_ok()
     };
     for member in 1..=limit {
-        let id = core.add_static(Time::ZERO);
+        let id = core.add_static(Time::ZERO, NetworkName::DEFAULT);
         assert!(connect(&mut core, Time::ZERO, member, id));
     }
-    let extra = core.add_static(Time::ZERO);
+    let extra = core.add_static(Time::ZERO, NetworkName::DEFAULT);
     let mut dials = 0;
     for ms in 0..1_000 {
         let now = Time::from_millis(ms);

@@ -1,4 +1,6 @@
-use messaging_sim::{Config, Event, MediumKind, Network, PeeringConfig, Reception, Sim};
+use messaging_sim::{
+    Config, Event, MediumKind, Network, NetworkName, PeeringConfig, Reception, Sim,
+};
 use std::num::NonZeroU64;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -68,7 +70,8 @@ fn slow_contacts_and_brief_gaps_preserve_their_routes() -> Result {
 fn a_broken_middle_hop_is_withdrawn_upstream() -> Result {
     let mut s = Sim::with_peering(80, 5, config(true), PeeringConfig::default())?;
     let primary = s.connect(0, 1);
-    let cut = s.connect(1, 4);
+    // On a network of its own, a static address is dialed again though a detour is up.
+    let cut = s.connect_on(1, 4, NetworkName::new("own")?);
     let secondary = s.connect(0, 2);
     s.connect(2, 3);
     s.connect(3, 4);
