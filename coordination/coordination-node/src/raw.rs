@@ -78,6 +78,22 @@ impl Link {
             .map_err(Error::Task)
     }
 
+    pub(crate) async fn finish(&self, report: &Report) -> Result<(), Error> {
+        let author = report.author;
+        if author != self.node_id
+            && !self
+                .handle()?
+                .messaging_status()
+                .await?
+                .reachable
+                .contains(&author)
+        {
+            return Err(Error::Task(Fault::Unavailable));
+        }
+        self.report(author, report.id, report.state, report.detail.clone())
+            .await
+    }
+
     pub(crate) async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
         self.handle()?
             .ask(|reply| Command::PublishServed {

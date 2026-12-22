@@ -1,15 +1,15 @@
 mod members;
 use coordination_node::{
-    AgentEvent, EntityId, EntityKind, EntityType, Error, Fault, NewTask, NodeId, Outcome,
+    AgentEvent, Cause, EntityId, EntityKind, EntityType, Error, Fault, NewTask, NodeId, Outcome,
     RawServer, Running, StartedOn, Step, TaskKind, TaskState, TaskType, TaskView, accepts,
     start_on,
 };
-use coordination_proto::protocol::Response;
+use coordination_proto::protocol::{RUN, Request, Response};
 use messaging_link_memory::Air;
 use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 async fn wait(time: Duration) {
     assert!(
@@ -461,7 +461,7 @@ impl TaskType for Large {
 accepts!(Object: Large);
 
 #[tokio::test(start_paused = true)]
-async fn oversized_success_is_not_an_application_failure() {
+async fn a_result_too_large_to_send_fails_the_call_at_once() {
     let (_air, started) = new_node().unwrap();
     let m = started.handle;
     let drive = async {
@@ -475,9 +475,10 @@ async fn oversized_success_is_not_an_application_failure() {
         let client = async {
             s.publish(TTL, &Object {}).await.unwrap();
             let c = m.task_client::<Object, Large>(&e).await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), c.call(TTL, &Large {}));
             assert_eq!(
-                c.call(TTL, &Large {}).await,
-                Err(Error::Task(Fault::Timeout))
+                ended.await.unwrap(),
+                Ok((Outcome::Failed(Cause::Application), vec![]))
             );
         };
         tokio::select! { () = tasks => panic!("tasks stopped"), () = client => () }
@@ -728,4 +729,334 @@ async fn cancel_is_rejected_while_the_finished_handlers_result_is_in_transit()
         r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
         r=tokio::time::timeout(TTL,drive)=>r?,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_finished_out_of_contact_arrives_after_the_link_heals()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (air, a, b) = connected_pair()?;
+    let drive = async {
+        let e = EntityId::new("e")?;
+        let go = Arc::new(Notify::new());
+        let signal = go.clone();
+        let (s, tasks) = b
+            .handle
+            .serve::<Object>(&e)
+            .on(move |job: Running<Job>| {
+                let go = signal.clone();
+                async move {
+                    go.notified().await;
+                    job.succeed(&())
+                }
+            })
+            .start()
+            .await?;
+        let client = async {
+            s.publish(TTL, &Object {}).await?;
+            let mut job = a
+                .handle
+                .run_and_follow(b.node_id, None, new_task(e.clone(), TTL))
+                .await?;
+            assert_eq!(job.try_next().await?.unwrap().state, TaskState::Pending);
+            air.set_range(1, 2, false);
+            go.notify_one();
+            wait(Duration::from_mins(2)).await;
+            air.set_range(1, 2, true);
+            let ended = tokio::time::timeout(Duration::from_mins(2), job.try_next());
+            assert_eq!(
+                ended.await??.map(|view| view.state),
+                Some(TaskState::Done(Outcome::Ok))
+            );
+            wait(Duration::from_mins(3)).await;
+            assert_eq!(b.handle.messaging_status().await?.pending_requests, 0);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! { ()=tasks=>panic!("server stopped"), result=client=>result }
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
+        r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
+        r=tokio::time::timeout(Duration::from_mins(15),drive)=>r?,
+    }
+}
+
+fn group(keys: &[u8]) -> Result<(Air, Vec<StartedOn>), Box<dyn std::error::Error>> {
+    let air = Air::new();
+    let seeds: Vec<[u8; 32]> = keys.iter().map(|k| [*k; 32]).collect();
+    let mut nodes = Vec::new();
+    for (i, seed) in seeds.iter().enumerate() {
+        let others: Vec<_> = seeds.iter().filter(|s| *s != seed).copied().collect();
+        let (radio, _) = air.radio(i + 1);
+        let dial = (i + 2..=seeds.len()).collect();
+        let config = members::mesh_config(*seed, &others);
+        nodes.push(start_on(
+            messaging_node::start_with_static(&config, dial, radio)?.node,
+        ));
+    }
+    Ok((air, nodes))
+}
+
+async fn results_out_of_contact(
+    outage: Duration,
+) -> Result<(usize, Result<TaskState, Fault>, usize, u64), Box<dyn std::error::Error>> {
+    const CALLS: usize = 80;
+    let (air, nodes) = group(&[1, 2, 3])?;
+    let [author, owner, third] = <[StartedOn; 3]>::try_from(nodes).map_err(|_| "three nodes")?;
+    let drive = async {
+        let e = EntityId::new("e")?;
+        let go = Arc::new(Semaphore::new(0));
+        let signal = go.clone();
+        let (s, tasks) = owner
+            .handle
+            .serve::<Object>(&e)
+            .on(move |job: Running<Large>| {
+                let go = signal.clone();
+                async move {
+                    let _turn = go.acquire().await;
+                    job.succeed(&vec![1; 60_000])
+                }
+            })
+            .start()
+            .await?;
+        let client = async {
+            s.publish(Duration::from_hours(1), &Object {}).await?;
+            let mut jobs = Vec::new();
+            for _ in 0..CALLS {
+                let mut task = new_task(e.clone(), TTL);
+                task.kind = TaskKind::of::<Large>();
+                jobs.push(
+                    author
+                        .handle
+                        .run_and_follow(owner.node_id, None, task)
+                        .await?,
+                );
+            }
+            let slow = EntityId::new("slow")?;
+            let mut agent = third.handle.serve_raw(&slow, vec![K]).await?;
+            agent
+                .publish(EntityKind::of::<Object>(), Duration::from_hours(1), vec![])
+                .await?;
+            air.set_range(1, 2, false);
+            air.set_range(1, 3, false);
+            go.add_permits(CALLS);
+            wait(Duration::from_mins(5)).await;
+            let pending = owner.handle.messaging_status().await?.pending_requests;
+            let answer = async {
+                let Some(AgentEvent::Start { reply, .. }) = agent.next().await else {
+                    return;
+                };
+                wait(Duration::from_secs(10)).await;
+                drop(reply.accept().await);
+            };
+            let (other, ()) = tokio::join!(
+                owner
+                    .handle
+                    .run_and_follow(third.node_id, None, new_task(slow, TTL)),
+                answer
+            );
+            wait(outage).await;
+            air.set_range(1, 2, true);
+            air.set_range(1, 3, true);
+            wait(Duration::from_mins(2)).await;
+            let mut done = 0;
+            for job in &mut jobs {
+                while let Ok(Ok(Some(view))) =
+                    tokio::time::timeout(Duration::from_millis(1), job.try_next()).await
+                {
+                    done += usize::from(view.state == TaskState::Done(Outcome::Ok));
+                }
+            }
+            let refused = author.handle.counters().await?.statuses_dropped;
+            Ok::<_, Box<dyn std::error::Error>>((
+                pending,
+                other.map(|task| task.view().state),
+                done,
+                refused,
+            ))
+        };
+        tokio::select! { ()=tasks=>panic!("server stopped"), result=client=>result }
+    };
+    tokio::select! {
+        r=author.runner.run()=>Err(format!("A stopped {r:?}").into()),
+        r=owner.runner.run()=>Err(format!("B stopped {r:?}").into()),
+        r=third.runner.run()=>Err(format!("C stopped {r:?}").into()),
+        r=drive=>r,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_waiting_for_an_author_out_of_reach_leave_other_calls_alone()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        results_out_of_contact(Duration::from_mins(5)).await?,
+        (0, Ok(TaskState::Pending), 80, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_are_given_up_after_an_hour() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        results_out_of_contact(Duration::from_hours(1)).await?,
+        (0, Ok(TaskState::Pending), 0, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_results_for_one_author_is_sent_a_few_at_a_time()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (air, a, b) = connected_pair()?;
+    let drive = async {
+        let e = EntityId::new("e")?;
+        let go = Arc::new(Semaphore::new(0));
+        let signal = go.clone();
+        let (s, tasks) = b
+            .handle
+            .serve::<Object>(&e)
+            .on(move |job: Running<Job>| {
+                let go = signal.clone();
+                async move {
+                    let _turn = go.acquire().await;
+                    job.succeed(&())
+                }
+            })
+            .start()
+            .await?;
+        let client = async {
+            s.publish(TTL, &Object {}).await?;
+            let mut jobs = Vec::new();
+            for _ in 0..40 {
+                let task = new_task(e.clone(), TTL);
+                jobs.push(a.handle.run_and_follow(b.node_id, None, task).await?);
+            }
+            air.stall(2, 1, Duration::from_millis(500));
+            go.add_permits(40);
+            wait(Duration::from_millis(50)).await;
+            assert_eq!(b.handle.messaging_status().await?.pending_requests, 16);
+            wait(Duration::from_secs(5)).await;
+            assert_eq!(b.handle.messaging_status().await?.pending_requests, 0);
+            assert!(a.handle.tasks().await?.is_empty());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! { ()=tasks=>panic!("server stopped"), result=client=>result }
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
+        r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
+        r=tokio::time::timeout(TTL,drive)=>r?,
+    }
+}
+
+async fn beside_a_silent_author(
+    probe: Duration,
+) -> Result<(TaskState, usize), Box<dyn std::error::Error>> {
+    let air = Air::new();
+    let (first, _) = air.radio(1);
+    let (second, _) = air.radio(2);
+    let (third, _) = air.radio(3);
+    let mut silent = messaging_node::start_with_static(
+        &members::mesh_config([1; 32], &[[2; 32], [3; 32]]),
+        vec![2],
+        first,
+    )?
+    .node;
+    let owner = start_on(
+        messaging_node::start_with_static(
+            &members::mesh_config([2; 32], &[[1; 32], [3; 32]]),
+            vec![3],
+            second,
+        )?
+        .node,
+    );
+    let other = start_on(
+        messaging_node::start_with_static(
+            &members::mesh_config([3; 32], &[[1; 32], [2; 32]]),
+            vec![],
+            third,
+        )?
+        .node,
+    );
+    let owner_id = owner.node_id;
+    let (served, ready) = tokio::sync::oneshot::channel();
+    let flood = async {
+        ready.await?;
+        while !silent.status().reachable.contains(&owner_id) {
+            silent.next().await?;
+        }
+        for n in 0..200_u8 {
+            let start = Request {
+                op: RUN,
+                id: vec![n; 16],
+                entity: "e".into(),
+                kind: K.as_raw(),
+                ..Request::default()
+            };
+            silent.request(
+                owner_id,
+                None,
+                start.encode_packet().map_err(|e| e.to_string())?,
+                TTL,
+            )?;
+            loop {
+                if let model::Event::Answered { .. } = silent.next().await? {
+                    break;
+                }
+            }
+        }
+        loop {
+            if let Err(error) = silent.next().await {
+                return Err::<(), Box<dyn std::error::Error>>(error.into());
+            }
+        }
+    };
+    let drive = async {
+        let e = EntityId::new("e")?;
+        let (s, tasks) = owner
+            .handle
+            .serve::<Object>(&e)
+            .on(|job: Running<Job>| async move { job.succeed(&()) })
+            .start()
+            .await?;
+        let client = async {
+            s.publish(Duration::from_hours(1), &Object {}).await?;
+            let _ = served.send(());
+            wait(Duration::from_mins(1)).await;
+            let mut job = other
+                .handle
+                .run_and_follow(owner_id, None, new_task(e.clone(), TTL))
+                .await?;
+            let mut state = TaskState::Pending;
+            while let Ok(Ok(Some(view))) =
+                tokio::time::timeout(Duration::from_secs(5), job.try_next()).await
+            {
+                state = view.state;
+            }
+            wait(probe).await;
+            let pending = owner.handle.messaging_status().await?.pending_requests;
+            Ok::<_, Box<dyn std::error::Error>>((state, pending))
+        };
+        tokio::select! { ()=tasks=>panic!("server stopped"), result=client=>result }
+    };
+    tokio::select! {
+        r=flood=>Err(format!("silent author stopped {r:?}").into()),
+        r=owner.runner.run()=>Err(format!("owner stopped {r:?}").into()),
+        r=other.runner.run()=>Err(format!("other stopped {r:?}").into()),
+        r=drive=>r,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_author_that_never_answers_delays_no_other_and_is_given_up_after_an_hour()
+-> Result<(), Box<dyn std::error::Error>> {
+    let done = TaskState::Done(Outcome::Ok);
+    assert_eq!(
+        beside_a_silent_author(Duration::from_mins(10)).await?,
+        (done, 16)
+    );
+    assert_eq!(
+        beside_a_silent_author(Duration::from_mins(62)).await?,
+        (done, 0)
+    );
+    Ok(())
 }

@@ -8,15 +8,16 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use coordination_proto::{
-    Accepts, Cause, EntityId, EntityKind, EntityType, NewEntity, NewTask, Outcome, Pattern, Report,
-    TaskId, TaskKind, TaskState, TaskType, TaskView, decode_body, encode_body,
+    Accepts, Cause, EntityId, EntityKind, EntityType, Fault, NewEntity, NewTask, Outcome, Pattern,
+    Report, TaskId, TaskKind, TaskState, TaskType, TaskView, decode_body, encode_body,
 };
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::AgentEvent;
 use crate::raw::{Link, RawServer, RawTask, wait_for_record};
+use crate::sys::Clock;
 use crate::{CoordinationHandle, Error, NodeId, Seen, TARGET, seen_published};
 
 pub struct Running<T: TaskType> {
@@ -143,19 +144,43 @@ where
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Job = (NodeId, TaskId);
+const GIVE_UP_AFTER_MS: u64 = 3_600_000;
+const REPORT_AGAIN_MS: u64 = 1_000;
+const RESULTS_PER_AUTHOR: usize = 16;
 struct Completion {
     job: Job,
     result: Option<Report>,
 }
 
-async fn deliver(link: Link, report: Report) {
+async fn deliver(link: Link, turns: Arc<Semaphore>, mut report: Report) {
     let id = report.id;
-    if let Err(error) = link
-        .report(report.author, id, report.state, report.detail)
-        .await
+    let (clock, _) = Clock::start();
+    let give_up = clock.now().plus_millis(GIVE_UP_AFTER_MS);
+    while let Ok(turn) = turns.acquire().await
+        && clock.now() < give_up
     {
-        tracing::warn!(target: TARGET, task = %id, %error, "task result not acknowledged");
+        let Err(error) = link.finish(&report).await else {
+            return;
+        };
+        drop(turn);
+        match error {
+            Error::Task(Fault::TooLarge) if !report.detail.is_empty() => {
+                tracing::warn!(target: TARGET, task = %id, "task result too large to send");
+                report.state = TaskState::Done(Outcome::Failed(Cause::Application));
+                report.detail = Vec::new();
+            }
+            Error::Task(Fault::Timeout | Fault::Busy | Fault::Unavailable) => {
+                tracing::debug!(target: TARGET, task = %id, %error, "task result will be sent again");
+                let again = clock.now().plus_millis(REPORT_AGAIN_MS);
+                clock.sleep_until(Some(again)).await;
+            }
+            error => {
+                tracing::warn!(target: TARGET, task = %id, %error, "task result not acknowledged");
+                return;
+            }
+        }
     }
+    tracing::warn!(target: TARGET, task = %id, "task result given up");
 }
 
 type Erased = Box<
@@ -253,6 +278,7 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
     let mut running = FuturesUnordered::new();
     let mut reporting = FuturesUnordered::new();
     let mut cancels: BTreeMap<Job, watch::Sender<bool>> = BTreeMap::new();
+    let mut turns: BTreeMap<NodeId, Arc<Semaphore>> = BTreeMap::new();
     let mut accepting = true;
     while accepting || !running.is_empty() || !reporting.is_empty() {
         let event = tokio::select! {
@@ -260,7 +286,10 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
             Some(Completion { job, result }) = running.next(), if !running.is_empty() => {
                 cancels.remove(&job);
                 if let Some(report) = result {
-                    reporting.push(deliver(server.link().clone(), report));
+                    let turns = turns
+                        .entry(report.author)
+                        .or_insert_with(|| Arc::new(Semaphore::new(RESULTS_PER_AUTHOR)));
+                    reporting.push(deliver(server.link().clone(), Arc::clone(turns), report));
                 }
                 continue;
             }
