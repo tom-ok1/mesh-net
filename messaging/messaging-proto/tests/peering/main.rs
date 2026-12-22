@@ -44,6 +44,7 @@ const QUIET_NODE: Config = Config {
     default_ttl: 64,
     link_message_bytes: LINK_MESSAGE_BYTES,
     link_publish_bytes: LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 /// The first time the node side of a [`PeeringSide`] wakes at.

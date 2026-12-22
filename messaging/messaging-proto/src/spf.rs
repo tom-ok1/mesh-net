@@ -1,31 +1,90 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use messaging_wire::{LsaBody, MAX_NEIGHBORS, NodeId};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
-use messaging_wire::{LsaBody, NodeId};
+#[cfg(test)]
+mod tests;
+
+const DEGRADED_COST: u32 = 5;
+const HOPS_PER_WORD: usize = 64;
+const WORDS: usize = MAX_NEIGHBORS.div_ceil(HOPS_PER_WORD);
 
 pub(crate) fn first_hops<'a>(
     me: NodeId,
     lsdb: impl Fn(&NodeId) -> Option<&'a LsaBody>,
     is_up: impl Fn(&NodeId) -> bool,
+    previous: Option<&BTreeMap<NodeId, NodeId>>,
 ) -> BTreeMap<NodeId, NodeId> {
-    let mut routes = BTreeMap::new();
-    let mut visited = BTreeSet::from([me]);
-    let mut queue = VecDeque::new();
-    for v in two_way_neighbors(&lsdb, me) {
-        if is_up(&v) {
-            visited.insert(v);
-            routes.insert(v, v);
-            queue.push_back((v, v));
-        }
-    }
-    while let Some((u, hop)) = queue.pop_front() {
-        for v in two_way_neighbors(&lsdb, u) {
-            if visited.insert(v) {
-                routes.insert(v, hop);
-                queue.push_back((v, hop));
+    let Some(local) = lsdb(&me) else {
+        return BTreeMap::new();
+    };
+    let peers = local.neighbors.as_slice();
+    let mut best = BTreeMap::from([(me, (0_u32, [0_u64; WORDS]))]);
+    let mut queue = BinaryHeap::from([Reverse((0_u32, me))]);
+    while let Some(Reverse((dist, u))) = queue.pop() {
+        let Some(&(_, hops)) = best.get(&u).filter(|(d, _)| *d == dist) else {
+            continue;
+        };
+        let Some(body) = lsdb(&u) else {
+            continue;
+        };
+        for (index, &v) in body.neighbors.as_slice().iter().enumerate() {
+            if v == me || (u == me && !is_up(&v)) {
+                continue;
+            }
+            let known = best.get(&v).map(|(d, _)| *d);
+            if known.is_some_and(|d| d <= dist) {
+                continue;
+            }
+            let Some(other) = lsdb(&v).filter(|r| r.neighbors.contains(&u)) else {
+                continue;
+            };
+            let cost = if body.neighbors.degraded(v) || other.neighbors.degraded(u) {
+                DEGRADED_COST
+            } else {
+                1
+            };
+            let candidate = dist + cost;
+            let mut via = hops;
+            if u == me
+                && let Some(word) = via.get_mut(index / HOPS_PER_WORD)
+            {
+                *word = 1 << (index % HOPS_PER_WORD);
+            }
+            if known.is_none_or(|d| candidate < d) {
+                best.insert(v, (candidate, via));
+                queue.push(Reverse((candidate, v)));
+            } else if known == Some(candidate)
+                && let Some((_, tied)) = best.get_mut(&v)
+            {
+                for (word, more) in tied.iter_mut().zip(via) {
+                    *word |= more;
+                }
             }
         }
     }
-    routes
+    best.remove(&me);
+    best.into_iter()
+        .filter_map(|(dst, (_, hops))| {
+            let old = previous.and_then(|routes| routes.get(&dst));
+            choose_first_hop(peers, &hops, old).map(|hop| (dst, hop))
+        })
+        .collect()
+}
+
+fn choose_first_hop(peers: &[NodeId], hops: &[u64], old: Option<&NodeId>) -> Option<NodeId> {
+    if let Some(&peer) = old
+        && let Ok(i) = peers.binary_search(&peer)
+        && hops
+            .get(i / HOPS_PER_WORD)
+            .is_some_and(|bits| bits & (1 << (i % HOPS_PER_WORD)) != 0)
+    {
+        return Some(peer);
+    }
+    let (i, bits) = hops.iter().enumerate().find(|(_, bits)| **bits != 0)?;
+    peers
+        .get(i * HOPS_PER_WORD + usize::try_from(bits.trailing_zeros()).ok()?)
+        .copied()
 }
 
 pub(crate) fn two_way_neighbors<'a>(

@@ -27,6 +27,7 @@ const FAST: Config = Config {
     default_ttl: 32,
     link_message_bytes: messaging_proto::LINK_MESSAGE_BYTES,
     link_publish_bytes: messaging_proto::LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 const STEP_MS: u64 = 10;

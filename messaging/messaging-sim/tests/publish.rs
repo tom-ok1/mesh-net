@@ -23,6 +23,7 @@ const FAST: Config = Config {
     default_ttl: 32,
     link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
     link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 const SEEDS: std::ops::Range<u64> = 0..20;
 const PUBLISH_MS: u64 = 1_000;
