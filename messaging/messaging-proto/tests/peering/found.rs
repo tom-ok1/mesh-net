@@ -1289,3 +1289,38 @@ fn found_peers_that_fail_take_turns_on_the_adaptive_topology() -> TestResult {
     assert!(made.windows(2).all(|two| two[0] != two[1]), "{made:?}");
     Ok(())
 }
+
+/// A found peer that failed keeps its turn on the adaptive topology while more peers
+/// than reviews in an announce interval announce themselves and cannot be dialed.
+#[test]
+fn announcers_that_cannot_be_dialed_do_not_starve_a_found_peer_that_failed() -> TestResult {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        ..CONFIG
+    };
+    let trust: Vec<u8> = (1..=12).collect();
+    let mut d = peering_side_with(1, &trust, config)?;
+    let found = id(2);
+    let mut made = Vec::new();
+    for ms in (0..120_000).step_by(10) {
+        if ms % 1_000 == 0 {
+            d.found(at(ms), ATTACHMENT, found, addrs("found")?);
+        }
+        if ms % 2_000 == 0 {
+            for other in 3..=12 {
+                d.receive(at(ms), ATTACHMENT, &announcement(other, ms + 1, "gone")?);
+            }
+        }
+        d.handle_timeout(at(ms));
+        for (peer, _) in dials(&drain(&mut d)) {
+            if peer == found {
+                made.push(ms);
+            }
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+    }
+    let longest = made.windows(2).map(|two| two[1] - two[0]).max();
+    assert!(made.len() >= 6, "{made:?}");
+    assert!(longest <= Some(20_000), "{made:?}");
+    Ok(())
+}

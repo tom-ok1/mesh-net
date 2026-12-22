@@ -122,7 +122,7 @@ impl Connections {
                 && self.dialable(*peer, known, links).next().is_some())
             .then_some(Candidate {
                 peer: *peer,
-                failed: schedule.failed.is_some(),
+                failed: schedule.failed.is_some() && !known.is_found(*peer),
             })
         });
         let releasable = self.releasable(now, links);
