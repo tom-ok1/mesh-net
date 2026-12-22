@@ -528,3 +528,74 @@ fn the_wait_does_not_start_while_another_link_to_the_peer_holds() -> TestResult 
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("better")?)]);
     Ok(())
 }
+
+#[test]
+fn a_finding_about_a_linked_peer_does_not_put_off_the_link_it_announced_as_better() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(low);
+    let mut d = peering_side(high, &[1, 2])?;
+    d.attachment_up_with(
+        Time::ZERO,
+        ATTACHMENT2,
+        Preference::from_raw(1),
+        addrs("me")?,
+    );
+    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Accepted));
+    d.found(at(10), ATTACHMENT, peer, addrs("found")?);
+    d.receive(at(20), ATTACHMENT2, &announcement(low, 5, "better")?);
+    let soon = run(&mut d, at(20), at(20 + CONFIG.select_hold_ms), 10);
+    assert_eq!(dials(&soon), [(peer, addrs("better")?)]);
+    Ok(())
+}
+
+/// The lower id dials again when it hears the peer. The higher dials where a beacon
+/// found the peer, about which an announcement on another attachment says nothing.
+#[test]
+fn an_announcement_does_not_shorten_the_backoff_of_the_higher_id_at_a_found_address() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    let peer = id(low);
+    let mut d = peering_side(high, &[1, 2])?;
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
+    let (mut made, mut seq) = (Vec::new(), 5);
+    for ms in (0..20_000).step_by(10) {
+        if ms % 250 == 0 {
+            seq += 1;
+            d.receive(at(ms), ATTACHMENT2, &announcement(low, seq, "signed")?);
+        }
+        d.found(at(ms), ATTACHMENT, peer, addrs("wrong")?);
+        d.handle_timeout(at(ms));
+        for _ in dials(&drain(&mut d)) {
+            made.push(ms);
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+    }
+    let gaps: Vec<u64> = made.windows(2).map(|two| two[1] - two[0]).collect();
+    assert!(gaps.len() >= 2, "{made:?}");
+    assert!(
+        gaps.iter().skip(1).all(|gap| *gap >= CONFIG.backoff_min_ms),
+        "{made:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_address_found_after_a_late_failure_does_not_cut_the_patience() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(low);
+    let mut d = peering_side(high, &[1, 2])?;
+    d.found(Time::ZERO, ATTACHMENT, peer, addrs("old")?);
+    d.handle_timeout(at(PATIENCE_MS));
+    assert_eq!(dials(&drain(&mut d)).len(), 1);
+    let linked = PATIENCE_MS + 100;
+    assert!(d.link_up(at(linked), link(1), peer, None, LinkKind::Accepted));
+    let ended = 20_000;
+    d.link_down(at(ended), link(1));
+    d.dial_failed(at(ended + 100), DialTarget::Peer(peer));
+    d.found(at(ended + 110), ATTACHMENT, peer, addrs("new")?);
+    let early = run(&mut d, at(ended + 110), at(ended + PATIENCE_MS - 10), 10);
+    assert_eq!(dials(&early), [], "the wait was cut short");
+    d.handle_timeout(at(ended + PATIENCE_MS));
+    assert_eq!(dials(&drain(&mut d)), [(peer, addrs("new")?)]);
+    Ok(())
+}

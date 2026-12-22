@@ -228,17 +228,31 @@ impl Connections {
                     .targets
                     .get(&DialTarget::Peer(peer))
                     .is_some_and(|schedule| schedule.failed.is_some());
-                if waiting && known.is_addressed(peer) && !self.is_linked(links, peer) {
+                let dials_what_it_hears = self.me < peer || !known.is_found(peer);
+                if waiting
+                    && dials_what_it_hears
+                    && known.is_addressed(peer)
+                    && !self.is_linked(links, peer)
+                {
                     self.due_now(now, DialTarget::Peer(peer));
                 }
             }
         }
     }
 
-    pub(super) fn found(&mut self, now: Time, peer: NodeId, found: Found, known: &Known) {
+    pub(super) fn found(
+        &mut self,
+        now: Time,
+        peer: NodeId,
+        found: Found,
+        known: &Known,
+        links: &Links,
+    ) {
         if matches!(found, Found::First) {
             self.reselect(now, known);
-            self.leave_first_dial_to_lower(now, peer);
+            if !self.is_linked(links, peer) {
+                self.leave_first_dial_to_lower(now, peer);
+            }
         }
         let target = DialTarget::Peer(peer);
         if let Some(dial) = self.in_flight.get_mut(&target) {

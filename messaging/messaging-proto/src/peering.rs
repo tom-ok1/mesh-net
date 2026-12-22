@@ -259,7 +259,7 @@ impl Peering {
             return;
         };
         self.connections
-            .found(now, peer, found, self.announcements.known());
+            .found(now, peer, found, self.announcements.known(), links);
         self.dial_due(now, links);
     }
 
