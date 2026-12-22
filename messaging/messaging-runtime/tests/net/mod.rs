@@ -170,6 +170,13 @@ impl Transport for MemTransport {
             .ok_or(LinkError::new(LinkErrorKind::Closed))
     }
 
+    async fn connect_to(&self, addr: &usize, peer: &PeerKey) -> Result<MemLink, LinkError> {
+        if self.keys.get(*addr).is_some_and(|key| key != peer) {
+            return Err(LinkError::new(LinkErrorKind::Untrusted));
+        }
+        self.connect(addr).await
+    }
+
     async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
         let peer = *self
             .keys

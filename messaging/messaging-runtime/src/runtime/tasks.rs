@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use messaging_identity::Membership;
-use messaging_link::{Beacon, LinkErrorKind, Transport};
+use messaging_link::{Beacon, LinkError, LinkErrorKind, PeerKey, Transport};
 use messaging_proto::{AttachmentId, DialFailure, DialTarget, LinkKind};
 use tokio::sync::mpsc;
 use tracing::field::{Empty, display};
@@ -63,7 +63,19 @@ pub(super) async fn dial_target<T: Transport>(
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     let dial = dial_span(target);
-    match transport.connect(&addr).instrument(dial.clone()).await {
+    let connecting = async {
+        match target {
+            DialTarget::Static(_) => transport.connect(&addr).await,
+            DialTarget::Peer(peer) => {
+                let key = members
+                    .key_of(peer)
+                    .map(PeerKey::from_bytes)
+                    .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
+                transport.connect_to(&addr, &key).await
+            }
+        }
+    };
+    match connecting.instrument(dial.clone()).await {
         Ok(link) => {
             if let (DialTarget::Static(_), Some(reached)) =
                 (target, members.node_of(link.peer.as_bytes()))

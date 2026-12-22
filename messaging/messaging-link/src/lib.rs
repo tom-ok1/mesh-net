@@ -157,6 +157,12 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         addr: &Self::Addr,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
+
+    fn connect_to(
+        &self,
+        addr: &Self::Addr,
+        peer: &PeerKey,
+    ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
 }
 
 pub trait RawTransport: Send + Sync + 'static {

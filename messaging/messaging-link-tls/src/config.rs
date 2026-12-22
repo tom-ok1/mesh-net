@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use messaging_identity::{Membership, public_key};
@@ -13,8 +13,11 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{
     DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
-    client::AlwaysResolvesClientRawPublicKeys, server::AlwaysResolvesServerRawPublicKeys,
+    client::AlwaysResolvesClientRawPublicKeys, client::Resumption,
+    server::AlwaysResolvesServerRawPublicKeys,
 };
+
+const SESSIONS_PER_PEER: usize = 8;
 
 const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -183,6 +186,7 @@ impl ClientCertVerifier for TrustListVerifier {
 #[non_exhaustive]
 pub struct TlsConfigs {
     pub client: rustls::ClientConfig,
+    pub client_of: BTreeMap<PeerKey, rustls::ClientConfig>,
     pub server: rustls::ServerConfig,
 }
 
@@ -194,20 +198,36 @@ pub fn tls_configs(seed: [u8; 32], members: &Membership, alpn: &[u8]) -> Result<
         members.public_keys().collect(),
         &provider,
     ));
-    let mut client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
-        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
-            Arc::clone(&key),
-        )));
-    client.alpn_protocols = vec![alpn.to_vec()];
+    let as_client = Arc::new(AlwaysResolvesClientRawPublicKeys::new(Arc::clone(&key)));
+    let client_with = |verifier: Arc<TrustListVerifier>| -> Result<_, Error> {
+        let mut client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(as_client.clone());
+        client.alpn_protocols = vec![alpn.to_vec()];
+        Ok(client)
+    };
+    let client = client_with(Arc::clone(&verifier))?;
+    let client_of = members
+        .public_keys()
+        .map(|peer| {
+            let only = TrustListVerifier::new(BTreeSet::from([peer]), &provider);
+            let mut client = client_with(Arc::new(only))?;
+            client.resumption = Resumption::in_memory_sessions(SESSIONS_PER_PEER);
+            Ok((PeerKey::from_bytes(peer), client))
+        })
+        .collect::<Result<_, Error>>()?;
     let mut server = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key)));
     server.alpn_protocols = vec![alpn.to_vec()];
-    Ok(TlsConfigs { client, server })
+    Ok(TlsConfigs {
+        client,
+        client_of,
+        server,
+    })
 }
 
 #[must_use]

@@ -14,6 +14,7 @@ use messaging_node::{
     AttachmentId, BeaconEvent, LinkBeacon, LinkError, LinkErrorKind, MeshConfig, NodeId,
     Preference, QuicConfig, StartError, start_quic_with,
 };
+use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 use tokio::sync::mpsc;
 
@@ -88,15 +89,24 @@ impl LinkBeacon for Lister {
 }
 
 /// Starts nodes 1 and 2, each with a list that names the other if `told` says so.
-fn listed([told_a, told_b]: [bool; 2]) -> TestResult<(Running, NodeId)> {
+fn listed(told: [bool; 2]) -> TestResult<(Running, NodeId)> {
+    listed_as(told, NodeId::from_raw(2))
+}
+
+/// As `listed`, but the list of node 1 calls the node at the address of 2 `name`.
+fn listed_as([told_a, told_b]: [bool; 2], name: NodeId) -> TestResult<(Running, NodeId)> {
     let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
     let (seed_a, seed_b) = ([21; 32], [22; 32]);
-    let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
+    let members = records(&[
+        (id_a, seed_a),
+        (id_b, seed_b),
+        (NodeId::from_raw(3), [23; 32]),
+    ]);
     let (list_a, list_b) = (List::default(), List::default());
     let mut running = Running::default();
-    for (id, seed, own, other, other_told) in [
+    for (listed, seed, own, other, other_told) in [
         (id_a, seed_a, &list_a, &list_b, told_b),
-        (id_b, seed_b, &list_b, &list_a, told_a),
+        (name, seed_b, &list_b, &list_a, told_a),
     ] {
         let mut config = MeshConfig::new(seed, MESH, issuer(), members.clone());
         config.neighbours.announce_interval_ms = 1_000;
@@ -104,7 +114,7 @@ fn listed([told_a, told_b]: [bool; 2]) -> TestResult<(Running, NodeId)> {
         let quic = QuicConfig::new("127.0.0.1:0".parse()?).with_beacon(|_| Lister::new(own));
         let (started, addr) = start_quic_with(&config, quic)?;
         if other_told {
-            other.lock().map_err(|_| "poisoned")?.push((id, addr));
+            other.lock().map_err(|_| "poisoned")?.push((listed, addr));
         }
         running.start(started.node);
     }
@@ -127,6 +137,23 @@ async fn nodes_link_over_quic_when_the_beacon_of_either_finds_the_other() -> Tes
             assert_eq!(node.links().len(), 1, "told {told:?}: {:?}", node.links());
         }
     }
+    Ok(())
+}
+
+/// The node at the address never takes a link of a dial meant for another: it would close
+/// the link it has to the dialer for it.
+#[tokio::test]
+async fn a_node_listed_under_the_name_of_another_gets_no_link() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let (mut running, _) = listed_as([true, false], NodeId::from_raw(3))?;
+    running.advance(3_000).await?;
+    let seen = capture.seen();
+    assert!(
+        seen.events_saying("dial failed")
+            .any(|failed| failed.field("reason") == Some("untrusted")),
+        "node 1 never dialed the address"
+    );
+    assert_eq!(seen.events_saying("link up").count(), 0);
     Ok(())
 }
 
