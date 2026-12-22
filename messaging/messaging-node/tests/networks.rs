@@ -10,13 +10,13 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
     Attached, Attachment, AttachmentId, BeaconEvent, Cost, Discovery, Host, Interface,
-    InterfaceAddress, LinkBeacon, LinkError, ListedNetwork, MeshConfig, NetworkName, Networks,
-    NodeId, QuicConfig, addresses, start, start_on_host,
+    InterfaceAddress, LinkBeacon, LinkError, LinkErrorKind, ListedNetwork, MeshConfig, NetworkName,
+    Networks, NodeId, QuicConfig, addresses, start, start_on_host,
 };
 use model_testkit::running::Running;
 
@@ -271,6 +271,130 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
         running.advance(100).await?;
     }
     Err(format!("linked {links:?}").into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Rescan,
+    Send,
+    Recv,
+}
+
+/// A beacon that never finds anyone, and counts what it is asked in `asked`. What `fault`
+/// names it does wrong: it fails at once if told so, or else never answers.
+struct Faulty {
+    fault: Option<(Asked, bool)>,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Faulty {
+    fn discovering(fault: Option<(Asked, bool)>, asked: &Arc<Mutex<Vec<Asked>>>) -> Discovery {
+        let asked = Arc::clone(asked);
+        Discovery::custom(move |_: &Attached| {
+            Ok::<_, &str>(Self {
+                fault,
+                asked: Arc::clone(&asked),
+            })
+        })
+    }
+
+    async fn ask(&self, what: Asked) -> Result<(), LinkError> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(what);
+        match self.fault {
+            Some((fault, true)) if fault == what => Err(LinkError::new(LinkErrorKind::Transport)),
+            Some((fault, false)) if fault == what => std::future::pending().await,
+            _ => Ok(()),
+        }
+    }
+}
+
+impl LinkBeacon for Faulty {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _attachment: AttachmentId, _bytes: &[u8]) -> Option<SocketAddr> {
+        None
+    }
+
+    async fn send(&self, _attachment: AttachmentId, _datagram: Vec<u8>) -> Result<(), LinkError> {
+        self.ask(Asked::Send).await
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        self.ask(Asked::Rescan).await
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        self.ask(Asked::Recv).await?;
+        std::future::pending().await
+    }
+}
+
+fn times(asked: &Mutex<Vec<Asked>>, what: Asked) -> usize {
+    let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+    asked.iter().filter(|&&each| each == what).count()
+}
+
+/// Runs `running` until `there` holds.
+async fn until(running: &mut Running, what: &str, there: impl Fn() -> bool) -> TestResult {
+    for _ in 0..WAIT_MS / 100 {
+        if there() {
+            return Ok(());
+        }
+        running.advance(100).await?;
+    }
+    Err(format!("not {what}").into())
+}
+
+/// The beacon of `wan` does one thing wrong from the start. The interface of `radio`
+/// comes up after that, and the node announces itself there at its usual pace. The
+/// beacon goes with its interface, whatever it is in the middle of.
+#[tokio::test]
+async fn a_faulty_discovery_on_one_network_changes_nothing_on_another() -> TestResult {
+    for fault in [Asked::Rescan, Asked::Send, Asked::Recv] {
+        for fails in [false, true] {
+            let host = TwoInterfaces {
+                down: Arc::new(Mutex::new(Some("wlan0"))),
+            };
+            let (on_radio, on_wan) = (Arc::default(), Arc::default());
+            let mut radio = network("radio", "wlan0")?;
+            radio.discovery = Faulty::discovering(None, &on_radio);
+            let mut wan = network("wan", "wwan0")?;
+            wan.discovery = Faulty::discovering(Some((fault, fails)), &on_wan);
+            let mut quic = QuicConfig::new("[::]:0".parse()?);
+            quic.networks = Networks::Listed(vec![radio, wan]);
+            let mut running = Running::default();
+            running.start(start_on_host(&config(0), quic, host.clone())?.0.node);
+            let case = format!("{fault:?}, fails: {fails}");
+            until(&mut running, &format!("at fault: {case}"), || {
+                times(&on_wan, fault) > 0
+            })
+            .await?;
+
+            *host.down.lock().map_err(|_| "poisoned")? = None;
+            until(&mut running, &format!("announced on radio: {case}"), || {
+                times(&on_radio, Asked::Send) >= 4
+            })
+            .await?;
+            let (recvs, rescans) = (
+                times(&on_wan, Asked::Recv),
+                times(&on_wan, Asked::Rescan).max(times(&on_radio, Asked::Rescan)),
+            );
+            assert!(
+                recvs <= rescans + 2,
+                "{case}: heard {recvs} times in {rescans} rescans"
+            );
+
+            *host.down.lock().map_err(|_| "poisoned")? = Some("wwan0");
+            until(&mut running, &format!("rid of the beacon: {case}"), || {
+                Arc::strong_count(&on_wan) == 2
+            })
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

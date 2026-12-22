@@ -590,6 +590,7 @@ async fn what_a_beacon_of_ones_own_finds_is_dialed_over_the_interface_it_was_mad
 
     attachments.send(WLAN, b"radio".to_vec()).await?;
     attachments.send(WWAN, b"wan".to_vec()).await?;
+    quiet(&attachments).await?;
     let sent = told.sent.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(sent, [(WWAN, b"wan".to_vec())]);
     Ok(())
@@ -628,5 +629,200 @@ async fn a_beacon_is_gone_with_its_interface_and_made_again_when_the_address_cha
         2,
         "the test and the maker hold it: a beacon outlived its interface"
     );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Rescan,
+    Send,
+    Recv,
+}
+
+/// What a beacon that does one thing wrong was asked, and what lets it go on.
+struct Fault {
+    of: Asked,
+    /// It answers with an error at once, or else not before it is let go.
+    fails: bool,
+    asked: Mutex<Vec<(Asked, Vec<u8>)>>,
+    let_go: Notify,
+}
+
+impl Fault {
+    fn new(of: Asked, fails: bool) -> Arc<Self> {
+        Arc::new(Self {
+            of,
+            fails,
+            asked: Mutex::default(),
+            let_go: Notify::new(),
+        })
+    }
+
+    async fn ask(&self, what: Asked, datagram: Vec<u8>) -> Result<(), LinkError> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((what, datagram));
+        if what != self.of {
+            return Ok(());
+        }
+        if self.fails {
+            return Err(LinkError::with_source(LinkErrorKind::Transport, "no modem"));
+        }
+        self.let_go.notified().await;
+        Ok(())
+    }
+
+    /// The datagrams of what it was asked to do that it does wrong.
+    fn asked(&self) -> Vec<Vec<u8>> {
+        let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked
+            .iter()
+            .filter(|(what, _)| *what == self.of)
+            .map(|(_, datagram)| datagram.clone())
+            .collect()
+    }
+}
+
+struct Faulty(Arc<Fault>);
+
+impl Beacon for Faulty {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        decode_addr(bytes)
+    }
+
+    async fn send(&self, _attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
+        self.0.ask(Asked::Send, datagram).await
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        self.0.ask(Asked::Rescan, Vec::new()).await
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        self.0.ask(Asked::Recv, Vec::new()).await?;
+        std::future::pending().await
+    }
+}
+
+/// A node on both networks: `fault` is what discovers `wan`, and `told` hears what is
+/// announced on `radio`.
+async fn beside(
+    fault: &Arc<Fault>,
+    told: &Arc<Told>,
+    host: &FakeHost,
+) -> TestResult<(QuinnTransport, Attachments)> {
+    let fault = Arc::clone(fault);
+    let faulty = Discovery::custom(move |_: &Attached| Ok::<_, &str>(Faulty(Arc::clone(&fault))));
+    let (transport, attachments) = attached(1, host, networks(listing(told), faulty)?)?;
+    for _ in 0..2 {
+        let _up = up(&attachments).await?;
+    }
+    quiet(&attachments).await?;
+    Ok((transport, attachments))
+}
+
+#[tokio::test]
+async fn a_beacon_that_never_ends_a_rescan_keeps_no_interface_from_being_followed() -> TestResult {
+    let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
+    let fault = Fault::new(Asked::Rescan, false);
+    let (_transport, attachments) = beside(&fault, &told, &host).await?;
+    for _ in 0..3 {
+        timeout(PATIENCE, attachments.rescan()).await??;
+        quiet(&attachments).await?;
+    }
+    assert_eq!(fault.asked().len(), 1, "asked again before it answered");
+    host.lose("wlan0");
+    timeout(PATIENCE, attachments.rescan()).await??;
+    assert_eq!(
+        next(&attachments).await?,
+        BeaconEvent::AttachmentDown { attachment: WLAN }
+    );
+    host.lose("wwan0");
+    timeout(PATIENCE, attachments.rescan()).await??;
+    assert_eq!(
+        next(&attachments).await?,
+        BeaconEvent::AttachmentDown { attachment: WWAN }
+    );
+    quiet(&attachments).await?;
+    assert_eq!(
+        Arc::strong_count(&fault),
+        2,
+        "the test and the maker hold it: a beacon outlived its interface"
+    );
+    Ok(())
+}
+
+/// What waits behind the announcement in hand is the newest one alone.
+#[tokio::test]
+async fn a_beacon_that_never_ends_a_send_holds_up_no_other_and_keeps_one_waiting() -> TestResult {
+    let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
+    let fault = Fault::new(Asked::Send, false);
+    let (_transport, attachments) = beside(&fault, &told, &host).await?;
+    for turn in 0..5 {
+        for on in [WWAN, WLAN] {
+            timeout(PATIENCE, attachments.send(on, vec![turn])).await??;
+        }
+        quiet(&attachments).await?;
+    }
+    let sent = told.sent.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(sent, [0, 1, 2, 3, 4].map(|turn| (WLAN, vec![turn])));
+    assert_eq!(fault.asked(), [[0]]);
+    for _ in 0..3 {
+        fault.let_go.notify_one();
+        quiet(&attachments).await?;
+    }
+    assert_eq!(fault.asked(), [[0], [4]]);
+
+    attachments.send(WWAN, vec![5]).await?;
+    quiet(&attachments).await?;
+    host.lose("wwan0");
+    attachments.rescan().await?;
+    let _down = next(&attachments).await?;
+    quiet(&attachments).await?;
+    assert_eq!(
+        Arc::strong_count(&fault),
+        2,
+        "the test and the maker hold it: a beacon outlived its interface"
+    );
+    Ok(())
+}
+
+/// It is asked once for each rescan, not again and again, and what is wrong is said once.
+#[tokio::test]
+async fn a_beacon_that_always_fails_is_reported_once_and_asked_at_the_pace_of_the_rescans()
+-> TestResult {
+    for of in [Asked::Rescan, Asked::Send, Asked::Recv] {
+        let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
+        let fault = Fault::new(of, true);
+        let (_transport, attachments) = beside(&fault, &told, &host).await?;
+        let mut said = Vec::new();
+        for turn in 0..5 {
+            for on in [WWAN, WLAN] {
+                attachments.send(on, vec![turn]).await?;
+            }
+            said.extend(attachments.rescan().await.err());
+            quiet(&attachments).await?;
+        }
+        let [said] = said.as_slice() else {
+            return Err(format!("{of:?}: {said:?}").into());
+        };
+        for needle in ["wwan0", "wan", "no modem"] {
+            assert!(said.to_string().contains(needle), "{needle}: {said}");
+        }
+        let asked = fault.asked().len();
+        assert!((5..=6).contains(&asked), "{of:?}: asked {asked} times");
+        let sent = told.sent.lock().map_err(|_| "poisoned")?.len();
+        assert_eq!(sent, 5, "{of:?}");
+        host.lose("wlan0");
+        attachments.rescan().await?;
+        assert_eq!(
+            next(&attachments).await?,
+            BeaconEvent::AttachmentDown { attachment: WLAN },
+            "{of:?}"
+        );
+    }
     Ok(())
 }
