@@ -836,6 +836,69 @@ fn a_loss_is_stated_before_messages_go_round_unless_it_is_the_second_in_a_hold_d
     Ok(())
 }
 
+/// Eleven nodes at rest on a routed network, `latency_ms` one way, and a twelfth that
+/// joins: the links that become redundant are released while every node sends to
+/// another every 50 ms for a minute. Gives the links released and what was lost.
+fn released_while_sending(seed: u64, latency_ms: u64) -> TestResult<(usize, Vec<String>)> {
+    let networks = [Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1])];
+    let mut sim = fleet(seed, 12, false, Topology::Adaptive, &networks)?;
+    sim.set_path(0, Path::new(latency_ms, 0, 0)?);
+    attach(&mut sim, 0..11, 0);
+    settled(&mut sim, 60_000)?;
+    sim.attach(11, 0);
+    let joined = sim.now();
+    let mut sent = Vec::new();
+    let (mut links, mut released) = (sim.up_links(), 0);
+    for round in 0..1_200_usize {
+        for from in 0..11 {
+            let to = (from + 1 + round % 10) % 11;
+            let payload = u32::try_from(round * 11 + from)?.to_be_bytes();
+            sim.notify(from, to, None, &payload)?;
+            sent.push((sim.now().millis_since(joined), from, to, payload));
+        }
+        sim.run_for(PROBE_EVERY_MS)?;
+        let up = sim.up_links();
+        released += links.iter().filter(|link| !up.contains(link)).count();
+        links = up;
+    }
+    sim.run_for(3_000)?;
+    let lost = sent
+        .iter()
+        .filter(|(_, _, to, payload)| heard(&sim, *to, payload).is_empty())
+        .map(|(at, from, to, payload)| {
+            let hops = hops(&sim, payload);
+            format!("seed {seed}, {latency_ms} ms: {from} to {to}, {at} ms after, hops {hops:?}")
+        })
+        .collect();
+    Ok((released, lost))
+}
+
+/// The adaptive topology releases links that carry. With the media at rest and nothing
+/// lost on them, no message is lost with a link that is released.
+#[test]
+fn a_released_link_loses_none_of_the_messages_on_it() -> TestResult {
+    for latency_ms in [5, 40, 300] {
+        let (mut released, mut lost) = (0, Vec::new());
+        for seed in SEEDS {
+            let (links, messages) = released_while_sending(seed, latency_ms)?;
+            released += links;
+            lost.extend(messages);
+        }
+        report!(
+            "{latency_ms} ms: {released} links released, {} messages lost",
+            lost.len()
+        );
+        assert!(released > 50, "only {released} links were released");
+        assert!(
+            lost.is_empty(),
+            "{} lost, the first {:?}",
+            lost.len(),
+            lost.first()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct Settled {
     after_ms: u64,
