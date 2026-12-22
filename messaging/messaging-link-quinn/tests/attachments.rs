@@ -31,7 +31,8 @@ const WWAN: AttachmentId = AttachmentId::from_raw(5);
 /// By the name of an interface, its number and its addresses.
 type Held = BTreeMap<String, (u32, Vec<InterfaceAddress>)>;
 
-/// The interfaces of a host. A socket on the name in `refused` is refused.
+/// The interfaces of a host. A socket on the name in `refused` is refused, and one on an
+/// address this machine does not hold is on 127.0.0.1.
 #[derive(Clone, Default)]
 struct FakeHost {
     interfaces: Arc<Mutex<Held>>,
@@ -99,7 +100,8 @@ impl Host for FakeHost {
         let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         match &*refused {
             Some((name, kind)) if *name == on.interface.name => Err((*kind).into()),
-            _ => UdpSocket::bind(addr),
+            _ if addr.ip().is_loopback() => UdpSocket::bind(addr),
+            _ => UdpSocket::bind(("127.0.0.1", addr.port())),
         }
     }
 }
@@ -247,8 +249,8 @@ async fn an_address_is_dialed_over_an_interface_of_its_network_or_not_at_all() -
     Ok(())
 }
 
-/// Of two interfaces of one network, the one whose subnet holds the address goes first;
-/// the other is the fallback when the first reaches no one.
+/// Of two interfaces of one network, the one whose subnet holds the address goes first,
+/// though the other has the lower number.
 #[tokio::test]
 async fn an_address_is_dialed_over_the_interface_whose_subnet_holds_it() -> TestResult {
     let coverage = || -> TestResult<Coverage> {
@@ -258,7 +260,7 @@ async fn an_address_is_dialed_over_the_interface_whose_subnet_holds_it() -> Test
         Ok(Coverage::Networks(vec![network]))
     };
     let host = FakeHost::default();
-    host.hold("eth0", WLAN, "::1", 128)?;
+    host.hold("eth0", WLAN, "10.0.0.1", 24)?;
     host.hold("eth1", WWAN, "127.0.0.1", 8)?;
     let (a, _held) = attached(1, &host, coverage()?)?;
     let elsewhere = FakeHost::default();
@@ -297,8 +299,8 @@ async fn an_interface_that_goes_takes_its_links_and_one_that_comes_back_takes_ne
     );
     quiet(&b.attachments).await?;
     let mut links = links.into_iter();
-    let (mut radio, _) = links.next().ok_or("no link")?;
-    let (mut wan, _still_held) = links.next().ok_or("no link")?;
+    let (mut radio, _radio_at_b) = links.next().ok_or("no link")?;
+    let (mut wan, _wan_at_b) = links.next().ok_or("no link")?;
     assert!(
         timeout(PATIENCE, radio.receiver.recv()).await?.is_err(),
         "the link over the interface that went is up"

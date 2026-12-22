@@ -1,9 +1,10 @@
-//! What the system does with a socket bound to an interface. The first test runs over
+//! What the system does with a socket bound to an interface. The first tests run over
 //! the loopback interface of any host. The ignored one needs a network namespace it may
 //! change, as `cargo xtask link-local` gives each test binary, and the command `ip`:
 //! Linux only.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::process::Command;
 use std::time::Duration;
 
@@ -12,10 +13,11 @@ use messaging_link::{
     Transport,
 };
 use messaging_link_quinn::{
-    Attachments, Coverage, Discovery, Network, QuicAddr, QuinnConfig, QuinnTransport, ThisHost,
-    decode_addr,
+    Attachments, Coverage, Discovery, Host, Network, QuicAddr, QuinnConfig, QuinnTransport,
+    ThisHost, attach, decode_addr,
 };
 use nix::net::if_::{InterfaceFlags, if_nametoindex};
+use socket2::SockRef;
 use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -42,12 +44,31 @@ fn node(seed: u8, networks: &[(&str, &str)]) -> TestResult<(QuinnTransport, Atta
     )?)
 }
 
+fn loopback() -> TestResult<String> {
+    nix::ifaddrs::getifaddrs()?
+        .find(|entry| entry.flags.contains(InterfaceFlags::IFF_LOOPBACK))
+        .map(|entry| entry.interface_name)
+        .ok_or_else(|| "no loopback interface".into())
+}
+
+#[test]
+fn a_socket_of_an_interface_is_bound_to_it_for_either_family() -> TestResult {
+    let mut network = Network::new(NetworkName::new("host")?);
+    network.interfaces = vec![loopback()?.parse()?];
+    let matched = attach(&[network], &ThisHost.interfaces()?);
+    let on = matched.attachments.values().next().ok_or("not attached")?;
+    let index = NonZeroU32::new(on.interface.index);
+    assert!(index.is_some());
+    let v4 = ThisHost.bind(on, "127.0.0.1:0".parse()?)?;
+    assert_eq!(SockRef::from(&v4).device_index_v4()?, index);
+    let v6 = ThisHost.bind(on, "[::1]:0".parse()?)?;
+    assert_eq!(SockRef::from(&v6).device_index_v6()?, index);
+    Ok(())
+}
+
 #[tokio::test]
 async fn nodes_exchange_messages_over_sockets_bound_to_the_loopback_interface() -> TestResult {
-    let loopback = nix::ifaddrs::getifaddrs()?
-        .find(|entry| entry.flags.contains(InterfaceFlags::IFF_LOOPBACK))
-        .ok_or("no loopback interface")?
-        .interface_name;
+    let loopback = loopback()?;
     let index = AttachmentId::from_raw(if_nametoindex(loopback.as_str())?);
     let (a, _a) = node(1, &[("host", &loopback)])?;
     let (b, attachments) = node(2, &[("host", &loopback)])?;

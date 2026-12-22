@@ -29,8 +29,11 @@ const IDS: [NodeId; 3] = [
 const WAIT_MS: u64 = 10_000;
 
 /// A host with `wlan0` at 127.0.0.1 and `wwan0` at `::1`, both flagged loopback, since
-/// only there other nodes dial such addresses.
-struct TwoInterfaces;
+/// only there other nodes dial such addresses. The one `down` names is not there yet.
+#[derive(Clone, Default)]
+struct TwoInterfaces {
+    down: Arc<Mutex<Option<&'static str>>>,
+}
 
 impl Host for TwoInterfaces {
     fn interfaces(&self) -> io::Result<Vec<Interface>> {
@@ -48,10 +51,14 @@ impl Host for TwoInterfaces {
                 prefix: 32,
             }],
         };
-        Ok(vec![
+        let down = *self.down.lock().map_err(|_| io::ErrorKind::Other)?;
+        Ok([
             interface(3, "wlan0", [127, 0, 0, 1], false),
             interface(5, "wwan0", [0; 4], true),
-        ])
+        ]
+        .into_iter()
+        .filter(|interface| down != Some(interface.name.as_str()))
+        .collect())
     }
 
     fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr> {
@@ -76,6 +83,7 @@ fn config(node: usize) -> MeshConfig {
     let mut config = MeshConfig::new(seed, MESH, issuer(), records(&members));
     config.neighbours.announce_interval_ms = 1_000;
     config.neighbours.select_hold_ms = 100;
+    config.runtime.interface_poll_ms = 100;
     config
 }
 
@@ -95,8 +103,8 @@ fn on(running: &Running, node: usize) -> BTreeSet<String> {
         .collect()
 }
 
-async fn linked_on(running: &mut Running, names: [&str; 2]) -> TestResult {
-    let both: BTreeSet<String> = names.map(str::to_owned).into();
+async fn linked_on(running: &mut Running, names: &[&str]) -> TestResult {
+    let both: BTreeSet<String> = names.iter().map(|&name| name.to_owned()).collect();
     for _ in 0..WAIT_MS / 100 {
         if on(running, 0) == both && on(running, 1) == both {
             return Ok(());
@@ -108,11 +116,18 @@ async fn linked_on(running: &mut Running, names: [&str; 2]) -> TestResult {
 }
 
 /// The seeds are one list, the same on both nodes, as in the file of a fleet: each node
-/// dials the other's and its own.
+/// dials the other's and its own. The interface of the cheaper network comes up while the
+/// nodes are linked on the other, and takes over what they send.
 #[tokio::test]
 async fn nodes_link_on_each_network_they_share_from_one_list_and_send_over_the_cheaper()
 -> TestResult {
-    for (radio_cost, wan_cost, carries) in [(10, 50, "radio"), (50, 10, "wan")] {
+    for (radio_cost, wan_cost, late, first, carries) in [
+        (10, 50, "wlan0", "wan", "radio"),
+        (50, 10, "wwan0", "radio", "wan"),
+    ] {
+        let host = TwoInterfaces {
+            down: Arc::new(Mutex::new(Some(late))),
+        };
         let mut running = Running::default();
         let ports = [free_port()?, free_port()?];
         for (node, port) in ports.into_iter().enumerate() {
@@ -127,9 +142,14 @@ async fn nodes_link_on_each_network_they_share_from_one_list_and_send_over_the_c
             }
             let mut quic = QuicConfig::new(format!("[::]:{port}").parse()?);
             quic.networks = Networks::Listed(vec![radio, wan]);
-            running.start(start_on_host(&config(node), quic, TwoInterfaces)?.0.node);
+            running.start(start_on_host(&config(node), quic, host.clone())?.0.node);
         }
-        linked_on(&mut running, ["radio", "wan"]).await?;
+        linked_on(&mut running, &[first]).await?;
+        for node in 0..2 {
+            assert!(routed_over(&mut running, node, first).await?, "{first}");
+        }
+        *host.down.lock().map_err(|_| "poisoned")? = None;
+        linked_on(&mut running, &["radio", "wan"]).await?;
         for node in 0..2 {
             assert!(
                 routed_over(&mut running, node, carries).await?,
@@ -195,7 +215,11 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
     let mut wan = network("wan", "wwan0")?;
     let mut quic = QuicConfig::new(format!("[::]:{port}").parse()?);
     quic.networks = Networks::Listed(vec![wan.clone()]);
-    running.start(start_on_host(&config(2), quic, TwoInterfaces)?.0.node);
+    running.start(
+        start_on_host(&config(2), quic, TwoInterfaces::default())?
+            .0
+            .node,
+    );
 
     let mut radio = network("radio", "wlan0")?;
     let here = Arc::clone(&found);
@@ -205,7 +229,11 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
     });
     let mut quic = QuicConfig::new("[::]:0".parse()?);
     quic.networks = Networks::Listed(vec![radio.clone()]);
-    running.start(start_on_host(&config(1), quic, TwoInterfaces)?.0.node);
+    running.start(
+        start_on_host(&config(1), quic, TwoInterfaces::default())?
+            .0
+            .node,
+    );
 
     radio.discovery = Discovery::custom(move |_: &Attached| {
         let there = found.lock().map_err(|_| "poisoned")?.ok_or("not started")?;
@@ -218,7 +246,11 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
     wan.seeds = vec![SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))];
     let mut quic = QuicConfig::new("[::]:0".parse()?);
     quic.networks = Networks::Listed(vec![radio, wan]);
-    running.start(start_on_host(&config(0), quic, TwoInterfaces)?.0.node);
+    running.start(
+        start_on_host(&config(0), quic, TwoInterfaces::default())?
+            .0
+            .node,
+    );
 
     let expected: BTreeSet<_> = [("radio", 2), ("wan", 3)]
         .map(|(network, peer)| (network.to_owned(), NodeId::from_raw(peer)))
@@ -318,5 +350,5 @@ async fn nodes_that_multicast_on_two_networks_link_on_each_over_its_own_device()
         quic.networks = Networks::Listed(networks);
         running.start(start(&config(node), quic)?.0.node);
     }
-    linked_on(&mut running, ["radio", "wire"]).await
+    linked_on(&mut running, &["radio", "wire"]).await
 }

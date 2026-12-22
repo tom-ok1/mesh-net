@@ -47,3 +47,32 @@ impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for Attached<A> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_node_nothing_discovers_is_told_once_that_it_is_on_its_network() {
+        let attached = Attached::<usize>::new();
+        let up = timeout(Duration::from_secs(5), attached.recv()).await;
+        let up = up.unwrap().unwrap();
+        assert!(
+            matches!(
+                up,
+                BeaconEvent::AttachmentUp { network: NetworkName::DEFAULT, addrs, .. }
+                    if addrs.is_empty()
+            ),
+            "the node is told of no attachment"
+        );
+        assert!(
+            timeout(Duration::from_millis(50), attached.recv())
+                .await
+                .is_err()
+        );
+    }
+}
