@@ -590,6 +590,7 @@ async fn what_a_beacon_of_ones_own_finds_is_dialed_over_the_interface_it_was_mad
 
     attachments.send(WLAN, b"radio".to_vec()).await?;
     attachments.send(WWAN, b"wan".to_vec()).await?;
+    quiet(&attachments).await?;
     let sent = told.sent.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(sent, [(WWAN, b"wan".to_vec())]);
     Ok(())
@@ -754,11 +755,46 @@ async fn a_beacon_that_never_ends_a_rescan_keeps_no_interface_from_being_followe
     Ok(())
 }
 
+/// What waits behind the announcement in hand is the newest one alone.
+#[tokio::test]
+async fn a_beacon_that_never_ends_a_send_holds_up_no_other_and_keeps_one_waiting() -> TestResult {
+    let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
+    let fault = Fault::new(Asked::Send, false);
+    let (_transport, attachments) = beside(&fault, &told, &host).await?;
+    for turn in 0..5 {
+        for on in [WWAN, WLAN] {
+            timeout(PATIENCE, attachments.send(on, vec![turn])).await??;
+        }
+        quiet(&attachments).await?;
+    }
+    let sent = told.sent.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(sent, [0, 1, 2, 3, 4].map(|turn| (WLAN, vec![turn])));
+    assert_eq!(fault.asked(), [[0]]);
+    for _ in 0..3 {
+        fault.let_go.notify_one();
+        quiet(&attachments).await?;
+    }
+    assert_eq!(fault.asked(), [[0], [4]]);
+
+    attachments.send(WWAN, vec![5]).await?;
+    quiet(&attachments).await?;
+    host.lose("wwan0");
+    attachments.rescan().await?;
+    let _down = next(&attachments).await?;
+    quiet(&attachments).await?;
+    assert_eq!(
+        Arc::strong_count(&fault),
+        2,
+        "the test and the maker hold it: a beacon outlived its interface"
+    );
+    Ok(())
+}
+
 /// It is asked once for each rescan, not again and again, and what is wrong is said once.
 #[tokio::test]
 async fn a_beacon_that_always_fails_is_reported_once_and_asked_at_the_pace_of_the_rescans()
 -> TestResult {
-    for of in [Asked::Rescan, Asked::Recv] {
+    for of in [Asked::Rescan, Asked::Send, Asked::Recv] {
         let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
         let fault = Fault::new(of, true);
         let (_transport, attachments) = beside(&fault, &told, &host).await?;

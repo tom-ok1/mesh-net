@@ -22,6 +22,7 @@ const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Duty {
     Look,
+    Announce,
     Hear,
 }
 
@@ -29,6 +30,7 @@ impl fmt::Display for Duty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Look => "look again",
+            Self::Announce => "announce this node",
             Self::Hear => "hear of peers",
         })
     }
@@ -60,7 +62,7 @@ struct Up {
 
 struct Running {
     rescans: watch::Sender<()>,
-    beacon: Arc<dyn AnyBeacon>,
+    announcement: watch::Sender<Vec<u8>>,
     failing: BTreeMap<Duty, String>,
     working: AbortHandle,
 }
@@ -213,12 +215,6 @@ impl Attachments {
         };
         state.up(attached, (announced, routable), discovery, problems);
     }
-
-    fn beacon_on(&self, attachment: AttachmentId) -> Option<Arc<dyn AnyBeacon>> {
-        let state = self.state();
-        let running = state.up.get(&attachment)?.beacon.as_ref()?;
-        Some(Arc::clone(&running.beacon))
-    }
 }
 
 impl State {
@@ -280,15 +276,17 @@ impl State {
             },
         };
         let (rescans, _) = watch::channel(());
+        let (announcement, _) = watch::channel(Vec::new());
         let (working, aborted) = AbortHandle::new_pair();
         let duties = select_all([
             look(id, Arc::clone(&beacon), rescans.subscribe()),
-            hear(id, Arc::clone(&beacon), rescans.subscribe()),
+            announce(id, Arc::clone(&beacon), announcement.subscribe()),
+            hear(id, beacon, rescans.subscribe()),
         ]);
         self.started.push(Abortable::new(duties, aborted));
         Some(Running {
             rescans,
-            beacon,
+            announcement,
             failing: BTreeMap::new(),
             working,
         })
@@ -353,6 +351,20 @@ fn look(
     .boxed()
 }
 
+fn announce(
+    id: AttachmentId,
+    beacon: Arc<dyn AnyBeacon>,
+    newest: watch::Receiver<Vec<u8>>,
+) -> BoxStream<'static, Done> {
+    unfold((beacon, newest), move |(beacon, mut newest)| async move {
+        newest.changed().await.ok()?;
+        let datagram = newest.borrow_and_update().clone();
+        let sent = beacon.announce(id, datagram).await;
+        Some(((id, Duty::Announce, sent.map(|()| None)), (beacon, newest)))
+    })
+    .boxed()
+}
+
 fn hear(
     id: AttachmentId,
     beacon: Arc<dyn AnyBeacon>,
@@ -413,10 +425,12 @@ impl Beacon for Attachments {
     }
 
     async fn send(&self, attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
-        match self.beacon_on(attachment) {
-            Some(beacon) => beacon.announce(attachment, datagram).await,
-            None => Ok(()),
+        let state = self.state();
+        let running = state.up.get(&attachment).and_then(|up| up.beacon.as_ref());
+        if let Some(running) = running {
+            running.announcement.send_replace(datagram);
         }
+        Ok(())
     }
 
     async fn rescan(&self) -> Result<(), LinkError> {
