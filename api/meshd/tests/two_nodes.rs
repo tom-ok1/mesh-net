@@ -925,6 +925,7 @@ async fn cancel_task_reaches_the_serve_client_and_the_task_ends_cancelled() -> T
     .await
 }
 
+/// Detaching keeps the call cancellable by ID until its terminal report.
 #[tokio::test]
 async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() -> TestResult {
     with_two_nodes("detached", |mesh| async move {
@@ -968,6 +969,7 @@ async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() ->
     .await
 }
 
+/// The next session can finish an accepted task. An unreported task times out.
 #[tokio::test]
 async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entity() -> TestResult {
     with_two_nodes("drop", |mesh| async move {

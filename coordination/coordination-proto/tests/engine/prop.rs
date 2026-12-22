@@ -62,34 +62,81 @@ proptest! {
     fn duplicated_and_reordered_statuses_never_move_a_task_backwards(
         statuses in proptest::collection::vec((0u8..9, any::<bool>(), 0u8..3, 0u8..3), 1..60),
     ) {
-let mut e=active().unwrap();let mut rev=0;let mut latest=TaskState::Pending;
-for(code,from_owner,detail,path)in statuses{
-let seq=u64::from(detail)+1;let src=if from_owner{2}else{3};
-let mut q=update(seq,u32::from(code%8));if path==2{q.entity="other".into();}
-if path==0{notify(&mut e,src,&q).unwrap();}else{deliver(&mut e,3,src,&q,100).unwrap();}
-let expected=state(code);
-let valid=from_owner&&!latest.is_done()&&seq>rev&&((path==0&&expected==RUNNING)||(path==1&&expected.is_done()&&expected!=CANCELLED));
-let out=outputs(&mut e);
-let updates=out.iter().filter_map(|o|if let Output::Progress{result:Ok(v),..}=o{Some(v)}else{None}).collect::<Vec<_>>();
-prop_assert_eq!(updates.len(),usize::from(valid));
-if valid{prop_assert!(expected>=latest);latest=expected;rev=seq;prop_assert_eq!(updates[0].state,latest);}
-prop_assert_eq!(e.task(key()).map(|v|(v.state,v.revision)),(!latest.is_done()).then_some((latest,rev)));
-}
-}
+        let mut engine = active().unwrap();
+        let mut revision = 0;
+        let mut latest = TaskState::Pending;
+        for (code, from_owner, detail, path) in statuses {
+            let sequence = u64::from(detail) + 1;
+            let src = if from_owner { 2 } else { 3 };
+            let mut request = update(sequence, u32::from(code % 8));
+            if path == 2 {
+                request.entity = "other".into();
+            }
+            if path == 0 {
+                notify(&mut engine, src, &request).unwrap();
+            } else {
+                deliver(&mut engine, 3, src, &request, 100).unwrap();
+            }
+
+            let expected = state(code);
+            let feedback = path == 0 && expected == RUNNING;
+            let done = path == 1 && expected.is_done() && expected != CANCELLED;
+            let valid = from_owner && !latest.is_done() && sequence > revision && (feedback || done);
+            let out = outputs(&mut engine);
+            let updates: Vec<_> = out.iter().filter_map(|output| match output {
+                Output::Progress { result: Ok(view), .. } => Some(view),
+                _ => None,
+            }).collect();
+            prop_assert_eq!(updates.len(), usize::from(valid));
+            if valid {
+                prop_assert!(expected >= latest);
+                latest = expected;
+                revision = sequence;
+                prop_assert_eq!(updates[0].state, latest);
+                prop_assert_eq!(updates[0].revision, revision);
+            }
+            prop_assert_eq!(
+                engine.task(key()).map(|v| (v.state, v.revision)),
+                (!latest.is_done()).then_some((latest, revision))
+            );
+        }
+    }
+
+    /// The admission deadline produces one timeout and releases the failed request.
     #[test]
     fn a_timer_sends_no_notification_and_no_request_but_the_done_of_a_task_it_failed(
-        ops in proptest::collection::vec((0u8..10,0u64..20_000),1..80),
+        ops in proptest::collection::vec((0u8..10, 0u64..20_000), 1..80),
     ) {
-let mut e=starting().unwrap();let mut waiting=true;
-for(op,now)in ops{
-if op==0{e=starting().unwrap();waiting=true;}
-if op==1{e.handle_event(at(now),model::Event::Unreachable(node(2)));}
-if op==2{notify(&mut e,2,&update(1,1)).unwrap();outputs(&mut e);}
-e.handle_timeout(at(now));let out=outputs(&mut e);
-if waiting && now>=10_000{
-prop_assert_eq!(out,[Output::Answer{call:coordination_proto::CallId(1),result:Err(coordination_proto::Fault::Timeout)},Output::RequestFailed(key())]);waiting=false;
-}else{prop_assert!(out.is_empty());}
-prop_assert_eq!(e.task_timeout(),waiting.then_some(at(10_000)));
-}
-}
+        let mut engine = starting().unwrap();
+        let mut waiting = true;
+        for (op, now) in ops {
+            match op {
+                0 => {
+                    engine = starting().unwrap();
+                    waiting = true;
+                }
+                1 => engine.handle_event(at(now), model::Event::Unreachable(node(2))),
+                2 => {
+                    notify(&mut engine, 2, &update(1, 1)).unwrap();
+                    outputs(&mut engine);
+                }
+                _ => {}
+            }
+            engine.handle_timeout(at(now));
+            let out = outputs(&mut engine);
+            if waiting && now >= 10_000 {
+                prop_assert_eq!(out, [
+                    Output::Answer {
+                        call: coordination_proto::CallId(1),
+                        result: Err(coordination_proto::Fault::Timeout),
+                    },
+                    Output::RequestFailed(key()),
+                ]);
+                waiting = false;
+            } else {
+                prop_assert!(out.is_empty());
+            }
+            prop_assert_eq!(engine.task_timeout(), waiting.then_some(at(10_000)));
+        }
+    }
 }

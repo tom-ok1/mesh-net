@@ -180,6 +180,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
     .await
 }
 
+/// Dropping Serve withdraws its kinds and revokes the old session. The call stays live.
 #[tokio::test(start_paused = true)]
 async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_nothing_and_refuses_later_updates()
 -> TestResult {
@@ -303,6 +304,7 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
     .await
 }
 
+/// An undecided Start fails with Unavailable. A replacement receives only a fresh Start.
 #[tokio::test(start_paused = true)]
 async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -> TestResult {
     on_one_node(95, |m| async move {
@@ -313,24 +315,37 @@ async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -
             m.serve_raw(&pump, vec![FILL]).await,
             Err(Error::AlreadyServed)
         ));
-        let mut pending=Box::pin(m.create_task_raw(fill(&pump)));
-        let task=tokio::select!{
-            result=&mut pending=>return Err(format!("premature acceptance {result:?}").into()),
-            event=server.next()=>match event{Some(AgentEvent::Start{task,..})=>task,_=>return Err("missing start".into())}
+        let mut pending = Box::pin(m.create_task_raw(fill(&pump)));
+        let task = tokio::select! {
+            result = &mut pending => return Err(format!("premature acceptance {result:?}").into()),
+            event = server.next() => match event {
+                Some(AgentEvent::Start { task, .. }) => task,
+                _ => return Err("missing start".into()),
+            },
         };
         drop(server);
-        assert_eq!(pending.await,Err(Error::Task(Fault::Unavailable)));
+        assert_eq!(pending.await, Err(Error::Task(Fault::Unavailable)));
         assert!(m.tasks().await?.is_empty());
-        let mut replacement=m.serve_raw(&pump,vec![FILL]).await?;
-        assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
-        replacement.publish(PUMP,LIFETIME,vec![]).await?;
-        let (retry,offer)=tokio::join!(m.create_task_raw(fill(&pump)),offered(&mut replacement));
-        let offer=offer?;
-        assert_eq!(retry?.id,offer.id);
-        assert_ne!(task.id,offer.id);
-        assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        assert!(
+            tokio::time::timeout(PROBE, replacement.next())
+                .await
+                .is_err()
+        );
+        replacement.publish(PUMP, LIFETIME, vec![]).await?;
+        let (retry, offer) =
+            tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
+        let offer = offer?;
+        assert_eq!(retry?.id, offer.id);
+        assert_ne!(task.id, offer.id);
+        assert!(
+            tokio::time::timeout(PROBE, replacement.next())
+                .await
+                .is_err()
+        );
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]

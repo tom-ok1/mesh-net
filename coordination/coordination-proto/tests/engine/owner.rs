@@ -180,6 +180,7 @@ fn an_undecodable_request_is_answered_and_counted() {
     assert_eq!(o.counters().undecodable, 1);
 }
 
+/// Late acceptance times out once. The owner has no running job to complete.
 #[test]
 fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() {
     let (mut o, s) = served().unwrap();
