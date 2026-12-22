@@ -49,6 +49,7 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
             requests_timed_out: counters.requests_timed_out,
             requests_timed_out_early: counters.requests_timed_out_early,
             request_retransmissions: counters.request_retransmissions,
+            incoming_requests_full: counters.incoming_requests_full,
             responses_unmatched: counters.responses_unmatched,
             responses_stale: counters.responses_stale,
             notifications_stale: counters.notifications_stale,
@@ -395,6 +396,7 @@ mod tests {
         c.requests_timed_out = 203;
         c.requests_timed_out_early = 204;
         c.request_retransmissions = 205;
+        c.incoming_requests_full = 305;
         c.responses_unmatched = 206;
         c.responses_stale = 207;
         c.notifications_stale = 208;
@@ -454,6 +456,7 @@ mod tests {
                     requests_timed_out: 203,
                     requests_timed_out_early: 204,
                     request_retransmissions: 205,
+                    incoming_requests_full: 305,
                     responses_unmatched: 206,
                     responses_stale: 207,
                     notifications_stale: 208,

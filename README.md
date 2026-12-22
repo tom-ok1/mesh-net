@@ -94,7 +94,11 @@ recovery. Omit the optional 16-byte ID to generate a fresh one. Never
 reuse an ID. Messaging suppresses retransmissions within a bounded
 in-memory window. Coordination reserves the maximum encoded decision size
 per incoming request. Request bytes, response bytes and entry counts remain
-bounded across the node. Saturation can delay other agents until a retry.
+bounded across the node. Committing a response frees the request body budget.
+Until the original deadline, the node keeps a fingerprint to identify matching
+retries and replays the cached response. Saturation can delay other agents
+until a retry. The admin counter `incoming_requests_full` counts copies refused
+at these limits.
 
 Serve sessions are local. Reopening Serve for the same entity on the same
 owner lets the application report on a live call using the original author
