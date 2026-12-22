@@ -895,6 +895,15 @@ async fn results_waiting_for_an_author_out_of_reach_leave_other_calls_alone()
 }
 
 #[tokio::test(start_paused = true)]
+async fn results_arrive_after_an_outage_of_almost_an_hour() -> Tested<()> {
+    assert_eq!(
+        results_out_of_contact(Duration::from_mins(50)).await?,
+        (0, Ok(TaskState::Pending), 80, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn results_are_given_up_after_an_hour() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         results_out_of_contact(Duration::from_hours(1)).await?,
@@ -933,7 +942,7 @@ async fn a_burst_of_results_for_one_author_is_sent_a_few_at_a_time()
             air.stall(2, 1, Duration::from_millis(500));
             go.add_permits(40);
             wait(Duration::from_millis(50)).await;
-            assert_eq!(b.handle.messaging_status().await?.pending_requests, 16);
+            assert_eq!(b.handle.messaging_status().await?.pending_requests, 8);
             wait(Duration::from_secs(5)).await;
             assert_eq!(b.handle.messaging_status().await?.pending_requests, 0);
             assert!(a.handle.tasks().await?.is_empty());
@@ -946,6 +955,287 @@ async fn a_burst_of_results_for_one_author_is_sent_a_few_at_a_time()
         r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
         r=tokio::time::timeout(TTL,drive)=>r?,
     }
+}
+
+type Tested<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn beside_an_unpublished_node() -> Tested<(Box<dyn model::Messaging>, StartedOn, StartedOn)> {
+    let air = Air::new();
+    let (first, _) = air.radio(1);
+    let (second, _) = air.radio(2);
+    let (third, _) = air.radio(3);
+    let config =
+        |me: u8, others: [u8; 2]| members::mesh_config([me; 32], &others.map(|other| [other; 32]));
+    Ok((
+        messaging_node::start_with_static(&config(1, [2, 3]), vec![2], first)?.node,
+        start_on(messaging_node::start_with_static(&config(2, [1, 3]), vec![3], second)?.node),
+        start_on(messaging_node::start_with_static(&config(3, [1, 2]), vec![], third)?.node),
+    ))
+}
+
+async fn start_by_hand(
+    author: &mut dyn model::Messaging,
+    owner: NodeId,
+    n: u32,
+    entity: &str,
+    kind: TaskKind,
+) -> Tested<Response> {
+    while !author.status().reachable.contains(&owner) {
+        author.next().await?;
+    }
+    let start = Request {
+        op: RUN,
+        id: n.to_be_bytes().repeat(4),
+        entity: entity.into(),
+        kind: kind.as_raw(),
+        ..Request::default()
+    };
+    let packet = start.encode_packet().map_err(|e| e.to_string())?;
+    author.request(owner, None, packet, TTL)?;
+    loop {
+        if let model::Event::Answered { payload, .. } = author.next().await? {
+            return Ok(Response::decode(payload.unwrap_or_default().as_slice())?);
+        }
+    }
+}
+
+async fn hear_nothing_back(author: &mut dyn model::Messaging) -> Tested<()> {
+    loop {
+        author.next().await?;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_results_for_a_silent_author_push_out_no_other_call() -> Tested<()> {
+    const SERVERS: u32 = 5;
+    let (mut silent, owner, other) = beside_an_unpublished_node()?;
+    let owner_id = owner.node_id;
+    let (published, ready) = tokio::sync::oneshot::channel();
+    let flood = async {
+        ready.await?;
+        for n in 0..SERVERS * 20 {
+            start_by_hand(
+                &mut *silent,
+                owner_id,
+                n,
+                &format!("e{}", n % SERVERS),
+                TaskKind::of::<Large>(),
+            )
+            .await?;
+        }
+        hear_nothing_back(&mut *silent).await
+    };
+    let drive = async {
+        let mut servers = Vec::new();
+        let mut tasks = Vec::new();
+        for n in 0..SERVERS {
+            let (server, task) = owner
+                .handle
+                .serve::<Object>(&EntityId::new(format!("e{n}"))?)
+                .on(|job: Running<Large>| async move { job.succeed(&vec![1; 60_000]) })
+                .start()
+                .await?;
+            server.publish(Duration::from_hours(1), &Object {}).await?;
+            servers.push(server);
+            tasks.push(task);
+        }
+        let client = async {
+            let slow = EntityId::new("slow")?;
+            let mut agent = other.handle.serve_raw(&slow, vec![K]).await?;
+            agent
+                .publish(EntityKind::of::<Object>(), Duration::from_hours(1), vec![])
+                .await?;
+            let _ = published.send(());
+            wait(Duration::from_mins(5)).await;
+            let answer = async {
+                let Some(AgentEvent::Start { reply, .. }) = agent.next().await else {
+                    return;
+                };
+                wait(Duration::from_secs(10)).await;
+                drop(reply.accept().await);
+            };
+            let task = new_task(slow, TTL);
+            let (started, _) = tokio::join!(
+                owner.handle.run_and_follow(other.node_id, None, task),
+                tokio::time::timeout(TTL, answer)
+            );
+            assert_eq!(started.map(|job| job.view().state), Ok(TaskState::Pending));
+            Tested::Ok(())
+        };
+        tokio::select! {
+            _=futures_util::future::join_all(tasks)=>panic!("servers stopped"),
+            result=client=>result
+        }
+    };
+    tokio::select! {
+        r=flood=>Err(format!("silent author stopped {r:?}").into()),
+        r=owner.runner.run()=>Err(format!("owner stopped {r:?}").into()),
+        r=other.runner.run()=>Err(format!("other stopped {r:?}").into()),
+        r=drive=>r,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_stops_at_once_beside_a_silent_author() -> Tested<()> {
+    let (mut silent, owner, _other) = beside_an_unpublished_node()?;
+    let StartedOn {
+        handle,
+        runner,
+        node_id,
+        ..
+    } = owner;
+    let (published, ready) = tokio::sync::oneshot::channel();
+    let (flooded, dropped) = tokio::sync::oneshot::channel();
+    let (left, gone) = tokio::sync::oneshot::channel();
+    let flood = async {
+        ready.await?;
+        for n in 0..40 {
+            start_by_hand(&mut *silent, node_id, n, "e", K).await?;
+            wait(Duration::from_millis(500)).await;
+        }
+        let _ = flooded.send(());
+        hear_nothing_back(&mut *silent).await
+    };
+    let drive = async move {
+        let (server, tasks) = handle
+            .serve::<Object>(&EntityId::new("e")?)
+            .on(|job: Running<Job>| async move { job.succeed(&()) })
+            .start()
+            .await?;
+        server.publish(Duration::from_hours(1), &Object {}).await?;
+        let _ = published.send(());
+        let leave = async move {
+            dropped.await?;
+            wait(Duration::from_mins(3)).await;
+            drop((server, handle));
+            let _ = left.send(());
+            Tested::Ok(())
+        };
+        tokio::join!(leave, tasks).0
+    };
+    let in_time = async {
+        gone.await?;
+        wait(Duration::from_secs(5)).await;
+        Tested::Ok(())
+    };
+    tokio::select! {
+        r=flood=>Err(format!("silent author stopped {r:?}").into()),
+        r=in_time=>Err(format!("still running 5 s later {r:?}").into()),
+        (stopped, driven)=async { tokio::join!(runner.run(), drive) }=>{
+            stopped?;
+            driven
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_author_that_takes_no_results_is_refused_more_starts() -> Tested<()> {
+    let (mut silent, owner, _other) = beside_an_unpublished_node()?;
+    let owner_id = owner.node_id;
+    let (published, ready) = tokio::sync::oneshot::channel();
+    let flood = async {
+        ready.await?;
+        let mut accepted = 0;
+        for n in 0..800 {
+            wait(Duration::from_millis(200)).await;
+            let answer = start_by_hand(&mut *silent, owner_id, n, "e", K).await?;
+            if !answer.success {
+                assert_eq!(answer, Response::from(Err(Fault::Busy)));
+                return Tested::Ok(accepted);
+            }
+            accepted += 1;
+        }
+        Ok(accepted)
+    };
+    let drive = async {
+        let (server, tasks) = owner
+            .handle
+            .serve::<Object>(&EntityId::new("e")?)
+            .on(|job: Running<Job>| async move { job.succeed(&()) })
+            .start()
+            .await?;
+        server.publish(Duration::from_hours(1), &Object {}).await?;
+        let _ = published.send(());
+        tasks.await;
+        Tested::Ok(())
+    };
+    let accepted = tokio::select! {
+        r=flood=>r?,
+        r=owner.runner.run()=>return Err(format!("owner stopped {r:?}").into()),
+        r=drive=>return Err(format!("server stopped {r:?}").into()),
+    };
+    assert_eq!(accepted, 512);
+    Ok(())
+}
+
+async fn results_heard_by_hand(
+    calls: u32,
+    probe: Duration,
+    answer: impl Fn(usize) -> Option<Result<(), Fault>>,
+) -> Tested<usize> {
+    let (mut author, owner, _other) = beside_an_unpublished_node()?;
+    let owner_id = owner.node_id;
+    let go = Arc::new(Semaphore::new(0));
+    let signal = go.clone();
+    let (published, ready) = tokio::sync::oneshot::channel();
+    let hear = async {
+        ready.await?;
+        for n in 0..calls {
+            start_by_hand(&mut *author, owner_id, n, "e", K).await?;
+        }
+        go.add_permits(usize::try_from(calls)?);
+        let mut heard = 0;
+        let hear = async {
+            loop {
+                if let model::Event::Request { token, .. } = author.next().await? {
+                    heard += 1;
+                    if let Some(answer) = answer(heard) {
+                        author.respond(token, Response::from(answer).encode_to_vec())?;
+                    }
+                }
+            }
+        };
+        let ended: Result<Tested<()>, _> = tokio::time::timeout(probe, hear).await;
+        assert!(ended.is_err(), "{ended:?}");
+        Tested::Ok(heard)
+    };
+    let drive = async {
+        let (server, tasks) = owner
+            .handle
+            .serve::<Object>(&EntityId::new("e")?)
+            .on(move |job: Running<Job>| {
+                let go = signal.clone();
+                async move {
+                    if let Ok(turn) = go.acquire().await {
+                        turn.forget();
+                    }
+                    job.succeed(&())
+                }
+            })
+            .start()
+            .await?;
+        server.publish(Duration::from_hours(1), &Object {}).await?;
+        let _ = published.send(());
+        tasks.await;
+        Tested::Ok(())
+    };
+    tokio::select! {
+        r=hear=>r,
+        r=owner.runner.run()=>Err(format!("owner stopped {r:?}").into()),
+        r=drive=>Err(format!("server stopped {r:?}").into()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_is_sent_again_until_the_author_refuses_it() -> Tested<()> {
+    let ten_minutes = Duration::from_mins(10);
+    let heard = results_heard_by_hand(1, ten_minutes, |heard| match heard {
+        1 => None,
+        2 => Some(Err(Fault::Busy)),
+        _ => Some(Err(Fault::Missing)),
+    });
+    assert_eq!(heard.await?, 3);
+    Ok(())
 }
 
 async fn beside_a_silent_author(
@@ -1052,7 +1342,7 @@ async fn an_author_that_never_answers_delays_no_other_and_is_given_up_after_an_h
     let done = TaskState::Done(Outcome::Ok);
     assert_eq!(
         beside_a_silent_author(Duration::from_mins(10)).await?,
-        (done, 16)
+        (done, 8)
     );
     assert_eq!(
         beside_a_silent_author(Duration::from_mins(62)).await?,

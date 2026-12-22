@@ -146,7 +146,9 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Job = (NodeId, TaskId);
 const GIVE_UP_AFTER_MS: u64 = 3_600_000;
 const REPORT_AGAIN_MS: u64 = 1_000;
-const RESULTS_PER_AUTHOR: usize = 16;
+const RESULTS_PER_AUTHOR: usize = 8;
+const WAITING_PER_AUTHOR: usize = 512;
+
 struct Completion {
     job: Job,
     result: Option<Report>,
@@ -302,6 +304,11 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
                 reply: request,
             }) => {
                 let job = (task.author, task.id);
+                let waiting = turns.get(&task.author).map_or(0, Arc::strong_count);
+                if waiting > WAITING_PER_AUTHOR {
+                    let _ = request.respond(crate::AgentDecision::Busy).await;
+                    continue;
+                }
                 let Some(handler) = handlers
                     .get(&task.kind)
                     .filter(|_| !cancels.contains_key(&job))

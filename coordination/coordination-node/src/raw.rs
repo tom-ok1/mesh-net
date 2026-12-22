@@ -5,7 +5,7 @@ use coordination_proto::{
     EntityId, EntityKind, EntityRecord, Event, NewEntity, NewTask, Pattern, Report, TaskId,
     TaskKind, TaskState, TaskView,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     AgentSessionId, Command, CoordinationHandle, Error, Fault, Heard, NodeId, OpenedAgent, Signal,
@@ -56,6 +56,13 @@ impl Link {
         })
     }
 
+    async fn ask<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T, Error> {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.handle()?.commands.send(make(reply)).await;
+        sent.map_err(|_| Error::Stopped)?;
+        answer.await.map_err(|_| Error::Stopped)
+    }
+
     pub(crate) async fn report(
         &self,
         author: NodeId,
@@ -63,19 +70,18 @@ impl Link {
         state: TaskState,
         detail: Vec<u8>,
     ) -> Result<(), Error> {
-        self.handle()?
-            .ask(|reply| Command::AgentReport {
-                session: self.session.clone(),
-                report: Report {
-                    author,
-                    id,
-                    state,
-                    detail,
-                },
-                reply,
-            })
-            .await?
-            .map_err(Error::Task)
+        self.ask(|reply| Command::AgentReport {
+            session: self.session.clone(),
+            report: Report {
+                author,
+                id,
+                state,
+                detail,
+            },
+            reply,
+        })
+        .await?
+        .map_err(Error::Task)
     }
 
     pub(crate) async fn finish(&self, report: &Report) -> Result<(), Error> {
@@ -95,14 +101,13 @@ impl Link {
     }
 
     pub(crate) async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
-        self.handle()?
-            .ask(|reply| Command::PublishServed {
-                session: self.session.clone(),
-                entity,
-                reply,
-            })
-            .await?
-            .map_err(Error::Publish)
+        self.ask(|reply| Command::PublishServed {
+            session: self.session.clone(),
+            entity,
+            reply,
+        })
+        .await?
+        .map_err(Error::Publish)
     }
 }
 

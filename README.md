@@ -79,11 +79,12 @@ with their acknowledgements or refusals. A completion acknowledgement
 means the author's daemon received the result. A feedback acknowledgement
 only confirms local submission. A completion request ends after 90 seconds.
 The typed Rust server sends it again for up to an hour while the author is in
-reach, 16 at once for each author, and reports a result too large to send as
-failed. Every other client repeats a completion that was refused with
-DEADLINE_EXCEEDED, UNAVAILABLE or RESOURCE_EXHAUSTED. A NOT_FOUND then means the
-call already ended. If the local node has no route, feedback submission fails
-with unavailable.
+reach, 8 at once for each author. It refuses a start as RESOURCE_EXHAUSTED
+while 512 results wait for its author, and reports a result too large to send
+as failed. Every other client repeats a completion that was refused with
+DEADLINE_EXCEEDED, UNAVAILABLE or RESOURCE_EXHAUSTED. A NOT_FOUND then means
+the call already ended. If the local node has no route, feedback submission
+fails with unavailable.
 
 `wait_ms` bounds discovery, `lifetime_ms` bounds start acceptance (up to
 one hour), and `timeout_ms` bounds the whole call after discovery
