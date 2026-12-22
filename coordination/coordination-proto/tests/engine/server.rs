@@ -3,7 +3,7 @@ use coordination_proto::{CallId, Fault, Output};
 
 /// Replacing an agent revokes the old session and permits only the new session to submit.
 #[test]
-fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestResult {
+fn only_the_replacement_agent_can_report() -> TestResult {
     let mut e = owner()?;
     let mut task = active().unwrap();
     let id = eid("e")?;

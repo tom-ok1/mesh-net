@@ -13,7 +13,7 @@ fn cancel_request() -> Request {
 }
 
 #[test]
-fn a_cancel_is_one_request_marked_before_a_status_and_never_repeated() {
+fn a_repeated_cancel_sends_nothing_and_returns_the_task_once_accepted() {
     let mut e = active().unwrap();
     cancellation(&mut e).unwrap();
     e.cancel(at(4), CallId(3), key());
@@ -40,7 +40,7 @@ fn a_cancel_is_one_request_marked_before_a_status_and_never_repeated() {
 
 /// Only an admitted call can be cancelled.
 #[test]
-fn a_cancel_waits_as_long_as_the_create_can_still_arrive() {
+fn only_an_accepted_call_can_be_cancelled() {
     let mut e = starting().unwrap();
     e.cancel(at(1), CallId(2), key());
     assert_eq!(
@@ -75,7 +75,7 @@ fn a_cancel_that_times_out_changes_nothing() {
 
 /// Cancelled waits for the agent decision, then completes exactly once.
 #[test]
-fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() {
+fn a_cancelled_report_waits_for_the_agents_decision_then_ends_the_call_once() {
     let mut e = active().unwrap();
     cancellation(&mut e).unwrap();
     deliver(&mut e, 4, 2, &update(1, 6), 100).unwrap();
@@ -91,7 +91,7 @@ fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() 
 
 /// Rejection invalidates a premature Cancelled report and leaves execution live.
 #[test]
-fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_cancelled() {
+fn a_rejected_cancel_refuses_an_early_cancelled_report_and_leaves_the_call_live() {
     let mut e = active().unwrap();
     cancellation(&mut e).unwrap();
     deliver(&mut e, 4, 2, &update(1, 6), 100).unwrap();
@@ -114,8 +114,7 @@ fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_can
 
 /// A Cancel that arrives with no time left is refused and leaves nothing behind.
 #[test]
-fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered()
- {
+fn a_cancel_with_no_time_left_is_refused_and_leaves_nothing_behind() {
     let (mut o, _) = served().unwrap();
     deliver(&mut o, 3, 1, &cancel_request(), 0).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
@@ -125,7 +124,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
 
 /// Done does not erase an outstanding Cancel decision.
 #[test]
-fn a_cancel_for_a_task_the_owner_holds_done_changes_nothing_and_is_answered_with_the_status() {
+fn completion_does_not_hide_the_answer_to_an_outstanding_cancel() {
     let mut e = active().unwrap();
     let mut snapshot = e.task(key()).unwrap();
     cancellation(&mut e).unwrap();
@@ -148,7 +147,7 @@ fn a_cancel_for_a_task_the_owner_holds_done_changes_nothing_and_is_answered_with
 }
 
 #[test]
-fn a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown() {
+fn a_cancel_answered_missing_leaves_the_call_running() {
     let mut e = active().unwrap();
     notify(&mut e, 2, &update(1, 1)).unwrap();
     outputs(&mut e);
@@ -165,7 +164,7 @@ fn a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown() {
 }
 
 #[test]
-fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
+fn a_cancel_for_an_entity_without_an_agent_is_unavailable_and_counted() {
     let (mut o, _) = served().unwrap();
     let mut q = cancel_request();
     q.entity = "absent".into();
@@ -176,8 +175,7 @@ fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
 
 /// After restart only the currently connected agent decides Cancel.
 #[test]
-fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task()
- {
+fn after_a_restart_a_cancel_goes_to_the_agent_connected_now() {
     let q = cancel_request();
     let mut fresh = coordination_proto::Engine::new(node(2), 200);
     deliver(&mut fresh, 3, 1, &q, 20).unwrap();
@@ -195,7 +193,7 @@ fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes
 
 /// The accepted session can decide Cancel even after publication expires.
 #[test]
-fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_stops_the_task() {
+fn a_cancel_reaches_the_agent_after_the_entity_record_expired() {
     let (mut o, s) = served().unwrap();
     deliver(&mut o, 60_001, 1, &cancel_request(), 50).unwrap();
     assert_eq!(asked_to_cancel(&mut o).unwrap(), (s, node(1), key().id));
@@ -203,7 +201,7 @@ fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_sto
 
 /// A delivered request can be answered only once. Messaging suppresses copies.
 #[test]
-fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arrive() {
+fn a_cancel_names_its_author_and_task_to_the_agent() {
     let (mut o, s) = served().unwrap();
     deliver(&mut o, 3, 1, &cancel_request(), 10).unwrap();
     assert_eq!(asked_to_cancel(&mut o).unwrap(), (s, node(1), key().id));
@@ -228,7 +226,7 @@ fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() {
 
 /// The agent sees the actual caller and can refuse it.
 #[test]
-fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() {
+fn a_cancel_reaches_the_agent_with_its_actual_source() {
     let (mut o, s) = served().unwrap();
     deliver(&mut o, 3, 3, &cancel_request(), 10).unwrap();
     assert_eq!(asked_to_cancel(&mut o).unwrap(), (s, node(3), key().id));
@@ -267,7 +265,7 @@ fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() {
 
 /// An unreachable owner may still acknowledge a Cancel.
 #[test]
-fn a_lost_task_can_be_cancelled() {
+fn a_call_to_an_unreachable_owner_can_be_cancelled() {
     let mut e = active().unwrap();
     e.handle_event(at(2), Event::Unreachable(node(2)));
     cancellation(&mut e).unwrap();

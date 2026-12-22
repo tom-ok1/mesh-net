@@ -258,7 +258,7 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
 }
 
 #[tokio::test(start_paused = true)]
-async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity() -> TestResult {
+async fn dropping_a_server_leaves_its_call_live_and_frees_the_entity() -> TestResult {
     on_one_node(81, |m| async move {
         let id = EntityId::new("pump")?;
         let gate = Arc::new(Notify::new());
@@ -488,7 +488,7 @@ async fn hang(task: Running<Fill>) -> Finished<Fill> {
 /// the server was dropped, the release found the task PENDING, and the update then
 /// left it RUNNING with no handler, forever.
 #[tokio::test(start_paused = true)]
-async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running() -> TestResult {
+async fn a_call_whose_server_was_dropped_times_out() -> TestResult {
     on_one_node(84, |m| async move {
         let id = EntityId::new("pump")?;
         let (pump,tasks)=m.serve::<Pump>(&id).on::<Fill,_>(hang).start().await?;
@@ -508,7 +508,7 @@ async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done() -> TestResult {
+async fn a_typed_task_waits_out_a_route_loss_and_goes_on_to_done() -> TestResult {
     let air = Air::new();
     let (sa, sc) = ([75; 32], [76; 32]);
     let mut c_config = config(sc, &[sa]);

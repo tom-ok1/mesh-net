@@ -51,7 +51,7 @@ fn a_task_reaches_its_owner_and_its_end_reaches_the_author() {
 
 /// An expired Start returns Timeout without an offer or a timer.
 #[test]
-fn a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offered() {
+fn a_start_with_no_time_left_is_refused_and_never_offered() {
     let (mut o, _) = served().unwrap();
     deliver(&mut o, 1, 1, &request(), 0).unwrap();
     let out = outputs(&mut o);
@@ -89,7 +89,7 @@ fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed(
 }
 
 #[test]
-fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted() {
+fn two_authors_using_one_task_id_are_offered_separately() {
     let (mut o, _) = served().unwrap();
     offer(&mut o, 20).unwrap();
     deliver(&mut o, 2, 3, &request(), 20).unwrap();
@@ -160,7 +160,7 @@ fn an_undecodable_request_is_answered_and_counted() {
 
 /// The offer says how long the agent has. Messaging expires the reply, not the engine.
 #[test]
-fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() {
+fn an_offer_says_how_long_the_agent_has_and_sets_no_timer() {
     let (mut o, _) = served().unwrap();
     assert_eq!(offer(&mut o, 10).unwrap(), ms(10));
     assert_eq!(o.task_timeout(), None);
@@ -203,7 +203,7 @@ fn the_owner_notifies_each_change_while_running_and_requests_done_once() {
 }
 
 #[test]
-fn an_update_that_changes_nothing_sends_nothing() {
+fn a_pending_report_is_invalid_and_sends_nothing() {
     let (mut o, s) = served().unwrap();
     o.agent_report(at(3), CallId(1), &s, report(TaskState::Pending));
     assert_eq!(
@@ -218,7 +218,7 @@ fn an_update_that_changes_nothing_sends_nothing() {
 
 /// The reverse Done request reports delivery timeout independently.
 #[test]
-fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
+fn a_done_report_times_out_on_its_own_and_ignores_a_late_answer() {
     let (mut o, s) = served().unwrap();
     o.agent_report(at(3), CallId(1), &s, report(SUCCESS));
     take(&mut o, 1).unwrap();
@@ -262,7 +262,7 @@ fn the_agent_moves_only_forward() {
 
 /// An unsupported kind fails admission and increments the drop counter.
 #[test]
-fn a_kind_the_owner_no_longer_accepts_is_stored_failed() {
+fn a_start_of_an_unsupported_kind_is_refused_and_counted() {
     let (mut o, _) = served().unwrap();
     let mut q = request();
     q.kind += 1;
@@ -283,7 +283,7 @@ fn a_lifetime_under_a_millisecond_is_not_zero() {
 
 /// After publication expiry a fresh Start fails admission with Missing.
 #[test]
-fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
+fn a_start_after_the_entity_record_expired_is_refused() {
     let (mut o, _) = served().unwrap();
     offer(&mut o, 10).unwrap();
     deliver(&mut o, 60_000, 1, &request(), 10).unwrap();

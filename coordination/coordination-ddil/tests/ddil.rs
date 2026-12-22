@@ -84,7 +84,7 @@ fn a_partition_longer_than_the_grace_period_loses_tasks_and_finds_them_again() -
 }
 
 #[test]
-fn a_node_started_again_rejoins_and_its_tasks_are_lost_at_their_authors() -> TestResult {
+fn a_node_started_again_rejoins_without_its_tasks_and_takes_new_ones() -> TestResult {
     use coordination_ddil::transcript::{Mark, State, TaskEvent, What};
 
     let (report, transcript) = play_named("restart", 4)?;

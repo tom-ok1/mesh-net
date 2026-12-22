@@ -258,7 +258,7 @@ fn a_version_1_or_2_message_is_rejected() {
 }
 
 #[test]
-fn cancel_flags_other_than_bit_0_are_rejected() {
+fn a_retired_cancel_envelope_is_rejected() {
     for flags in 0..=255 {
         let mut bytes = vec![FORMAT_VERSION, 5];
         envelope(&mut bytes, 5);

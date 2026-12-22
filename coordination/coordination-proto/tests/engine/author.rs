@@ -19,8 +19,7 @@ fn answer_error(e: &mut coordination_proto::Engine, err: Fault) {
 
 /// A Start has a single admission deadline and emits nothing before it.
 #[test]
-fn a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lifetime_as_deadline()
-{
+fn a_start_is_requested_once_with_the_lifetime_as_deadline() {
     let mut e = starting().unwrap();
     assert_eq!(e.task_timeout(), Some(at(10_000)));
     e.handle_timeout(at(9_999));
@@ -39,7 +38,7 @@ fn a_creation_never_fails_for_an_unreachable_owner_and_stays_pending() {
 
 /// Missing ends admission. Later feedback cannot recreate the call.
 #[test]
-fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() {
+fn a_start_answered_missing_ends_and_later_feedback_does_not_revive_it() {
     let mut e = starting().unwrap();
     answer(&mut e, 1, Err(Fault::Missing));
     answer_error(&mut e, Fault::Missing);
@@ -50,7 +49,7 @@ fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() {
 
 /// Ignore unrelated replies and reject an empty reply to the live request.
 #[test]
-fn an_answer_with_no_payload_changes_nothing() {
+fn an_empty_answer_to_a_start_is_invalid() {
     let mut e = starting().unwrap();
     e.handle_event(
         at(1),
@@ -74,7 +73,7 @@ fn an_answer_with_no_payload_changes_nothing() {
 
 /// A running call survives route loss until its overall deadline.
 #[test]
-fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() {
+fn a_running_call_outlives_route_loss_until_its_deadline() {
     let mut e = active().unwrap();
     e.handle_event(at(5), Event::Unreachable(node(2)));
     e.handle_timeout(at(90_000));
@@ -93,7 +92,7 @@ fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() {
 
 /// Reachability cannot extend the admission deadline.
 #[test]
-fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() {
+fn reachability_does_not_extend_the_admission_deadline() {
     let mut e = starting().unwrap();
     e.handle_event(at(1), Event::Reachable(node(2)));
     e.handle_timeout(at(u64::MAX));
@@ -103,7 +102,7 @@ fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() {
 
 /// Route changes preserve the deadline and allow completion after healing.
 #[test]
-fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost() {
+fn route_changes_keep_the_deadline_and_allow_completion_after_healing() {
     let mut e = active().unwrap();
     for (t, notice) in [
         (1, Event::Unreachable(node(2))),
@@ -119,7 +118,7 @@ fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost(
 
 /// Admission time starts at submission even without a route.
 #[test]
-fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() {
+fn admission_time_starts_at_submission_without_a_route() {
     let mut e = engine(1);
     e.handle_event(at(0), Event::Unreachable(node(2)));
     e.start(at(5), CallId(1), node(2), key().id, task().unwrap());
@@ -129,7 +128,7 @@ fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() {
 
 /// A different entity cannot complete the original call.
 #[test]
-fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
+fn another_entity_cannot_complete_the_call() {
     let mut e = active().unwrap();
     let mut q = update(1, 2);
     q.entity = "other".into();
@@ -140,14 +139,14 @@ fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
 
 /// A timed out Start produces one Timeout answer.
 #[test]
-fn a_create_that_times_out_without_any_status_makes_the_task_lost() {
+fn a_start_that_times_out_answers_timeout() {
     let mut e = starting().unwrap();
     e.handle_event(at(10_000), Event::TimedOut { request: id(1) });
     answer_error(&mut e, Fault::Timeout);
 }
 
 #[test]
-fn a_create_that_times_out_after_a_status_changes_nothing() {
+fn a_start_timeout_after_acceptance_changes_nothing() {
     let mut e = active().unwrap();
     notify(&mut e, 2, &update(1, 1)).unwrap();
     outputs(&mut e);
@@ -157,7 +156,7 @@ fn a_create_that_times_out_after_a_status_changes_nothing() {
 }
 
 #[test]
-fn the_first_status_abandons_the_create_whichever_way_it_came() {
+fn feedback_before_acceptance_does_not_accept_the_call() {
     let mut e = starting().unwrap();
     notify(&mut e, 2, &update(1, 1)).unwrap();
     assert_eq!(e.poll_output(), None);
@@ -166,7 +165,7 @@ fn the_first_status_abandons_the_create_whichever_way_it_came() {
 }
 
 #[test]
-fn a_status_that_answers_the_create_abandons_nothing() {
+fn a_second_answer_to_a_start_changes_nothing() {
     let mut e = active().unwrap();
     answer(&mut e, 1, Err(Fault::Timeout));
     assert_eq!(e.poll_output(), None);
@@ -174,7 +173,7 @@ fn a_status_that_answers_the_create_abandons_nothing() {
 }
 
 #[test]
-fn a_create_given_up_before_its_request_was_named_is_abandoned_once_named() {
+fn a_start_that_expired_before_its_request_was_named_ignores_the_answer() {
     let mut e = engine(1);
     e.start(at(0), CallId(1), node(2), key().id, task().unwrap());
     let Some(Output::Request { tag, .. }) = e.poll_output() else {
@@ -188,7 +187,7 @@ fn a_create_given_up_before_its_request_was_named_is_abandoned_once_named() {
 }
 
 #[test]
-fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() {
+fn a_late_answer_to_an_expired_start_changes_nothing() {
     let mut e = starting().unwrap();
     e.handle_timeout(at(10_000));
     answer_error(&mut e, Fault::Timeout);
@@ -199,7 +198,7 @@ fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() {
 
 /// Multiple timer firings emit only one Timeout.
 #[test]
-fn lost_is_reported_once_per_transition() {
+fn repeated_timers_answer_one_timeout() {
     let mut e = starting().unwrap();
     for t in [10_000, 10_001, u64::MAX] {
         e.handle_timeout(at(t));
@@ -209,7 +208,7 @@ fn lost_is_reported_once_per_transition() {
 
 /// A completed call emits no later timeout.
 #[test]
-fn a_done_task_is_never_made_lost() {
+fn a_completed_call_never_times_out() {
     let mut e = active().unwrap();
     deliver(&mut e, 4, 2, &update(1, 2), 100).unwrap();
     assert_eq!(replied(&outputs(&mut e)), Ok(()));
@@ -241,7 +240,7 @@ fn a_status_in_the_same_state_replaces_the_detail() {
 }
 
 #[test]
-fn an_answer_naming_another_task_is_counted_and_one_for_an_unknown_request_is_ignored() {
+fn an_undecodable_answer_is_counted_and_one_for_an_unknown_request_is_ignored() {
     let mut e = starting().unwrap();
     answer(&mut e, 2, Ok(()));
     assert_eq!(e.poll_output(), None);
@@ -265,7 +264,7 @@ fn a_dropped_answer_names_its_request() {
 
 /// Completion removes both the live call and its timer immediately.
 #[test]
-fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended() {
+fn completion_removes_the_call_and_its_timer() {
     let mut e = active().unwrap();
     deliver(&mut e, 4, 2, &update(5, 3), 10).unwrap();
     assert_eq!(replied(&outputs(&mut e)), Ok(()));
@@ -275,7 +274,7 @@ fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_reque
 
 /// An outstanding Start blocks another call with the same key.
 #[test]
-fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
+fn an_outstanding_start_blocks_another_with_the_same_key() {
     let mut e = starting().unwrap();
     e.handle_timeout(at(9999));
     e.start(at(9999), CallId(2), node(2), key().id, task().unwrap());
@@ -292,7 +291,7 @@ fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
 
 /// The overall deadline closes an accepted call without a retention period.
 #[test]
-fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
+fn an_accepted_call_closes_at_its_overall_deadline() {
     let mut e = engine(1);
     e.start_with_timeout(at(0), CallId(1), node(2), key().id, task().unwrap(), ms(55));
     assert_eq!(take(&mut e, 1).unwrap().1, ms(55));
@@ -397,7 +396,7 @@ fn a_task_needs_a_record_of_its_assignee_from_a_subscription() {
 
 /// Self calls use the same request and agent admission path.
 #[test]
-fn a_local_task_opens_no_channel_and_sends_nothing() {
+fn a_local_call_takes_the_same_request_path() {
     let (mut e, s) = served().unwrap();
     e.start(at(0), CallId(1), node(2), key().id, task().unwrap());
     let (q, _) = take(&mut e, 1).unwrap();

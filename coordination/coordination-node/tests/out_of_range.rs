@@ -218,7 +218,7 @@ async fn a_route_known_before_coordination_starts_never_makes_a_running_task_los
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_task_beyond_the_open_channel_limit_is_lost_at_once() -> TestResult {
+async fn a_task_needs_no_open_channel() -> TestResult {
     let air = Air::new();
     let mut author = messaging(&air, SA, &[SC], &[SC])?;
     let owner = messaging(&air, SC, &[SA], &[])?;

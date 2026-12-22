@@ -971,7 +971,8 @@ async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() ->
 
 /// The next session can finish an accepted task. An unreported task times out.
 #[tokio::test]
-async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entity() -> TestResult {
+async fn the_next_serve_stream_can_finish_a_running_task_and_an_unreported_one_times_out()
+-> TestResult {
     with_two_nodes("drop", |mesh| async move {
         let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
         let mut served = Served::open(&mut a).await?;

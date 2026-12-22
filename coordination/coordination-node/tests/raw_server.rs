@@ -181,7 +181,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
 
 /// Dropping Serve withdraws its kinds and revokes the old session. The call stays live.
 #[tokio::test(start_paused = true)]
-async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_nothing_and_refuses_later_updates()
+async fn dropping_a_raw_server_republishes_accepting_nothing_and_refuses_its_later_reports()
 -> TestResult {
     on_one_node(93, |m| async move {
         let pump = EntityId::new("pump")?;
@@ -305,7 +305,8 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
 
 /// An undecided Start fails with Unavailable. A replacement receives only a fresh Start.
 #[tokio::test(start_paused = true)]
-async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -> TestResult {
+async fn closing_a_server_fails_an_undecided_start_and_the_next_server_gets_only_fresh_ones()
+-> TestResult {
     on_one_node(95, |m| async move {
         let pump = EntityId::new("pump")?;
         let mut server = m.serve_raw(&pump, vec![FILL]).await?;
