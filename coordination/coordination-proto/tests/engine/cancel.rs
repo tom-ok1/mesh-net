@@ -21,18 +21,19 @@ fn a_cancel_is_one_request_marked_before_a_status_and_never_repeated() {
         outputs(&mut e),
         [Output::Answer {
             call: CallId(3),
-            result: Err(Fault::Conflict)
+            result: Err(Fault::CancelPending)
         }]
     );
     answer_at(&mut e, 4, 2, Ok(()));
-    assert!(e.tasks()[0].cancel_requested);
+    let asked = e.tasks()[0].clone();
+    assert!(asked.cancel_requested);
     assert_eq!(outputs(&mut e).len(), 2);
     e.cancel(at(5), CallId(4), key());
     assert_eq!(
         outputs(&mut e),
         [Output::Answer {
             call: CallId(4),
-            result: Err(Fault::Conflict)
+            result: Ok(asked)
         }]
     );
 }

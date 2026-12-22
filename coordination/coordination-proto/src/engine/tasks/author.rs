@@ -146,6 +146,10 @@ impl Author {
             effects.answer(call, Err(Fault::Missing));
             return;
         };
+        if c.view.cancel_requested {
+            effects.answer(call, Ok(c.view.clone()));
+            return;
+        }
         let packet = Request {
             op: CANCEL,
             id: key.id.as_bytes().to_vec(),

@@ -98,6 +98,8 @@ service Mesh {
   // Accepted call, optional best-effort feedback, then DONE.
   rpc RunTask(RunTaskRequest) returns (stream Task);
   // Ask the agent to stop an active call. Only DONE confirms the outcome.
+  // Once the agent accepted, asking again returns the task and sends nothing.
+  // While an earlier request waits for the agent, FAILED_PRECONDITION.
   rpc CancelTask(CancelTaskRequest) returns (Task);
   // Each stream has a local session. Reconnecting does not replay work.
   // For recovered work on this entity, report with the original author and task ID.

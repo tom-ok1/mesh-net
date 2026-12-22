@@ -189,6 +189,7 @@ pub enum Fault {
     TooLarge = 8,
     InvalidSpec = 10,
     KindNotAccepted = 11,
+    CancelPending = 12,
     UnknownAssignee = 13,
 }
 

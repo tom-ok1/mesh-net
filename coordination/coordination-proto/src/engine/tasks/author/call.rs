@@ -96,7 +96,7 @@ impl Call {
             Cancellation::Idle => false,
             Cancellation::Unknown => true,
             Cancellation::Waiting { .. } | Cancellation::Accepted => {
-                return Err(Fault::Conflict);
+                return Err(Fault::CancelPending);
             }
         };
         *cancel = Cancellation::Waiting {

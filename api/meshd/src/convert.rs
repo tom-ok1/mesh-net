@@ -339,6 +339,9 @@ pub(crate) fn fault(error: Fault) -> Status {
         Fault::Busy => Status::resource_exhausted("request capacity reached"),
         Fault::Rejected => Status::failed_precondition("agent rejected request"),
         Fault::Conflict => Status::already_exists("task ID conflict"),
+        Fault::CancelPending => {
+            Status::failed_precondition("an earlier cancel still waits for the agent")
+        }
     }
 }
 
@@ -831,6 +834,7 @@ mod tests {
                 Code::FailedPrecondition,
             ),
             (Error::Task(Fault::Invalid), Code::FailedPrecondition),
+            (Error::Task(Fault::CancelPending), Code::FailedPrecondition),
             (Error::Task(Fault::Rejected), Code::FailedPrecondition),
             (
                 Error::Publish(PublishError::OwnedElsewhere(NodeId::from_raw(1))),
