@@ -3,8 +3,8 @@
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    dialed_at, dials, drain, id, key, limited, link, on, peering_side, peering_side_with, run,
-    seeds_ascending, started, trusted, two_seeds_low_first, wakes_at,
+    dialed_at, dials, drain, elsewhere, id, key, limited, link, on, peering_side,
+    peering_side_with, run, seeds_ascending, started, trusted, two_seeds_low_first, wakes_at,
 };
 use messaging_proto::{AttachmentId, Dial, DialTarget, LinkKind, Time};
 use messaging_wire::{AddrList, Announce};
@@ -182,7 +182,7 @@ fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> Tes
     let mut linked = peering_side(high, &[1, 2])?;
     linked.handle_timeout(t);
     drain(&mut linked);
-    assert!(linked.link_up(t, link(1), id(low), None, LinkKind::Accepted));
+    assert!(linked.link_up(t, link(1), id(low), ATTACHMENT, LinkKind::Accepted));
     linked.receive(t, ATTACHMENT, &announcement(low, 1, "low")?);
     assert!(
         wakes_at(&linked).millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100,
@@ -358,7 +358,7 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
         Time::ZERO,
         link(1),
         peer,
-        None,
+        ATTACHMENT,
         LinkKind::Dialed(DialTarget::Peer(on(peer)))
     ));
     let later = Time::from_millis(3 * CONFIG.expiry_ms);
@@ -781,7 +781,7 @@ fn a_full_node_announces_no_addresses_and_announces_them_again_soon_after_a_slot
     let peer = id(seeds[1]);
     let mut d = limited(seeds[0], &seeds, 1)?;
     let up = Time::from_millis(10);
-    assert!(d.link_up(up, link(1), peer, None, LinkKind::Accepted));
+    assert!(d.link_up(up, link(1), peer, ATTACHMENT, LinkKind::Accepted));
     let full_by = up.plus_millis(CONFIG.startup_interval_ms);
     let out = run(&mut d, up, full_by, 1);
     assert_eq!(
@@ -840,22 +840,28 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     let t = Time::from_millis(10);
     d.receive(t, ATTACHMENT, &announcement(high, 20, "high-on-1")?);
     d.receive(t, ATTACHMENT2, &announcement(high, 21, "high-on-2")?);
-    for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(t, DialTarget::Peer(on(dialed)));
-    }
     let later = t.plus_millis(CONFIG.backoff_min_ms);
-    d.handle_timeout(later);
-    assert_eq!(
-        dialed_at(&drain(&mut d), peer),
-        [(ATTACHMENT, b"high-on-1".to_vec())],
-        "the address heard most recently first, then by attachment"
-    );
-    d.dial_failed(later, DialTarget::Peer(on(peer)));
-    assert_eq!(
-        dialed_at(&drain(&mut d), peer),
-        [(ATTACHMENT2, b"high-on-2".to_vec())],
-        "the other attachment's address at once"
-    );
+    for now in [t, later] {
+        d.handle_timeout(now);
+        let mut dialed = dialed_at(&drain(&mut d), peer);
+        dialed.sort();
+        assert_eq!(
+            dialed,
+            [
+                (ATTACHMENT, b"high-on-1".to_vec()),
+                (ATTACHMENT2, b"high-on-2".to_vec())
+            ],
+            "the address heard on each attachment, at {now:?}"
+        );
+        for target in [on(peer), elsewhere(peer)] {
+            d.dial_failed(now, DialTarget::Peer(target));
+            assert_eq!(
+                dialed_at(&drain(&mut d), peer),
+                [],
+                "went on to the address of the other attachment"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -966,7 +972,7 @@ fn reaching_the_limit_is_announced_soon_even_after_an_early_announcement_at_star
         !announces(&early).is_empty(),
         "hearing peers announced nothing early"
     );
-    assert!(d.link_up(up, link(1), id(seeds[0]), None, LinkKind::Accepted));
+    assert!(d.link_up(up, link(1), id(seeds[0]), ATTACHMENT, LinkKind::Accepted));
     let full_by = up.plus_millis(CONFIG.startup_interval_ms);
     assert_eq!(
         announced_addrs(&run(&mut d, up, full_by, 1))?,

@@ -264,7 +264,7 @@ impl Known {
         self.attachments.keys().copied().collect()
     }
 
-    fn is_own(&self, addr: &Vec<u8>) -> bool {
+    pub(super) fn is_own(&self, addr: &Vec<u8>) -> bool {
         let of_each = self.attachments.values();
         let mut own = of_each.flat_map(|on| [on.addrs.as_slice(), on.routable.as_slice()]);
         own.any(|own| own.contains(addr))
