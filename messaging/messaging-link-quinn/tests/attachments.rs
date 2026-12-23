@@ -278,6 +278,7 @@ async fn an_address_is_dialed_over_the_interface_whose_subnet_holds_it() -> Test
 }
 
 const ALPN: &[u8] = b"mesh/4";
+const PREAMBLE: u8 = 0x6d;
 
 /// Node 2 as a raw endpoint, which has the TLS of a trusted node and does what the test says
 /// with a dial.
@@ -289,8 +290,9 @@ fn raw_acceptor() -> TestResult<quinn::Endpoint> {
     Ok(quinn::Endpoint::server(server, "127.0.0.1:0".parse()?)?)
 }
 
-/// Node 1 on one network over two interfaces, the first of which it dials from first.
-async fn over_two_interfaces() -> TestResult<(QuinnTransport, Attachments)> {
+/// Node 1 on one network over two interfaces, and the port of its socket on the one it
+/// dials from first.
+async fn over_two_interfaces() -> TestResult<(QuinnTransport, Attachments, u16)> {
     let host = FakeHost::default();
     host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
     host.hold("wlan1", WWAN, "10.0.0.1", 24)?;
@@ -298,17 +300,48 @@ async fn over_two_interfaces() -> TestResult<(QuinnTransport, Attachments)> {
     radio.interfaces = vec!["wlan0".parse()?, "wlan1".parse()?];
     radio.discovery = Discovery::None;
     let (transport, attachments) = attached(1, &host, Coverage::Networks(vec![radio]))?;
-    let (first, ..) = up(&attachments).await?;
+    let (first, _, at) = up(&attachments).await?;
     assert_eq!(first, WLAN);
     up(&attachments).await?;
-    Ok((transport, attachments))
+    Ok((transport, attachments, at.port()))
+}
+
+/// The peer shows who it is over the first interface and then nothing more gets through:
+/// that path is no good, and the other may be.
+#[tokio::test]
+async fn a_dial_that_stalls_after_the_handshake_is_made_from_the_next_interface() -> TestResult {
+    let (transport, _attachments, first) = over_two_interfaces().await?;
+    let acceptor = raw_acceptor()?;
+    let to = QuicAddr::on(name("radio")?, acceptor.local_addr()?);
+    let accepting = async {
+        let mut stalled = Vec::new();
+        loop {
+            let connection = acceptor.accept().await.ok_or("no dial")?.await?;
+            if connection.remote_address().port() == first {
+                stalled.push(connection);
+                continue;
+            }
+            let (mut send, recv) = connection.open_bi().await?;
+            send.write_all(&[PREAMBLE]).await?;
+            return Ok::<_, Box<dyn std::error::Error>>((stalled.len(), connection, send, recv));
+        }
+    };
+    let (dialed, accepted) = tokio::join!(
+        timeout(Duration::from_secs(40), transport.connect(&to)),
+        timeout(Duration::from_secs(40), accepting)
+    );
+    let link = dialed??;
+    assert_eq!(place(&link), (Some(WWAN), name("radio")?));
+    let (stalled, ..) = accepted??;
+    assert!(stalled > 0, "the first interface was not dialed from");
+    Ok(())
 }
 
 /// The peer has a link to the node and closes the dial. It would close one from the other
 /// interface as well.
 #[tokio::test]
 async fn a_dial_that_its_peer_closes_is_not_made_from_the_next_interface() -> TestResult {
-    let (transport, _attachments) = over_two_interfaces().await?;
+    let (transport, _attachments, _) = over_two_interfaces().await?;
     let acceptor = raw_acceptor()?;
     let to = QuicAddr::on(name("radio")?, acceptor.local_addr()?);
     let mut dials = 0;

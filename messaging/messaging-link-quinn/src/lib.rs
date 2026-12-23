@@ -318,6 +318,16 @@ fn is_final(error: &LinkError) -> bool {
     error.kind() == LinkErrorKind::Untrusted || error.reached().is_some()
 }
 
+fn is_closed_by_peer(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(
+            quinn::ConnectionError::ApplicationClosed(_)
+                | quinn::ConnectionError::ConnectionClosed(_)
+        )
+    )
+}
+
 fn authenticated_peer(connection: &Connection) -> Result<PeerKey, LinkError> {
     connection
         .peer_identity()
@@ -440,7 +450,13 @@ impl QuinnTransport {
         let peer = authenticated_peer(&connection)?;
         let streams = while_quinn_keeps(&connection, take_stream(&connection))
             .await
-            .map_err(|error| error.reaching(peer))?;
+            .map_err(|error| {
+                if is_closed_by_peer(&connection) {
+                    error.reaching(peer)
+                } else {
+                    error
+                }
+            })?;
         Ok(link(&route.from, peer, connection, streams, gate))
     }
 }
