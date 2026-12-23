@@ -29,7 +29,7 @@ fn at(ms: u64) -> Time {
 }
 
 /// A table of `networks`, each with the addresses and neighbours beside it.
-fn table(networks: &[(NetworkName, &[&str], &[u8])]) -> TestResult<NetworkTable> {
+pub(crate) fn table(networks: &[(NetworkName, &[&str], &[u8])]) -> TestResult<NetworkTable> {
     let networks = networks.iter().map(|(name, addrs, neighbors)| {
         let network = NetworkStatement {
             cost: Cost::DEFAULT,

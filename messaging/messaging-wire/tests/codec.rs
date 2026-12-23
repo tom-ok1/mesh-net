@@ -136,7 +136,15 @@ fn frame() -> impl Strategy<Value = Frame> {
         any::<bool>().prop_map(|heard| (heard, None)),
         offer().prop_map(|offer| (true, Some(offer))),
     ]
-    .prop_map(|(heard, release)| Frame::Hello(Hello { heard, release }));
+    .prop_flat_map(|(heard, release)| {
+        any::<Option<u64>>().prop_map(move |run| {
+            Frame::Hello(Hello {
+                heard,
+                run,
+                release,
+            })
+        })
+    });
     let drained =
         (offer(), offer()).prop_map(|(lower, higher)| Frame::Drained(Round { lower, higher }));
     let lsa = (
@@ -335,6 +343,7 @@ proptest! {
 fn unsupported_version_is_rejected() {
     let mut bytes = Frame::Hello(Hello {
         heard: false,
+        run: None,
         release: None,
     })
     .encode();
@@ -383,6 +392,7 @@ fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_includ
     for f in [
         Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None,
         }),
         golden_lsa().unwrap(),
@@ -419,6 +429,7 @@ fn a_version_3_frame_is_rejected_every_kind_included() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
+            run: None,
             release: None,
         }),
         golden_lsa().unwrap(),
@@ -441,6 +452,7 @@ fn a_version_2_frame_is_rejected_hello_and_data_included() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
+            run: None,
             release: None,
         }),
         golden_lsa().unwrap(),
@@ -466,6 +478,7 @@ fn a_version_1_frame_is_rejected_hello_included() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
+            run: None,
             release: None,
         }),
         golden_lsa().unwrap(),
@@ -505,14 +518,17 @@ fn unknown_kind_is_rejected() {
 fn invalid_heard_flag_is_rejected() {
     let mut bytes = Frame::Hello(Hello {
         heard: false,
+        run: None,
         release: None,
     })
     .encode();
-    bytes[2] = 2;
-    assert_eq!(
-        Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::InvalidHeardFlag(2)
-    );
+    for flag in [2, 6, 8, 9, 0x80] {
+        bytes[2] = flag;
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::InvalidHeardFlag(flag)
+        );
+    }
 }
 
 /// Where the table of the LSA of [`lsa_frame`] starts, and its one network, which has no
@@ -946,6 +962,7 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 fn hello_matches_the_adr_layout() {
     let f = Frame::Hello(Hello {
         heard: true,
+        run: None,
         release: None,
     });
     let golden = [7, 1, 1];
@@ -954,6 +971,7 @@ fn hello_matches_the_adr_layout() {
 
     let f = Frame::Hello(Hello {
         heard: false,
+        run: None,
         release: None,
     });
     let golden = [7, 1, 0];
@@ -962,6 +980,7 @@ fn hello_matches_the_adr_layout() {
 
     let f = Frame::Hello(Hello {
         heard: true,
+        run: None,
         release: Some(Offer::from_raw(0x0102_0304)),
     });
     let golden = [7, 1, 3, 1, 2, 3, 4];
@@ -970,11 +989,35 @@ fn hello_matches_the_adr_layout() {
 }
 
 #[test]
+fn a_hello_that_names_its_run_matches_its_layout() {
+    let run = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
+    for (heard, release, golden) in [
+        (false, None, cat(&[&[7, 1, 4], &run])),
+        (true, None, cat(&[&[7, 1, 5], &run])),
+        (
+            true,
+            Some(Offer::from_raw(0x0102_0304)),
+            cat(&[&[7, 1, 7], &run, &[1, 2, 3, 4]]),
+        ),
+    ] {
+        let f = Frame::Hello(Hello {
+            heard,
+            run: Some(0x1112_1314_1516_1718),
+            release,
+        });
+        assert_eq!(f.encode(), golden);
+        assert_eq!(Frame::decode(&golden).unwrap(), f);
+        assert!(Frame::decode(&golden[..golden.len() - 1]).is_err());
+    }
+}
+
+#[test]
 fn a_hello_is_three_bytes_and_names_no_node() {
     for heard in [false, true] {
         assert_eq!(
             Frame::Hello(Hello {
                 heard,
+                run: None,
                 release: None
             })
             .encode()
@@ -1416,6 +1459,7 @@ fn oversized_non_data_frames_are_rejected_as_too_long() {
     for f in [
         Frame::Hello(Hello {
             heard: false,
+            run: None,
             release: None,
         }),
         golden_lsa().unwrap(),

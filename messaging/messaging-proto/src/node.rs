@@ -574,6 +574,7 @@ impl Node {
 
     pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
+        let run = self.run;
         let mut sender = self.links.sending(link)?;
         let mut report = self.tally.report(&mut self.outputs);
         LANES
@@ -581,7 +582,7 @@ impl Node {
             .filter(|lane| !sender.in_flight.contains_key(lane))
             .find_map(|lane| {
                 let hello = (lane == Rank::Hello.lane())
-                    .then(|| sender.hello.take_owed(sender.release.offer()))
+                    .then(|| sender.hello.take_owed(run, sender.release.offer()))
                     .flatten()
                     .map(Frame::Hello);
                 let queue = sender.queue.as_deref_mut();
@@ -699,7 +700,31 @@ impl Node {
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
         let change = self.links.hear(now, link, hello);
-        self.after_change(now, change);
+        let left = self.links.left_by_an_earlier_run(link);
+        let started_again = self.links.peer(link).filter(|_| !left.is_empty());
+        let ended = self.end_links(left, CloseReason::Replaced);
+        if let Some(peer) = started_again {
+            self.lose_copies_over(peer);
+        }
+        self.after_change(
+            now,
+            change.map(|change| Change {
+                came_up: change.came_up.or(started_again),
+                peers: change.peers.max(ended),
+            }),
+        );
+    }
+
+    fn end_links(&mut self, links: Vec<LinkId>, reason: CloseReason) -> Peers {
+        let mut peers = Peers::Same;
+        for link in links {
+            if let Some((ended, changed)) = self.links.end(link) {
+                self.forget_link(ended);
+                peers = peers.max(changed);
+            }
+            self.outputs.push_back(Output::Close { link, reason });
+        }
+        peers
     }
 
     fn after_change(&mut self, now: Time, change: Option<Change>) {

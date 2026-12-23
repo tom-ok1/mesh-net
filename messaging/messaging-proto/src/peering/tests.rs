@@ -218,6 +218,7 @@ const OFFER_OF_A_PEER: Offer = Offer::from_raw(40);
 fn hears(node: &mut Node, now: Time, release: bool) {
     let hello = Frame::Hello(Hello {
         heard: true,
+        run: None,
         release: release.then_some(OFFER_OF_A_PEER),
     })
     .encode();
