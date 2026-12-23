@@ -105,30 +105,33 @@ impl Connections {
         known: &Known,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let Some(mut adaptive) = self.adaptive.take() else {
+        let links = surroundings.links;
+        let candidates: Vec<Candidate> = known
+            .peers()
+            .filter_map(|peer| {
+                let target = DialTarget::Peer(*peer);
+                let schedule = self.targets.get(&target)?;
+                (schedule.next_attempt <= now
+                    && !self.in_flight.contains_key(&target)
+                    && !self.is_linked(links, *peer)
+                    && self.dialable(*peer, known, links).next().is_some())
+                .then_some(Candidate {
+                    peer: *peer,
+                    failed: schedule.failed.is_some(),
+                })
+            })
+            .collect();
+        let releasable = self.releasable(now, links);
+        let Some(adaptive) = &mut self.adaptive else {
             return;
         };
         let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
-        let links = surroundings.links;
-        let candidates = known.peers().filter_map(|peer| {
-            let target = DialTarget::Peer(*peer);
-            let schedule = self.targets.get(&target)?;
-            (schedule.next_attempt <= now
-                && !self.in_flight.contains_key(&target)
-                && !self.is_linked(links, *peer)
-                && self.dialable(*peer, known, links).next().is_some())
-            .then_some(Candidate {
-                peer: *peer,
-                failed: schedule.failed.is_some(),
-            })
-        });
-        let releasable = self.releasable(now, links);
         let releases = adaptive.review(
             next,
             self.me,
             surroundings,
             known.peers().count(),
-            candidates,
+            candidates.into_iter(),
             &releasable,
         );
         for (id, link) in self.linked(links) {
@@ -139,7 +142,6 @@ impl Connections {
                 outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
             }
         }
-        self.adaptive = Some(adaptive);
     }
 
     fn releasable(&self, now: Time, links: &Links) -> Vec<(LinkId, NodeId)> {
