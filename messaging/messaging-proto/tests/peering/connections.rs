@@ -1687,6 +1687,7 @@ fn of_two_links_dialed_at_once_on_two_attachments_the_higher_id_closes_its_own()
         (high, low, (plain, plain, ETH0), false, true, true),
         (high, low, (ETH0, ETH0, plain), false, true, false),
         (high, low, (ETH0, plain, plain), false, true, false),
+        (high, low, (plain, ETH0, plain), false, true, false),
         (high, low, (plain, plain, plain), true, true, false),
         (high, low, (plain, plain, plain), false, false, false),
         (low, high, (plain, plain, plain), false, true, false),
@@ -1763,5 +1764,46 @@ fn a_link_dialed_at_once_on_an_attachment_that_went_down_is_closed_too() -> Test
         outputs.contains(&PeeringOutput::Close { link: link(1) }),
         "{outputs:?}"
     );
+    Ok(())
+}
+
+/// A static address and discovery may dial one peer at once. When the link of the
+/// discovered dial replaces that of the static one, it serves the static address too, so
+/// the higher id keeps it. Closing it would only have the address dialed again.
+#[test]
+fn a_link_that_took_over_a_static_address_is_kept_beside_the_one_the_lower_id_dialed() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let peer = id(low);
+    let mut d = two_attachments(high, &[1, 2], config, Preference::default())?;
+    let index = d.add_static(Time::ZERO);
+    d.receive(Time::ZERO, ATTACHMENT, &announcement(low, 1, "eth0")?);
+    let up = Time::from_millis(2_000);
+    let dialed = run(&mut d, Time::ZERO, up, 10);
+    assert_eq!(static_dials(&dialed), vec![index]);
+    assert_eq!(dialed_at(&dialed, peer), [(ATTACHMENT, b"eth0".to_vec())]);
+
+    let (by_static, by_peer, theirs) = (link(1), link(2), link(3));
+    for (link, on, target) in [
+        (by_static, ATTACHMENT, Some(DialTarget::Static(index))),
+        (by_peer, ATTACHMENT, Some(DialTarget::Peer(peer))),
+        (theirs, ATTACHMENT2, None),
+    ] {
+        let kind = target.map_or(LinkKind::Accepted, LinkKind::Dialed);
+        assert!(d.link_up(up, link, peer, Some(on), kind));
+    }
+    d.link_adjacent(up, by_peer);
+    d.link_adjacent(up, theirs);
+    let after = run(&mut d, up, up.plus_millis(5_000), 10);
+    let closed: Vec<_> = after
+        .iter()
+        .filter(|output| matches!(output, PeeringOutput::Close { .. }))
+        .collect();
+    assert_eq!(closed, [&PeeringOutput::Close { link: by_static }]);
+    assert_eq!(static_dials(&after), vec![]);
     Ok(())
 }

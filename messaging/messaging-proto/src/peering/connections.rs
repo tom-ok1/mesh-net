@@ -136,7 +136,7 @@ impl Connections {
         );
         for (id, link) in self.linked(links) {
             let release = releases.contains(&id);
-            if (release && link.peer_offers_release()) || self.crosses(link, links) {
+            if (release && link.peer_offers_release()) || self.crosses(id, link, links) {
                 outputs.push_back(PeeringOutput::Close { link: id });
             } else if link.offers_release() != release {
                 outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
@@ -144,20 +144,28 @@ impl Connections {
         }
     }
 
-    fn crosses(&self, own: &Link, links: &Links) -> bool {
+    fn crosses(&self, id: LinkId, own: &Link, links: &Links) -> bool {
         let on = own
             .attachment
             .and_then(|attachment| self.attachments.get(&attachment).copied())
             .unwrap_or(own.preference);
         let wanted = own.preference.max(on);
-        own.dialed_a_peer()
+        own.dialed_by(self.me) == self.me
             && own.peer < self.me
+            && !self.serves_static(id)
             && self.linked(links).any(|(_, link)| {
-                link.peer == own.peer
-                    && link.dialed_by(self.me) == own.peer
+                link.dialed_by(self.me) == own.peer
                     && link.two_way_since().is_some()
                     && link.preference >= wanted
             })
+    }
+
+    fn serves_static(&self, id: LinkId) -> bool {
+        self.serves.get(&id).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|target| matches!(target, DialTarget::Static(_)))
+        })
     }
 
     fn releasable(&self, now: Time, links: &Links) -> Vec<(LinkId, NodeId)> {
