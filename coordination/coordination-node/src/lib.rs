@@ -19,11 +19,11 @@ pub use coordination_proto::{
 use coordination_proto::{Engine, Output, ServerId};
 use messaging_node::discovered;
 pub use messaging_node::{
-    Attached, Attachment, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, Host,
-    Interface, InterfacePattern, InterfacePatternError, InterfaceRule, Issuer, MemberRecord,
-    MeshConfig, MeshId, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
-    StartError as MessagingStartError, ThisHost, Topology, UndialableSeed, Unheard, attach,
-    public_key,
+    Attached, Attachment, Closes, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery,
+    HexError, Host, Interface, InterfacePattern, InterfacePatternError, InterfaceRule, Issuer,
+    MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError,
+    RuntimeConfig, Sockets, StartError as MessagingStartError, ThisHost, Topology, UndialableSeed,
+    Unheard, attach, public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{
@@ -124,6 +124,7 @@ pub fn generate_seed() -> Result<[u8; 32], SeedError> {
 pub struct Started {
     pub node_id: NodeId,
     pub local_addr: SocketAddr,
+    pub sockets: Sockets,
     pub handle: CoordinationHandle,
     pub notices: Notices,
     pub runner: Runner,
@@ -167,6 +168,7 @@ pub fn start(
     Ok(Started {
         node_id,
         local_addr: started.bound.local_addr,
+        sockets: started.bound.sockets,
         handle,
         notices: started.notices,
         runner,

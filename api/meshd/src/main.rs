@@ -272,6 +272,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         Ok(reason) => tracing::info!(target: TARGET, reason, "meshd is stopping"),
         Err(failure) => tracing::error!(target: TARGET, %failure, "meshd is stopping"),
     }
+    node.sockets.close().await;
     stopped.map(drop)
 }
 

@@ -2,6 +2,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::Arc;
 
 use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
@@ -10,6 +11,7 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 use crate::SetupError;
+use crate::closing::{Closing, Outlived};
 use crate::interfaces;
 
 pub const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x114);
@@ -26,6 +28,7 @@ pub struct LinkLocalBeacon {
     port: u16,
     receiver: UdpSocket,
     sender: UdpSocket,
+    outlived: Vec<Outlived>,
 }
 
 impl fmt::Debug for LinkLocalBeacon {
@@ -51,7 +54,16 @@ impl LinkLocalBeacon {
             port,
             receiver,
             sender: sender_socket(index).map_err(SetupError::new)?,
+            outlived: Vec::new(),
         })
+    }
+
+    pub(crate) fn outlived_by(mut self, closing: &Arc<Closing>) -> Result<Self, SetupError> {
+        self.outlived = vec![
+            closing.outlive(&self.receiver).map_err(SetupError::new)?,
+            closing.outlive(&self.sender).map_err(SetupError::new)?,
+        ];
+        Ok(self)
     }
 }
 

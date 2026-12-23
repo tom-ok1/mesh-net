@@ -1467,6 +1467,23 @@ async fn a_meshd_whose_peer_stops_loses_its_route_and_waits_to_dial_it_again() -
     Ok(())
 }
 
+/// A is told to stop and lets go of its sockets before it exits, so B hears that the link
+/// is closed: it does not wait for A until the dead interval has passed.
+#[tokio::test]
+async fn a_meshd_that_is_stopped_closes_its_links_before_it_exits() -> TestResult {
+    let dir = Scratch::new("stopped")?;
+    let ([mut a, mut b], _) = seeded(&dir, "").await?;
+    b.line_with(&["INFO", "node reachable", "origin=1"]).await?;
+    let pid = a.child.id().ok_or("A is gone")?.to_string();
+    let told = Command::new("kill").args(["-TERM", &pid]).status().await?;
+    assert!(told.success(), "{told:?}");
+    let stopped = tokio::time::timeout(DEADLINE, a.child.wait()).await??;
+    assert!(stopped.success(), "{stopped:?}");
+    let (down, _) = b.line_with(&["link down"]).await?;
+    assert!(!down.contains("reason=\"dead\""), "{down}");
+    Ok(())
+}
+
 /// What an agent sees when a question cannot be answered: a failing status, an
 /// empty stdout and one line on stderr that says why, whatever the command, and
 /// whether the socket named does not exist or nobody listens on it any more, or

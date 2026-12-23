@@ -19,9 +19,9 @@ pub use messaging_link::{
     LinkReceiver, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use messaging_link_quinn::{
-    Attached, Attachment, DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, Discovery,
-    Host, Interface, InterfaceAddress, InterfacePattern, InterfacePatternError, InterfaceRule,
-    ThisHost, Unheard, addresses, attach,
+    Attached, Attachment, Closes, DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW,
+    Discovery, Host, Interface, InterfaceAddress, InterfacePattern, InterfacePatternError,
+    InterfaceRule, Sockets, ThisHost, Unheard, addresses, attach,
 };
 pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
@@ -123,6 +123,7 @@ pub struct QuicOn<H> {
 #[non_exhaustive]
 pub struct QuicBound {
     pub local_addr: SocketAddr,
+    pub sockets: Sockets,
     listening: Listening,
 }
 
@@ -171,6 +172,7 @@ impl<H: Host> LinkSetup for QuicOn<H> {
                 .map_err(StartError::new)?;
         let bound = QuicBound {
             local_addr: transport.local_addr(),
+            sockets: listening.sockets(),
             listening,
         };
         Ok((transport, bound))

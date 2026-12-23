@@ -5,14 +5,16 @@
 //! link-local address that carries multicast: `cargo xtask link-local` runs them in a
 //! network namespace it gives both, and on macOS `lo0` is both.
 
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use messaging_identity::Membership;
 use messaging_link::{AttachmentId, Beacon, BeaconEvent, ExtraCost};
 use messaging_link_quinn::{
-    Attachments, Discovery, InterfaceRule, LinkLocalBeacon, QuicAddr, QuinnConfig, QuinnTransport,
-    ThisHost, decode_addr, encode_addr,
+    Attachment, Attachments, Closes, Discovery, Host, Interface, InterfaceRule, LinkLocalBeacon,
+    QuicAddr, QuinnConfig, QuinnTransport, ThisHost, decode_addr, encode_addr,
 };
 use nix::net::if_::{InterfaceFlags, if_nametoindex};
 
@@ -171,6 +173,69 @@ async fn a_beacon_hears_only_what_comes_in_on_its_own_interface() -> TestResult 
     assert_eq!(next_datagram(&there).await?, (other, b"there".to_vec()));
     here.send(one, b"here".to_vec()).await?;
     assert_eq!(next_datagram(&here).await?, (one, b"here".to_vec()));
+    Ok(())
+}
+
+/// The interfaces of this machine, until they are hidden. A socket the node is done with is
+/// held for a while on every system, as where a filter watches it, so each QUIC socket has a
+/// port of its own.
+#[derive(Clone, Default)]
+struct Hiding(Arc<AtomicBool>);
+
+impl Host for Hiding {
+    fn interfaces(&self) -> std::io::Result<Vec<Interface>> {
+        if self.0.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        ThisHost.interfaces()
+    }
+
+    fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr> {
+        ThisHost.binds(on, listen)
+    }
+
+    fn bind(&self, on: &Attachment, mut addr: SocketAddr) -> std::io::Result<UdpSocket> {
+        addr.set_port(0);
+        ThisHost.bind(on, addr)
+    }
+
+    fn end(&self, socket: &UdpSocket) -> Closes {
+        ThisHost.end(socket);
+        Closes::SoonAfter
+    }
+}
+
+/// The group port is still held by the beacon the node let go of.
+#[tokio::test]
+#[ignore = "needs an interface with fe80::1 that carries multicast: cargo xtask link-local"]
+async fn a_beacon_made_while_another_ends_hears_each_datagram_once() -> TestResult {
+    let (host, port) = (Hiding::default(), free_port()?);
+    let on = attachment(&interface()?)?;
+    let (_transport, listening) = QuinnTransport::listening(
+        "[::]:0".parse()?,
+        [1; 32],
+        &members()?,
+        &QuinnConfig::default(),
+        alone(&interface()?)?,
+        host.clone(),
+    )?;
+    let node = listening.discovered(Discovery::LinkLocal { port })?;
+    drain(&node).await?;
+    host.0.store(true, Ordering::Relaxed);
+    node.rescan().await?;
+    assert_eq!(
+        next(&node).await?,
+        BeaconEvent::AttachmentDown { attachment: on }
+    );
+    host.0.store(false, Ordering::Relaxed);
+    node.rescan().await?;
+    let other = LinkLocalBeacon::bind(on, port)?;
+    other.send(on, b"once".to_vec()).await?;
+    let heard = drain(&node).await?;
+    let datagrams = heard
+        .iter()
+        .filter(|event| matches!(event, BeaconEvent::Datagram { .. }));
+    assert_eq!(datagrams.count(), 1, "{heard:?}");
     Ok(())
 }
 

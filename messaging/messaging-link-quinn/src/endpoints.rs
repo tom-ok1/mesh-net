@@ -6,9 +6,10 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use messaging_link::{AttachmentId, LinkError, LinkErrorKind};
-use quinn::{Endpoint, VarInt};
+use quinn::{Endpoint, Runtime as _, VarInt};
 use tokio::sync::{Notify, Semaphore};
 
+use crate::closing::{self, Closes, Closing, QuicSocket};
 use crate::interfaces::{
     self, Attachment, Interface, InterfaceAddress, InterfaceRule, attach, shared_bits,
 };
@@ -40,6 +41,14 @@ pub trait Host: Send + Sync + 'static {
     fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr>;
 
     fn bind(&self, on: &Attachment, addr: SocketAddr) -> io::Result<UdpSocket>;
+
+    fn end(&self, socket: &UdpSocket) -> Closes {
+        closing::end(socket)
+    }
+
+    fn close(&self, socket: UdpSocket) {
+        drop(socket);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -135,7 +144,8 @@ pub(crate) struct Followed {
 pub(crate) struct Endpoints {
     links: Links,
     rules: Vec<InterfaceRule>,
-    host: Box<dyn Host>,
+    host: Arc<dyn Host>,
+    closing: Arc<Closing>,
     state: Mutex<State>,
     opened: Notify,
 }
@@ -213,12 +223,13 @@ impl Endpoints {
         listen: SocketAddr,
         links: Links,
         rules: Vec<InterfaceRule>,
-        host: Box<dyn Host>,
+        host: Arc<dyn Host>,
     ) -> Result<Self, SetupError> {
         let listen = with_one_port(canonical(listen))?;
         let endpoints = Self {
             links,
             rules,
+            closing: Closing::on(Arc::clone(&host)),
             host,
             state: Mutex::new(State {
                 listen,
@@ -243,6 +254,10 @@ impl Endpoints {
 
     pub(crate) fn links(&self) -> &Links {
         &self.links
+    }
+
+    pub(crate) fn closing(&self) -> &Arc<Closing> {
+        &self.closing
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -326,7 +341,7 @@ impl Endpoints {
             let listening = self
                 .host
                 .bind(on, bind)
-                .and_then(|socket| endpoint(&self.links, socket))
+                .and_then(|socket| self.endpoint(socket))
                 .and_then(|endpoint| Ok((endpoint.local_addr()?.port(), endpoint)));
             match listening {
                 Ok((port, endpoint)) => {
@@ -354,6 +369,18 @@ impl Endpoints {
                 Some(addr)
             })
             .collect()
+    }
+
+    fn endpoint(&self, socket: UdpSocket) -> io::Result<Endpoint> {
+        let runtime = quinn::TokioRuntime;
+        let outlived = self.closing.outlive(&socket)?;
+        let socket = QuicSocket::new(runtime.wrap_udp_socket(socket)?, outlived);
+        Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(self.links.server().1),
+            Arc::new(socket),
+            Arc::new(runtime),
+        )
     }
 
     pub(crate) fn route(&self, addr: &QuicAddr) -> Result<Route, LinkError> {
@@ -419,15 +446,6 @@ fn free_port(ip: IpAddr) -> io::Result<u16> {
         port = any()?;
     }
     Ok(port)
-}
-
-fn endpoint(links: &Links, socket: UdpSocket) -> io::Result<Endpoint> {
-    Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(links.server().1),
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
 }
 
 fn close(endpoint: &Endpoint) {

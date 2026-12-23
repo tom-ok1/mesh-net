@@ -1,5 +1,6 @@
 mod attachments;
 mod beacon;
+mod closing;
 mod congestion;
 mod discovery;
 mod endpoints;
@@ -9,6 +10,7 @@ mod problems;
 
 pub use attachments::{Attachments, Listening};
 pub use beacon::{DEFAULT_PORT, GROUP, LinkLocalBeacon, decode_addr, encode_addr};
+pub use closing::{Closes, Sockets};
 pub use discovery::{Attached, Discovery, MakeBeacon, Unheard};
 pub use endpoints::{Host, QuicAddr, ThisHost, addresses};
 pub use interfaces::{
@@ -171,7 +173,7 @@ impl QuinnTransport {
         host: impl Host,
     ) -> Result<(Self, Listening), SetupError> {
         let links = Links::new(seed, members, config)?;
-        let endpoints = Endpoints::listening(listen, links, rules, Box::new(host)).map(Arc::new)?;
+        let endpoints = Endpoints::listening(listen, links, rules, Arc::new(host)).map(Arc::new)?;
         let listening = Listening::new(&endpoints);
         let transport = Self {
             endpoints,
@@ -334,6 +336,7 @@ impl Transport for QuinnTransport {
             let Accepting { dials, pending } = &mut *accepting;
             tokio::select! {
                 () = self.endpoints.opened() => {}
+                () = self.endpoints.closing().close_what_ended() => {}
                 Some(inbound) = dials.next() => {
                     let links = self.endpoints.links().clone();
                     pending.push(Box::pin(inbound_handshake(inbound, links)));
