@@ -1010,6 +1010,35 @@ fn a_seed_is_held_while_a_path_on_its_own_network_leads_to_the_node_it_reached()
     Ok(())
 }
 
+/// 3 still states its link to 2, which has lost it and says so. A link that one end states is
+/// none, so nothing leads to the node of the seed any more and it is dialed.
+#[test]
+fn a_seed_is_not_held_by_a_link_that_only_one_end_states() -> TestResult {
+    let mut d = peering_side(1, &[1, 2, 3])?;
+    let seed = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    let there = Some(ATTACHMENT);
+    let kind = LinkKind::Dialed(DialTarget::Static(seed));
+    assert!(d.link_up(Time::ZERO, link(2), id(2), there, kind));
+    assert!(d.link_up(Time::ZERO, link(3), id(3), there, LinkKind::Accepted));
+    for raw in [2, 3] {
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    for (origin, peers) in [(2, [1, 3]), (3, [1, 2])] {
+        let networks = table(&[(DEFAULT, &[], &peers)])?;
+        d.states(at(10), link(3), (origin, 1, u32::MAX), networks)?;
+    }
+    let lost_at = CONFIG.stable_link_ms;
+    d.link_down(at(lost_at), link(2));
+    let held = run(&mut d, at(lost_at), at(3 * lost_at), 100);
+    assert_eq!(static_dials(&held), [], "dialed though 3 leads there");
+
+    let networks = table(&[(DEFAULT, &[], &[])])?;
+    d.states(at(3 * lost_at), link(3), (2, 2, u32::MAX), networks)?;
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    Ok(())
+}
+
 /// A way that only starts on another network does not hold a seed either: 3, linked on
 /// the default network, reaches 2 on the network of the seed.
 #[test]
