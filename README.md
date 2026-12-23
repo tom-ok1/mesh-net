@@ -114,17 +114,18 @@ remembered for that hour, and a completion for its 90 seconds. One node never
 takes more than the room left free, so alone it gets half: one owner can
 complete about 90 calls per second at one author. When the room is short, the
 node first forgets requests past their deadlines. A request refused at these
-limits is retried until its own deadline. The admin counter `incoming_requests_full` counts the
-refused copies.
+limits is retried until its own deadline. The admin counter
+`incoming_requests_full` counts the refused copies.
 
 Serve sessions are local. Reopening Serve for the same entity on the same
 owner lets the application report on a live call using the original author
 and task ID. Cancel goes to the current agent for that entity and task kind.
 The application must recover its own work, reject unknown cancellations
 and prevent conflicting reports. Closing Serve revokes outstanding offers
-and local handles. Reports sent before the client ends its
-Serve stream still go to their authors, though their acknowledgements may not
-come back. No work is replayed.
+and local handles. One Serve stream takes at most 64 unacknowledged reports
+and refuses more with RESOURCE_EXHAUSTED. Reports it took before the client
+ended the stream still go to their authors, though their acknowledgements may
+not come back. No work is replayed.
 
 Upgrade peers together for Task RPC v2. Report revisions increase across
 Serve replacements, and across a daemon restart as long as the wall clock does
