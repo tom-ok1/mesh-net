@@ -169,10 +169,6 @@ impl Connections {
         known: &Known,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let Some(mut adaptive) = self.adaptive.take() else {
-            return;
-        };
-        let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
         let links = surroundings.links;
         let mut crowds: BTreeMap<NetworkName, Crowd> = BTreeMap::new();
         let mut within = BTreeMap::new();
@@ -208,6 +204,10 @@ impl Connections {
                 crowd.releasable.push((id, link.peer));
             }
         }
+        let Some(adaptive) = &mut self.adaptive else {
+            return;
+        };
+        let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
         let releases = adaptive.review(next, surroundings, &crowds);
         for (id, link) in linked(links) {
             let release = releases.contains(&id);
@@ -218,7 +218,6 @@ impl Connections {
                 outputs.push_back(PeeringOutput::Retire { link: id });
             }
         }
-        self.adaptive = Some(adaptive);
     }
 
     fn is_left_to_a_seed(&self, peer: PeerOn) -> bool {
