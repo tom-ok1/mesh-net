@@ -1,4 +1,4 @@
-//! Two nodes linked at 10 kB/s, and a link of 1 MB/s on a cheaper network
+//! Two nodes linked at 10 kB/s, and a link of 1 MB/s on a cable with a shorter latency
 //! that becomes two-way: the queue of the adjacency moves to it at once, without waiting for
 //! what the old link is still sending. What that gains: the rest of a backlog drains at
 //! the rate of the new link. What it costs: what the old link still carried arrives
@@ -7,10 +7,7 @@
 
 use std::num::NonZeroU64;
 
-use messaging_sim::{
-    ChannelId, Config, Cost, Diagnostic, Event, LinkId, MediumKind, Network, PeeringConfig, Sim,
-    Time,
-};
+use messaging_sim::{ChannelId, Config, Diagnostic, Event, LinkId, Path, Sim, Time};
 use messaging_wire::{
     ChannelStamp, Class, Data, Frame, NodeId, Payload, Publish, PublishBody, RequestId, Signature,
     Topic,
@@ -31,7 +28,7 @@ const BACKLOG: u64 = 500;
 /// The payload of every notification, publish and response, so a frame takes about
 /// 104 ms at [`SLOW`], far more than a link takes to cross.
 const PAYLOAD: usize = 1_000;
-/// The worst latency the sim gives a link, in milliseconds.
+/// The latency of the slow link, and the worst of any, in milliseconds.
 const LATENCY_MS: u64 = 10;
 /// How long the nodes run before anything is handed over, to converge.
 const SETTLE_MS: u64 = 5_000;
@@ -50,10 +47,10 @@ const PUBLISH_EVERY_MS: u64 = 10;
 /// How many publishes node 0 sends before the preferred link comes up, and after.
 const PUBLISHES: u64 = 200;
 const CHANNEL: ChannelId = ChannelId::from_bytes([7; 16]);
-/// The cost of the network of the preferred link; that of the slow one is the default.
-const PREFERRED: u16 = 1;
-/// The cost at which neither link is preferred.
-const SAME: u16 = Cost::DEFAULT.as_raw();
+/// The latency of the second link that makes it the preferred one, in milliseconds.
+const PREFERRED: u64 = 1;
+/// The latency at which neither link is preferred.
+const SAME: u64 = LATENCY_MS;
 const SEEDS: std::ops::Range<u64> = 0..10;
 
 fn topic() -> Result<Topic, messaging_wire::CapacityError> {
@@ -120,23 +117,19 @@ fn since(at: Time, start: Time) -> u64 {
     at.as_millis() - start.as_millis()
 }
 
-/// Two nodes, both on a network of `cost` beside the default one, for the fast link.
-fn pair_beside_a_network_of(seed: u64, cost: u16) -> TestResult<(Sim, Network)> {
-    let fast = Network::new("fast", cost, MediumKind::Cable)?;
-    let peering = PeeringConfig::default();
-    let networks = std::slice::from_ref(&fast);
-    let mut sim = Sim::with_fleet(seed, 2, Config::default(), peering, networks)?;
-    for node in [0, 1] {
-        sim.attach(node, 0);
-    }
-    Ok((sim, fast))
+/// Two nodes, with a cable for the slow link and one of `latency_ms` for the fast link.
+fn pair_with_two_cables(seed: u64, latency_ms: u64) -> TestResult<(Sim, [usize; 2])> {
+    let mut sim = Sim::new(seed, 2, Config::default())?;
+    let slow = sim.add_cable(Path::new(LATENCY_MS, 0, 0)?);
+    let fast = sim.add_cable(Path::new(latency_ms, 0, 0)?);
+    Ok((sim, [slow, fast]))
 }
 
 /// Two nodes, a link between them, converged, the link then at [`SLOW`], a channel open
 /// both ways.
-fn slow_pair(seed: u64, cost: u16) -> TestResult<(Sim, LinkId, Network)> {
-    let (mut sim, fast) = pair_beside_a_network_of(seed, cost)?;
-    let slow = sim.connect(0, 1);
+fn slow_pair(seed: u64, latency_ms: u64) -> TestResult<(Sim, LinkId, usize)> {
+    let (mut sim, [slow, fast]) = pair_with_two_cables(seed, latency_ms)?;
+    let slow = sim.connect_on(0, 1, slow);
     sim.run_for(SETTLE_MS)?;
     sim.check_converged()?;
     sim.set_link_rate(slow, NonZeroU64::new(SLOW));
@@ -150,9 +143,9 @@ fn selected(sim: &Sim) -> Option<LinkId> {
     sim.next_hop(0, &sim.id(1)?)
 }
 
-/// A second link between the nodes, on `network`, at [`FAST`].
-fn connect_fast(sim: &mut Sim, network: &Network) -> LinkId {
-    let fast = sim.connect_on(0, 1, network.name);
+/// A second link between the nodes, on `cable`, at [`FAST`].
+fn connect_fast(sim: &mut Sim, cable: usize) -> LinkId {
+    let fast = sim.connect_on(0, 1, cable);
     sim.set_link_rate(fast, NonZeroU64::new(FAST));
     fast
 }
@@ -219,14 +212,14 @@ impl Drained {
 }
 
 /// Node 0 hands node 1 [`BACKLOG`] notifications on the channel, numbered from 1 in the
-/// order they are stamped; after `switch_after` ms the link of 1 MB/s on the network
-/// of `cost` comes up. Runs until the backlog has drained on the slow link alone.
-fn drain(seed: u64, cost: u16, switch_after: u64) -> TestResult<Drained> {
-    let (mut sim, slow, network) = slow_pair(seed, cost)?;
+/// order they are stamped; after `switch_after` ms the link of 1 MB/s on the cable
+/// of `latency_ms` comes up. Runs until the backlog has drained on the slow link alone.
+fn drain(seed: u64, latency_ms: u64, switch_after: u64) -> TestResult<Drained> {
+    let (mut sim, slow, cable) = slow_pair(seed, latency_ms)?;
     hand_over_backlog(&mut sim)?;
     sim.run_for(switch_after)?;
     let connected = sim.now();
-    let fast = connect_fast(&mut sim, &network);
+    let fast = connect_fast(&mut sim, cable);
     let switched = run_until_selected(&mut sim, fast)?;
     if switched.is_none() {
         assert_eq!(
@@ -245,7 +238,7 @@ fn drain(seed: u64, cost: u16, switch_after: u64) -> TestResult<Drained> {
     })
 }
 
-/// The baseline: the second link costs what the first does, so the selection
+/// The baseline: the second link is as far as the first and costs the same, so the selection
 /// stays on the slow one and the 500 notifications of 1 040 bytes all cross it at
 /// 10 kB/s, about 52 s, 47 s of it after the second link is connected 5 s in. With the
 /// second link preferred, it is two-way 3 to 21 ms after it is connected (two
@@ -359,9 +352,11 @@ struct AfterRestart {
 /// Node 0 states a few changes, so that the LSA node 1 holds of it is ahead of the first
 /// of its next run. Then it crashes and comes back with a new run; its link to node 1 returns
 /// [`AWAY_MS`] later, and as soon as node 0 has a route to node 1 again it hands over
-/// the backlog and the link of 1 MB/s on the network of `cost` comes up.
-fn restarted_sender(seed: u64, cost: u16) -> TestResult<AfterRestart> {
-    let (mut sim, slow, network) = slow_pair(seed, cost)?;
+/// the backlog and the link of 1 MB/s on the cable of `latency_ms` comes up. The clock of
+/// node 0 was set back meanwhile: it numbers its statements from below those of the run
+/// before.
+fn restarted_sender(seed: u64, latency_ms: u64) -> TestResult<AfterRestart> {
+    let (mut sim, slow, cable) = slow_pair(seed, latency_ms)?;
     for _ in 0..3 {
         sim.subscribe(0, "t".parse()?)?;
         sim.run_for(AWAY_MS)?;
@@ -369,7 +364,7 @@ fn restarted_sender(seed: u64, cost: u16) -> TestResult<AfterRestart> {
         sim.run_for(AWAY_MS)?;
     }
     sim.crash(0);
-    sim.revive(0)?;
+    sim.revive_with_clock(0, 0)?;
     let new_run = sim.run(0).ok_or("no node 0")?.as_raw();
     sim.open_channel(0, 1, CHANNEL)?;
     sim.run_for(AWAY_MS)?;
@@ -383,7 +378,7 @@ fn restarted_sender(seed: u64, cost: u16) -> TestResult<AfterRestart> {
         sim.run_for(1)?;
     }
     hand_over_backlog(&mut sim)?;
-    connect_fast(&mut sim, &network);
+    connect_fast(&mut sim, cable);
     sim.run_for(AWAY_MS)?;
     let learned = sim.events(1).iter().find_map(|(at, event)| match event {
         Event::Restarted(node) if *node == zero => Some(*at),
@@ -404,10 +399,10 @@ fn restarted_sender(seed: u64, cost: u16) -> TestResult<AfterRestart> {
     })
 }
 
-/// Node 1 learns that node 0 restarted only from an LSA whose sequence number passes the
-/// one it holds from the old run, and node 0 originates that one only once node 1 has
+/// Node 0 restarted with its clock set back. Node 1 learns of it only from an LSA whose
+/// sequence number passes the one it holds from the old run, and node 0 originates that one only once node 1 has
 /// shown it the old one. A notification stamped with the new run that arrives before
-/// then is dropped as old-run. With both links at one cost the slow link carries
+/// then is dropped as old-run. With both links at one latency the slow link carries
 /// everything in order, and drops at most what it held when that LSA was queued; with
 /// the second link preferred, notifications cross it in a few ms, and on some of 10
 /// seeds more of them arrive before the LSA than the slow link could hold. Every one
@@ -418,20 +413,20 @@ fn after_a_restart_notifications_that_overtake_the_new_run_on_the_preferred_link
     let at_most_on_slow = usize::try_from(held_at_once(notification_len()?, SLOW))?;
     let mut widened = 0;
     for seed in SEEDS {
-        for cost in [SAME, PREFERRED] {
-            let run = restarted_sender(seed, cost)?;
+        for latency_ms in [SAME, PREFERRED] {
+            let run = restarted_sender(seed, latency_ms)?;
             let learned = run
                 .learned
                 .ok_or_else(|| format!("seed {seed}: node 1 never learned the new run"))?;
             for (at, carried) in &run.old_run {
                 assert!(
                     *carried == run.new_run && *at <= learned,
-                    "seed {seed}, cost {cost}: dropped at {at:?} as old-run with run \
+                    "seed {seed}, {latency_ms} ms: dropped at {at:?} as old-run with run \
                      {carried}, node 1 learned run {} at {learned:?}",
                     run.new_run
                 );
             }
-            if cost == PREFERRED {
+            if latency_ms == PREFERRED {
                 widened += usize::from(run.old_run.len() > at_most_on_slow);
             } else {
                 assert!(
@@ -472,10 +467,10 @@ fn overtaken(got: &[u64]) -> Vec<u64> {
 }
 
 /// Node 1 subscribes to [`topic`]; node 0 publishes on it every [`PUBLISH_EVERY_MS`]
-/// [`PUBLISHES`] times, the link of 1 MB/s on the cheaper network comes up, and node 0
+/// [`PUBLISHES`] times, the link of 1 MB/s on the shorter cable comes up, and node 0
 /// publishes `after` times more. Gives what node 1 was handed, in order.
 fn publish_across_switch(seed: u64, after: u64) -> TestResult<Vec<u64>> {
-    let (mut sim, _, network) = slow_pair(seed, PREFERRED)?;
+    let (mut sim, _, cable) = slow_pair(seed, PREFERRED)?;
     sim.subscribe(1, "t".parse()?)?;
     sim.run_for(SETTLE_MS)?;
     let mut k = 0;
@@ -484,7 +479,7 @@ fn publish_across_switch(seed: u64, after: u64) -> TestResult<Vec<u64>> {
         sim.publish(0, topic()?, &numbered(k))?;
         sim.run_for(PUBLISH_EVERY_MS)?;
     }
-    let fast = connect_fast(&mut sim, &network);
+    let fast = connect_fast(&mut sim, cable);
     run_until_selected(&mut sim, fast)?
         .ok_or_else(|| format!("seed {seed}: node 0 never sent over the preferred link"))?;
     for _ in 0..after {
@@ -549,11 +544,11 @@ fn a_subscriber_is_left_with_the_older_publish_when_the_stream_stops_at_the_swit
 }
 
 /// What node 1 got for a request to node 0 whose response is on the slow link when the
-/// link on the cheaper network becomes two-way, and how long after the response it got
+/// link on the shorter cable becomes two-way, and how long after the response it got
 /// it; with `then_notify`, node 0 notifies node 1 on the channel of the request once
 /// the switch is done.
 fn response_across_switch(seed: u64, then_notify: bool) -> TestResult<(Option<Vec<u8>>, u64, u64)> {
-    let (mut sim, _, network) = slow_pair(seed, PREFERRED)?;
+    let (mut sim, _, cable) = slow_pair(seed, PREFERRED)?;
     let request = sim.request(1, 0, Some(CHANNEL), b"ask", 30_000)?;
     let until = sim.now().plus_millis(SETTLE_MS);
     let mut token = None;
@@ -564,7 +559,7 @@ fn response_across_switch(seed: u64, then_notify: bool) -> TestResult<(Option<Ve
         }
     }
     let token = token.ok_or_else(|| format!("seed {seed}: the request never reached node 0"))?;
-    let fast = connect_fast(&mut sim, &network);
+    let fast = connect_fast(&mut sim, cable);
     let responded = sim.now();
     sim.respond(0, token, &numbered(9))?;
     run_until_selected(&mut sim, fast)?
@@ -638,9 +633,9 @@ fn when_the_preferred_link_ends_the_slow_link_carries_the_rest_and_drops_nothing
 -> TestResult {
     let at_most = usize::try_from(held_at_once(notification_len()?, FAST))?;
     for seed in SEEDS {
-        let (mut sim, network) = pair_beside_a_network_of(seed, PREFERRED)?;
-        let slow = sim.connect(0, 1);
-        let fast = sim.connect_on(0, 1, network.name);
+        let (mut sim, [slow, fast]) = pair_with_two_cables(seed, PREFERRED)?;
+        let slow = sim.connect_on(0, 1, slow);
+        let fast = sim.connect_on(0, 1, fast);
         sim.run_for(SETTLE_MS)?;
         sim.check_converged()?;
         sim.set_link_rate(slow, NonZeroU64::new(SLOW));

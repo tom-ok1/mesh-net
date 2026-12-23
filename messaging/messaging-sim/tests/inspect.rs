@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use messaging_proto::{
     CandidateSource, CandidateState, Config, Core, Cost, DialFailure, LinkId, LinkInfo, LinkOrigin,
-    PeerCandidate, PeeringConfig, Route, StatedNetwork, Topology,
+    PeerCandidate, PeeringConfig, Route, StatedAttachment, StatedLink, Topology,
 };
-use messaging_sim::{NetworkName, Sim, Violation};
+use messaging_sim::{Path, Port, Sim, Violation};
 use messaging_wire::NodeId;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -135,11 +135,22 @@ fn an_end_of_a_line_routes_to_the_other_end_through_the_middle() -> Result<(), S
 fn every_node_of_a_line_lists_each_origin_with_its_neighbours() -> Result<(), String> {
     for seed in SEEDS {
         per_seed(seed, || {
-            let (mut sim, _) = line(seed, 3)?;
+            let mut sim = Sim::new(seed, 3, FAST)?;
+            let cable = sim.add_cable(Path::new(3, 0, 0)?);
+            for i in 1..3 {
+                sim.connect_on(i - 1, i, cable);
+            }
             settled(&mut sim, SETTLE_MS)?;
             let ids = [id(&sim, 0)?, id(&sim, 1)?, id(&sim, 2)?];
-            let mut neighbours_of_middle = vec![ids[0], ids[2]];
-            neighbours_of_middle.sort_unstable();
+            let mut links_of_middle: Vec<StatedLink> = [0, 2]
+                .into_iter()
+                .map(|end| StatedLink {
+                    peer: ids[end],
+                    peer_attachment: Port::new(end, cable).attachment(),
+                    cost: Cost::DEFAULT,
+                })
+                .collect();
+            links_of_middle.sort_unstable_by_key(|link| link.peer);
             let mut origins = ids.to_vec();
             origins.sort_unstable();
             let reference = node(&sim, 0)?.link_state(sim.now());
@@ -151,18 +162,16 @@ fn every_node_of_a_line_lists_each_origin_with_its_neighbours() -> Result<(), St
                     .iter()
                     .find(|r| r.origin == ids[1])
                     .ok_or("no record of the middle")?;
-                let stated = StatedNetwork {
-                    name: NetworkName::DEFAULT,
-                    cost: Cost::DEFAULT,
-                    neighbors: neighbours_of_middle.clone(),
-                    degraded: Vec::new(),
+                let stated = StatedAttachment {
+                    attachment: Port::new(1, cable).attachment(),
+                    links: links_of_middle.clone(),
                 };
-                assert_eq!(middle.networks, [stated]);
+                assert_eq!(middle.attachments, [stated]);
                 assert!(middle.subscriptions.is_empty());
                 for (record, seen) in records.iter().zip(&reference) {
                     assert_eq!(
-                        (record.origin, record.seq, record.run, &record.networks),
-                        (seen.origin, seen.seq, seen.run, &seen.networks),
+                        (record.origin, record.seq, record.run, &record.attachments),
+                        (seen.origin, seen.seq, seen.run, &seen.attachments),
                         "node {i} holds another version of {}",
                         record.origin
                     );
@@ -224,7 +233,8 @@ fn a_cut_link_leaves_the_links_of_both_ends() -> Result<(), String> {
             let up = link_to(&sim, 0, 1)?.ok_or("the end lists no link to the middle")?;
             assert_eq!(up.origin, LinkOrigin::DialedStatic);
             assert!(up.heard && up.two_way, "{up:?}");
-            assert_eq!(up.attachment, None);
+            let [near, far] = [0, 1].map(|end| Port::new(end, 0).attachment());
+            assert_eq!((up.attachment, up.peer_attachment), (near, Some(far)));
             assert!(up.up_for >= Duration::from_millis(SETTLE_MS), "{up:?}");
             let heard_ago = up.heard_ago.ok_or("a two-way link heard nothing")?;
             assert!(
@@ -280,7 +290,7 @@ fn a_link_slower_than_its_traffic_reports_what_waits_for_it() -> Result<(), Stri
             let drained = link_to(&sim, 0, 1)?.ok_or("no link to the peer")?;
             assert_eq!(
                 (drained.queued_frames, drained.queued_bytes),
-                (1, 3),
+                (1, 9),
                 "{drained:?}"
             );
             Ok(())
@@ -303,7 +313,7 @@ fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(),
                 candidates_of(&sim, 0)?,
                 vec![PeerCandidate {
                     peer: Some(id(&sim, 1)?),
-                    network: NetworkName::DEFAULT,
+                    attachment: Port::new(0, 0).attachment(),
                     source: CandidateSource::Static { index: 0 },
                     state: CandidateState::Linked,
                     last_failure: None,
@@ -426,13 +436,9 @@ fn a_peer_heard_but_unreachable_waits_at_the_dialer_and_is_left_to_it_by_the_oth
                     && matches!(c.state, CandidateState::Waiting { .. })
             })?
             .ok_or("the lower id never waited to dial again a peer it could not reach")?;
-            assert!(
-                matches!(
-                    waiting.source,
-                    CandidateSource::Discovered {
-                        attachment: Some(_)
-                    }
-                ),
+            assert_eq!(
+                (waiting.source, waiting.attachment),
+                (CandidateSource::Discovered, Port::new(low, 0).attachment()),
                 "{waiting:?}"
             );
             let left = candidates_of(&sim, high)?

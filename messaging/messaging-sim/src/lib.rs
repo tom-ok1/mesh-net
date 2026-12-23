@@ -9,20 +9,19 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_proto::{
-    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LinkKind, StaticId,
-};
 pub use messaging_proto::{
-    ChannelId, Config, Cost, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
-    LinkId, MessageClass, MessageError, NetworkName, PeeringConfig, PublishDrop, RequestError,
-    RequestId, ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
+    AttachmentId, ChannelId, Config, Cost, Counters, Diagnostic, Event, ExtraCost,
+    LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PeeringConfig,
+    PublishDrop, RequestError, RequestId, ResponseToken, Run, SplitMix64, Time, Timeout,
+    Unroutable,
 };
+use messaging_proto::{Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LinkKind, StaticId};
 use messaging_wire::{Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
 pub use link::Crossing;
 use link::{InFlight, Sender, SimLink, Uplink, WireId};
-use network::{Dialing, Medium, Static, attachment_of, medium_of};
-pub use network::{Load, MediumKind, Network, Path};
+use network::{Dialing, Medium, Static};
+pub use network::{Load, MediumKind, Path, Port};
 pub use radio::{Reception, Traffic};
 
 const MAX_EVENTS_PER_INSTANT: u64 = 1_000_000;
@@ -57,15 +56,13 @@ impl std::error::Error for Violation {}
 #[derive(Debug, Clone)]
 enum Datagram {
     Announce {
-        from: usize,
-        to: usize,
-        attachment: AttachmentId,
+        from: Port,
+        to: Port,
         bytes: Vec<u8>,
     },
     Dial(Dialing),
     Accept {
-        to: usize,
-        medium: usize,
+        to: Port,
         dialing: Dialing,
     },
     Answer {
@@ -73,8 +70,7 @@ enum Datagram {
         dialing: Dialing,
     },
     OwnAnswer {
-        from: usize,
-        medium: usize,
+        from: Port,
         target: DialTarget,
     },
     DialFailed {
@@ -103,12 +99,12 @@ enum Datagram {
 impl Datagram {
     fn is_of(&self, node: usize) -> bool {
         match self {
-            Self::Announce { to, .. } | Self::Closed { to, .. } => *to == node,
-            Self::Dial(dialing) | Self::Answer { dialing, .. } => dialing.from == node,
-            Self::OwnAnswer { from, .. }
-            | Self::DialFailed { from, .. }
-            | Self::DialClosed { from, .. } => *from == node,
-            Self::Held(frame) => frame.to == node,
+            Self::Announce { to, .. } => to.node == node,
+            Self::Closed { to, .. } => *to == node,
+            Self::Dial(dialing) | Self::Answer { dialing, .. } => dialing.from.node == node,
+            Self::OwnAnswer { from, .. } => from.node == node,
+            Self::DialFailed { from, .. } | Self::DialClosed { from, .. } => *from == node,
+            Self::Held(frame) => frame.to.node == node,
             Self::Free(uplink) => uplink.from() == node,
             Self::Accept { .. } | Self::Expire { .. } => false,
         }
@@ -176,8 +172,7 @@ impl Arrival {
 struct SimNode {
     open_wires: BTreeSet<WireId>,
     statics: BTreeMap<StaticId, Static>,
-    costs: BTreeMap<NetworkName, Cost>,
-    dials_off_network: u64,
+    dials_from_a_lost_attachment: u64,
     seed: [u8; 32],
     id: NodeId,
     core: Core,
@@ -191,13 +186,6 @@ struct SimNode {
     published: Vec<(NodeId, Topic, Vec<u8>)>,
     events: Vec<(Time, Event)>,
     diagnostics: Vec<(Time, Diagnostic)>,
-}
-
-#[derive(Debug, Clone)]
-struct FleetNetwork {
-    name: NetworkName,
-    cost: Cost,
-    seeds: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -217,7 +205,8 @@ pub struct Sim {
     peering_config: PeeringConfig,
     peering_rng: SplitMix64,
     media: Vec<Medium>,
-    fleet: Vec<FleetNetwork>,
+    seeds: Vec<Vec<u8>>,
+    extra_costs: BTreeMap<Port, ExtraCost>,
     blocked: BTreeSet<(usize, usize)>,
     distrusted: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
@@ -266,7 +255,6 @@ impl Sim {
                         members: trusted.clone(),
                         protocol: config,
                         peering: peering_config,
-                        networks: BTreeMap::new(),
                         started_ms: wall_clock_ms(Time::ZERO),
                         run,
                         rng_seed: peering_rng.next_u64(),
@@ -276,8 +264,7 @@ impl Sim {
                 Ok(SimNode {
                     open_wires: BTreeSet::new(),
                     statics: BTreeMap::new(),
-                    costs: BTreeMap::new(),
-                    dials_off_network: 0,
+                    dials_from_a_lost_attachment: 0,
                     seed,
                     id,
                     timer: core.poll_timeout(),
@@ -312,7 +299,8 @@ impl Sim {
             peering_config,
             peering_rng,
             media: Vec::new(),
-            fleet: Vec::new(),
+            seeds: Vec::new(),
+            extra_costs: BTreeMap::new(),
             blocked: BTreeSet::new(),
             distrusted: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
@@ -340,31 +328,8 @@ impl Sim {
         config: Config,
         peering: PeeringConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::with_fleet(seed, n, config, peering, &[])
-    }
-
-    pub fn with_fleet(
-        seed: u64,
-        n: usize,
-        config: Config,
-        peering: PeeringConfig,
-        networks: &[Network],
-    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut sim = Self::new(seed, n, config)?;
         sim.peering_config = peering;
-        for network in networks {
-            let medium = sim.new_medium(network.name, network.kind);
-            let seeds = network
-                .seeds
-                .iter()
-                .filter_map(|node| sim.address(*node, medium))
-                .collect();
-            sim.fleet.push(FleetNetwork {
-                name: network.name,
-                cost: network.cost,
-                seeds,
-            });
-        }
         let started_ms = wall_clock_ms(sim.now);
         for i in 0..n {
             let Some(run) = sim.run(i) else {
@@ -374,16 +339,6 @@ impl Sim {
             sim.drain(i);
         }
         Ok(sim)
-    }
-
-    pub fn set_cost(&mut self, network: NetworkName, cost: Cost) {
-        for listed in self
-            .fleet
-            .iter_mut()
-            .filter(|listed| listed.name == network)
-        {
-            listed.cost = cost;
-        }
     }
 
     pub fn on_segment(
@@ -398,60 +353,6 @@ impl Sim {
             sim.attach(i, segment);
         }
         Ok(sim)
-    }
-
-    pub fn add_medium(&mut self, kind: MediumKind) -> usize {
-        self.add_network(NetworkName::DEFAULT, kind)
-    }
-
-    pub fn add_network(&mut self, network: NetworkName, kind: MediumKind) -> usize {
-        self.new_medium(network, kind)
-    }
-
-    pub fn attach(&mut self, node: usize, medium: usize) {
-        if node >= self.nodes.len() {
-            return;
-        }
-        let Some(m) = self.media.get_mut(medium) else {
-            return;
-        };
-        if !m.attached.insert(node) {
-            return;
-        }
-        let network = m.network;
-        let addresses = m.addresses(node);
-        if self.is_running(node) {
-            let now = self.now;
-            if let (Some(core), Some(attachment), Some((addrs, routable))) =
-                (self.core_mut(node), attachment_of(medium), addresses)
-            {
-                core.attachment_up(now, attachment, network, addrs, routable);
-            }
-            self.drain(node);
-        }
-    }
-
-    pub fn detach(&mut self, node: usize, medium: usize) {
-        let Some(m) = self.media.get_mut(medium) else {
-            return;
-        };
-        if !m.attached.remove(&node) {
-            return;
-        }
-        if self.is_running(node) {
-            let now = self.now;
-            if let (Some(core), Some(attachment)) = (self.core_mut(node), attachment_of(medium)) {
-                core.attachment_down(now, attachment);
-            }
-            self.drain(node);
-        }
-    }
-
-    #[must_use]
-    pub fn is_attached(&self, node: usize, medium: usize) -> bool {
-        self.media
-            .get(medium)
-            .is_some_and(|m| m.attached.contains(&node))
     }
 
     pub fn set_in_range(&mut self, medium: usize, a: usize, b: usize, in_range: bool) {
@@ -469,7 +370,11 @@ impl Sim {
 
     #[must_use]
     pub fn hears(&self, medium: usize, a: usize, b: usize) -> bool {
-        a != b && self.media.get(medium).is_some_and(|m| m.carries(a, b))
+        let Some(m) = self.media.get(medium).filter(|_| a != b) else {
+            return false;
+        };
+        let to = |b: Port| m.ports_of(a).any(|a| m.carries(a, b));
+        m.ports_of(b).any(to)
     }
 
     pub fn block_unicast(&mut self, a: usize, b: usize) {
@@ -517,8 +422,13 @@ impl Sim {
         self.links
             .iter()
             .filter(|(_, l)| self.carries(l) && l.other(a) == Some(b))
-            .map(|(id, l)| (id.0, l.medium))
+            .map(|(id, l)| (id.0, l.medium()))
             .collect()
+    }
+
+    #[must_use]
+    pub fn ends_of(&self, link: LinkId) -> Option<[Port; 2]> {
+        self.links.get(&WireId(link)).map(SimLink::ends)
     }
 
     #[must_use]
@@ -561,7 +471,7 @@ impl Sim {
     }
 
     fn leave_all(&mut self, i: usize) -> Vec<(WireId, LinkId)> {
-        for l in self.links.values_mut().filter(|l| l.a == i) {
+        for l in self.links.values_mut().filter(|l| l.a.node == i) {
             l.opening = false;
         }
         let held: Vec<WireId> = self
@@ -689,7 +599,7 @@ impl Sim {
         self.links
             .iter()
             .filter(|(_, l)| self.carries(l))
-            .map(|(id, l)| (id.0, l.a, l.b))
+            .map(|(id, l)| (id.0, l.a.node, l.b.node))
             .collect()
     }
 
@@ -1216,24 +1126,11 @@ impl Sim {
             return;
         };
         match datagram {
-            Datagram::Announce {
-                from,
-                to,
-                attachment,
-                bytes,
-            } => self.announced(from, to, attachment, &bytes),
+            Datagram::Announce { from, to, bytes } => self.announced(from, to, &bytes),
             Datagram::Dial(dialing) => self.ring(dialing),
-            Datagram::Accept {
-                to,
-                medium,
-                dialing,
-            } => self.accept(to, medium, dialing),
+            Datagram::Accept { to, dialing } => self.accept(to, dialing),
             Datagram::Answer { link, dialing } => self.answer(link, dialing),
-            Datagram::OwnAnswer {
-                from,
-                medium,
-                target,
-            } => self.own_answer(from, medium, target),
+            Datagram::OwnAnswer { from, target } => self.own_answer(from, target),
             Datagram::DialFailed { from, target, why } => self.dial_failed(from, target, why),
             Datagram::DialClosed { from, target, by } => self.dial_closed(from, target, by),
             Datagram::Closed { to, link, local } => self.closed_by_peer(to, link, local),
@@ -1261,44 +1158,50 @@ impl Sim {
         }
     }
 
-    fn announced(&mut self, from: usize, to: usize, attachment: AttachmentId, bytes: &[u8]) {
-        let Some(medium) = medium_of(attachment) else {
-            return;
-        };
-        if !self.is_running(to) || !self.hears(medium, from, to) {
+    fn announced(&mut self, from: Port, to: Port, bytes: &[u8]) {
+        let medium = self.media.get(to.medium);
+        if !self.is_running(to.node) || !medium.is_some_and(|m| m.carries(from, to)) {
             return;
         }
-        if let Err(violation) = self.check_reach(medium, from, to) {
+        if let Err(violation) = self.check_reach(from, to) {
             self.break_rule(violation);
             return;
         }
         let now = self.now;
-        if let Some(core) = self.core_mut(to) {
-            core.receive_announcement(now, attachment, bytes);
+        if let Some(core) = self.core_mut(to.node) {
+            core.receive_announcement(now, to.attachment(), bytes);
         }
-        self.drain(to);
+        self.drain(to.node);
     }
 
-    fn announce(&mut self, from: usize, attachment: AttachmentId, bytes: &[u8]) {
-        let Some(medium) = medium_of(attachment) else {
+    fn announce(&mut self, node: usize, attachment: AttachmentId, bytes: &[u8]) {
+        let Some(from) = self.port_of(node, attachment) else {
             return;
         };
-        let hearers: Vec<usize> = (0..self.nodes.len())
-            .filter(|to| self.is_running(*to) && self.hears(medium, from, *to))
-            .collect();
         let now = self.now;
-        let Some(m) = self.media.get_mut(medium).filter(|m| m.carries_multicast()) else {
+        let Self { media, nodes, .. } = self;
+        let Some(m) = media.get_mut(from.medium).filter(|m| m.carries_multicast()) else {
             return;
         };
+        let is_running = |port: &Port| nodes.get(port.node).is_some_and(|node| node.alive);
+        let hearers: Vec<Port> = m
+            .attached
+            .iter()
+            .copied()
+            .filter(|to| *to != from && is_running(to) && m.carries(from, *to))
+            .collect();
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         m.load.control_frames += 1;
-        m.load.control_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        m.load.control_bytes += len;
+        m.load.announce_bytes += len;
         let mut arrivals = Vec::new();
         if let Some(radio) = &mut m.radio {
-            let Some(sent) = radio.broadcast(now, from, bytes.len()) else {
+            let Some(sent) = radio.broadcast(now, from.node, bytes.len()) else {
                 return;
             };
             for to in hearers {
-                arrivals.extend(radio.receive_broadcast(sent, from, to).map(|at| (to, at)));
+                let heard = radio.receive_broadcast(sent, from.node, to.node);
+                arrivals.extend(heard.map(|at| (to, at)));
             }
         } else {
             for to in hearers {
@@ -1307,15 +1210,7 @@ impl Sim {
         }
         for (to, at) in arrivals {
             let bytes = bytes.to_vec();
-            self.at(
-                at,
-                Datagram::Announce {
-                    from,
-                    to,
-                    attachment,
-                    bytes,
-                },
-            );
+            self.at(at, Datagram::Announce { from, to, bytes });
         }
     }
 
@@ -1330,18 +1225,12 @@ impl Sim {
         };
         self.leave_all(i);
         let now = self.now;
-        let costs: BTreeMap<NetworkName, Cost> = self
-            .fleet
-            .iter()
-            .map(|network| (network.name, network.cost))
-            .collect();
         let mut core = Core::new(
             CoreConfig {
                 key: NodeKey::new(seed, &self.trusted)?,
                 members: self.trusted.clone(),
                 protocol: self.config,
                 peering: self.peering_config,
-                networks: costs.clone(),
                 started_ms,
                 run,
                 rng_seed: self.peering_rng.next_u64(),
@@ -1349,40 +1238,27 @@ impl Sim {
             now,
         )?;
         self.wires.retain(|(end, _), _| *end != i);
-        let seeds = self.fleet.iter().flat_map(|network| {
-            network.seeds.iter().map(|addr| Static::Seed {
-                network: network.name,
-                addr: addr.clone(),
-            })
-        });
+        let seeds = self.seeds.iter().cloned().map(Static::Seed);
         let wires = self
             .links
             .iter()
             .filter(|(_, l)| l.is_by_hand() && l.other(i).is_some())
             .map(|(link, _)| Static::Wire(*link));
-        let mut statics = BTreeMap::new();
-        for held in seeds.chain(wires) {
-            let network = match &held {
-                Static::Seed { network, .. } => Some(*network),
-                Static::Wire(link) => self.links.get(link).and_then(|l| self.network_of(l.medium)),
-            };
-            if let Some(network) = network {
-                statics.insert(core.add_static(now, network), held);
-            }
-        }
-        for (index, medium) in self.media.iter().enumerate() {
-            if medium.attached.contains(&i)
-                && let (Some(attachment), Some((addrs, routable))) =
-                    (attachment_of(index), medium.addresses(i))
-            {
-                core.attachment_up(now, attachment, medium.network, addrs, routable);
+        let statics = seeds
+            .chain(wires)
+            .map(|held| (core.add_static(now), held))
+            .collect();
+        for port in self.attached_ports(i) {
+            let on = self.media.get(port.medium);
+            if let Some((addrs, routable)) = on.and_then(|m| m.addresses(port)) {
+                let extra = self.extra_cost(port);
+                core.attachment_up(now, port.attachment(), addrs, routable, extra);
             }
         }
         if let Some(node) = self.nodes.get_mut(i) {
             node.core = core;
             node.waiting = 0;
             node.statics = statics;
-            node.costs = costs;
         }
         Ok(true)
     }

@@ -1,112 +1,94 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use messaging_proto::Topology;
 use messaging_wire::NodeId;
 
 use super::link::{SimLink, WireId};
-use super::network::MediumKind;
-use super::{NetworkName, Sim, Violation, pair};
-
-const DEGRADED_COST: u64 = 5;
+use super::network::{Medium, MediumKind, Port};
+use super::{Cost, Sim, Violation, pair};
 
 impl Sim {
     pub fn check_links_maximal(&self) -> Result<(), Violation> {
-        let networks: BTreeSet<NetworkName> = self.media.iter().map(|m| m.network).collect();
-        networks
-            .into_iter()
-            .try_for_each(|network| self.check_network_maximal(network))
-    }
-
-    fn check_network_maximal(&self, network: NetworkName) -> Result<(), Violation> {
-        let n = self.nodes.len();
-        let mut linked: BTreeMap<(usize, usize), &SimLink> = BTreeMap::new();
-        let mut peers = vec![0_usize; n];
-        let mut by_hand = vec![0_usize; n];
-        let on_network = self
-            .links
-            .values()
-            .filter(|l| l.is_open() && !l.silent && self.network_of(l.medium) == Some(network));
-        for l in on_network {
-            let (a, b) = (l.a, l.b);
-            if let Some(other) = linked.insert(pair(a, b), l) {
-                return Err(Violation::new(format!(
-                    "two links between {a} and {b} on network {network}, over media {} and {}",
-                    other.medium, l.medium
-                )));
-            }
-            if !l.is_by_hand() && !self.hears(l.medium, a, b) {
-                return Err(Violation::new(format!(
-                    "link between {a} and {b} on medium {} ({network}), where they do not hear \
-                     each other",
-                    l.medium
-                )));
-            }
-            if !l.is_by_hand() && self.blocked.contains(&pair(a, b)) {
-                return Err(Violation::new(format!(
-                    "link between {a} and {b} whose unicast is blocked"
-                )));
-            }
-            for end in [a, b] {
-                for counted in [Some(&mut peers), l.is_by_hand().then_some(&mut by_hand)] {
-                    if let Some(count) = counted.and_then(|counts| counts.get_mut(end)) {
-                        *count += 1;
-                    }
-                }
-            }
-        }
         let max = self.peering_config.max_neighbors;
-        let count = |i: usize| peers.get(i).copied().unwrap_or_default();
-        for i in (0..n).filter(|i| self.is_running(*i)) {
-            let fixed = by_hand.get(i).copied().unwrap_or_default();
-            if count(i) > max + fixed {
+        let mut met: BTreeSet<[Port; 2]> = BTreeSet::new();
+        let mut peers: BTreeMap<Port, BTreeSet<usize>> = BTreeMap::new();
+        let mut by_hand: BTreeMap<Port, usize> = BTreeMap::new();
+        for l in self.links.values().filter(|l| l.is_open() && !l.silent) {
+            let (a, b) = (l.a, l.b);
+            if !met.insert([a.min(b), a.max(b)]) {
                 return Err(Violation::new(format!(
-                    "node {i} links to {} peers on network {network}, limit {max} plus {fixed} \
-                     by hand",
-                    count(i)
+                    "two links between {} and {} over the same ends {a:?} and {b:?}",
+                    a.node, b.node
+                )));
+            }
+            if !l.is_by_hand() && !self.carried(a, b) {
+                return Err(Violation::new(format!(
+                    "link between {a:?} and {b:?}, where they do not hear each other or whose \
+                     unicast is blocked"
+                )));
+            }
+            for (near, far) in [(a, b), (b, a)] {
+                peers.entry(near).or_default().insert(far.node);
+                *by_hand.entry(near).or_default() += usize::from(l.is_by_hand());
+            }
+        }
+        for (port, linked) in &peers {
+            let fixed = by_hand.get(port).copied().unwrap_or_default();
+            if linked.len() > max + fixed {
+                return Err(Violation::new(format!(
+                    "{port:?} links to {} peers, limit {max} plus {fixed} by hand",
+                    linked.len()
                 )));
             }
         }
-        let has_room = |i: &usize| self.is_running(*i) && count(*i) < max;
+        let linked_to = |port: Port, peer: usize| {
+            let linked = peers.get(&port);
+            linked.is_some_and(|linked| linked.contains(&peer))
+        };
+        let has_room = |port: &Port| {
+            let linked = peers.get(port).map_or(0, BTreeSet::len);
+            self.is_running(port.node) && linked < max
+        };
         let components = self.components();
-        for a in (0..n).filter(has_room) {
-            for b in (a + 1..n).filter(has_room) {
-                if linked.contains_key(&(a, b))
-                    || self.blocked.contains(&(a, b))
-                    || self.lifetimes.contains_key(&(a, b))
-                {
-                    continue;
-                }
-                if let Some(m) = self.medium_that_introduces(network, a, b, &components) {
-                    return Err(Violation::new(format!(
-                        "{a} ({} peers) and {b} ({} peers) hear each other on medium {m} \
-                         ({network}) at {:?}, are below the limit {max} and unlinked on it",
-                        count(a),
-                        count(b),
-                        self.now
-                    )));
+        for m in &self.media {
+            for a in m.attached.iter().copied().filter(has_room) {
+                for b in m.attached.iter().copied().filter(has_room) {
+                    let ends = pair(a.node, b.node);
+                    if a.node != b.node
+                        && !self.lifetimes.contains_key(&ends)
+                        && self.is_introduced(m, a, b, &components)
+                        && !linked_to(a, b.node)
+                    {
+                        return Err(Violation::new(format!(
+                            "{a:?} hears {b:?} at {:?}, both are below the limit {max}, and it \
+                             has no link to it",
+                            self.now
+                        )));
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn medium_that_introduces(
+    fn is_introduced(
         &self,
-        network: NetworkName,
-        a: usize,
-        b: usize,
+        medium: &Medium,
+        a: Port,
+        b: Port,
         components: &[BTreeSet<usize>],
-    ) -> Option<usize> {
-        self.media.iter().position(|m| {
-            m.network == network
-                && m.carries(a, b)
-                && match m.kind {
-                    MediumKind::Switched | MediumKind::Radio => true,
-                    MediumKind::Routed => {
-                        components.iter().any(|c| c.contains(&a) && c.contains(&b))
-                    }
-                    MediumKind::Cable => false,
-                }
-        })
+    ) -> bool {
+        let dials_first =
+            self.peering_config.topology == Topology::Adaptive || self.id(a.node) < self.id(b.node);
+        let has_two = medium.ports_of(a.node).count() > 1;
+        self.carried(a, b)
+            && match medium.kind {
+                MediumKind::Switched | MediumKind::Radio => dials_first || !has_two,
+                MediumKind::Routed => components
+                    .iter()
+                    .any(|c| c.contains(&a.node) && c.contains(&b.node)),
+                MediumKind::Cable => false,
+            }
     }
 
     pub fn check_converged(&self) -> Result<(), Violation> {
@@ -144,27 +126,30 @@ impl Sim {
     }
 
     fn edge_cost(&self, l: &SimLink) -> u64 {
-        let Some(network) = self.network_of(l.medium) else {
-            return u64::MAX;
-        };
-        let [a, b] = [l.a, l.b].map(|end| self.cost_of(end, network));
-        let cost = u64::from(a.max(b).as_raw());
-        if self.marks_degraded(l.a, l.b, network) || self.marks_degraded(l.b, l.a, network) {
-            cost * DEGRADED_COST
-        } else {
-            cost
-        }
+        let of_ends = l.ends().into_iter().filter_map(|end| {
+            let stated = self.stated_cost(l, end.node);
+            stated.or_else(|| self.measured_cost(l, end.node))
+        });
+        of_ends
+            .max()
+            .map_or(u64::MAX, |cost| u64::from(cost.as_raw()))
     }
 
-    fn marks_degraded(&self, at: usize, peer: usize, network: NetworkName) -> bool {
-        let (Some(own), Some(peer), Some(node)) = (self.id(at), self.id(peer), self.node(at))
-        else {
-            return false;
-        };
-        node.lsdb()
-            .find(|body| body.origin == own)
-            .and_then(|body| body.networks.get(network))
-            .is_some_and(|stated| stated.neighbors.degraded(peer))
+    fn stated_cost(&self, l: &SimLink, at: usize) -> Option<Cost> {
+        let (own, near) = (self.id(at)?, l.port_at(at)?);
+        let far = l.port_facing(at)?;
+        let mut statements = self.node(at)?.lsdb();
+        let statement = statements.find(|body| body.origin == own)?;
+        let on = statement.attachments.get(near.attachment())?;
+        let end = (self.id(far.node)?, far.attachment());
+        on.links.get(&end).copied()
+    }
+
+    fn measured_cost(&self, l: &SimLink, at: usize) -> Option<Cost> {
+        let local = l.local_at(at)?.as_raw();
+        let links = self.node(at)?.links(self.now);
+        let link = links.into_iter().find(|link| link.link == local)?;
+        Some(link.cost)
     }
 
     pub fn check_routes(&self) -> Result<(), Violation> {
@@ -237,38 +222,74 @@ impl Sim {
 
     #[must_use]
     pub fn components(&self) -> Vec<BTreeSet<usize>> {
-        self.components_over(|_| true)
+        let mut edges = Vec::new();
+        for l in self.links.values().filter(|l| self.carries(l)) {
+            edges.push((l.a.node, l.b.node));
+        }
+        joined((0..self.len()).filter(|i| self.is_running(*i)), &edges)
     }
 
     #[must_use]
-    pub fn components_on(&self, network: NetworkName) -> Vec<BTreeSet<usize>> {
-        self.components_over(|l| self.network_of(l.medium) == Some(network))
+    pub fn planes_on(&self, medium: usize) -> Vec<BTreeSet<Port>> {
+        let on_it = self.links.values().filter(|l| l.medium() == medium);
+        let edges: Vec<(Port, Port)> = on_it
+            .filter(|l| self.carries(l))
+            .map(|l| (l.a, l.b))
+            .collect();
+        joined(self.running_ports(medium), &edges)
     }
 
-    fn components_over(&self, on: impl Fn(&SimLink) -> bool) -> Vec<BTreeSet<usize>> {
-        let mut neighbours: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for l in self.links.values().filter(|l| self.carries(l) && on(l)) {
-            neighbours.entry(l.a).or_default().insert(l.b);
-            neighbours.entry(l.b).or_default().insert(l.a);
-        }
-        let mut seen = BTreeSet::new();
-        let mut components = Vec::new();
-        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
-            if !seen.insert(start) {
-                continue;
+    fn running_ports(&self, medium: usize) -> impl Iterator<Item = Port> {
+        let attached = self.media.get(medium).into_iter();
+        let ports = attached.flat_map(|m| m.attached.iter().copied());
+        ports.filter(|port| self.is_running(port.node))
+    }
+
+    pub fn check_planes(&self) -> Result<(), Violation> {
+        for medium in 0..self.media.len() {
+            let ports: Vec<Port> = self.running_ports(medium).collect();
+            let mut in_reach = Vec::new();
+            for (k, a) in ports.iter().enumerate() {
+                let others = ports.iter().take(k);
+                in_reach.extend(others.filter(|b| self.carried(*a, **b)).map(|b| (*a, *b)));
             }
-            let mut component = BTreeSet::from([start]);
-            let mut queue = VecDeque::from([start]);
-            while let Some(at) = queue.pop_front() {
-                for next in neighbours.get(&at).into_iter().flatten() {
-                    if component.insert(*next) {
-                        queue.push_back(*next);
-                    }
+            let reachable = joined(ports.iter().copied(), &in_reach);
+            let planes = self.planes_on(medium);
+            if planes != reachable {
+                return Err(Violation(format!(
+                    "at {:?} the links on medium {medium} alone join {planes:?}, those in reach \
+                     of each other are {reachable:?}",
+                    self.now
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn joined<T: Copy + Ord>(all: impl Iterator<Item = T>, edges: &[(T, T)]) -> Vec<BTreeSet<T>> {
+    let mut neighbours: BTreeMap<T, BTreeSet<T>> = BTreeMap::new();
+    for (a, b) in edges {
+        neighbours.entry(*a).or_default().insert(*b);
+        neighbours.entry(*b).or_default().insert(*a);
+    }
+    let mut seen = BTreeSet::new();
+    let mut components = Vec::new();
+    for start in all {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut component = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(at) = queue.pop_front() {
+            for next in neighbours.get(&at).into_iter().flatten() {
+                if component.insert(*next) {
+                    queue.push_back(*next);
                 }
             }
-            seen.extend(component.iter().copied());
-            components.push(component);
         }
-        components
+        seen.extend(component.iter().copied());
+        components.push(component);
     }
+    components
 }

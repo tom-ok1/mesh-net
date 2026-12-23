@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use messaging_proto::{Config, LinkId, PeeringConfig};
-use messaging_sim::{Cost, Event, MediumKind, Network, NetworkName, Sim, SplitMix64, Violation};
+use messaging_sim::{Event, ExtraCost, MediumKind, Path, Port, Sim, SplitMix64, Violation};
 use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
@@ -457,22 +457,21 @@ fn a_static_link_refused_for_its_key_is_redialed_only_at_the_longest_backoff() -
     Ok(())
 }
 
-/// The costs of eth0 and wlan0, as the one configuration of every node lists them.
-const ETH0: u16 = 1;
-const WLAN0: u16 = 10;
+/// How long a crossing takes on eth0 and on wlan0, in milliseconds.
+const ETH0_MS: u64 = 1;
+const WLAN0_MS: u64 = 10;
 
-/// Two nodes with networks wlan0 and eth0 configured, on wlan0 alone and linked over
-/// it; then attached to eth0 too and settled again. Gives the sim, wlan0, eth0 and how
+/// Two nodes on wlan0 alone and linked over it; then attached to eth0 too and settled again. Gives the sim, wlan0, eth0 and how
 /// many dials the attachment to eth0 led to.
 fn heard_on_eth0_last(seed: u64) -> Result<(Sim, usize, usize, u64), String> {
-    let networks = [("wlan0", WLAN0), ("eth0", ETH0)]
-        .map(|(name, cost)| Network::new(name, cost, MediumKind::Switched));
-    let [wlan, eth] = networks.map(|network| at(seed, network));
     let mut sim = at(
         seed,
-        Sim::with_fleet(seed, 2, Config::default(), DISCOVERY, &[wlan?, eth?]),
+        Sim::with_peering(seed, 2, Config::default(), DISCOVERY),
     )?;
-    let (wlan0, eth0) = (0, 1);
+    let [wlan0, eth0] = [MediumKind::Switched; 2].map(|kind| sim.add_medium(kind));
+    for (medium, latency_ms) in [(wlan0, WLAN0_MS), (eth0, ETH0_MS)] {
+        sim.set_path(medium, at(seed, Path::new(latency_ms, 0, 0))?);
+    }
     sim.attach(0, wlan0);
     sim.attach(1, wlan0);
     at(seed, settled(&mut sim, SETTLE_MS))?;
@@ -514,14 +513,14 @@ fn backed_off_dial_bound(window_ms: u64) -> u64 {
     dials
 }
 
-/// Two nodes linked over wlan0, dearer than eth0, attached to eth0 at the
+/// Two nodes linked over wlan0, slower than eth0, attached to eth0 at the
 /// same moment: the first to hear the other there dials it, and they end with one link
 /// over each medium, eth0's the next hop both ways. Once eth0 is cut at node 1,
 /// the next hop both ways is the link over wlan0 after the dead interval, delivery goes
 /// on, and node 0's dials of node 1 over eth0, which it still holds for its linked
 /// peer, back off: over 20 seeds.
 #[test]
-fn two_nodes_heard_on_a_cheaper_network_last_link_over_it_and_fall_back_when_it_is_cut()
+fn two_nodes_heard_on_a_faster_network_last_link_over_it_and_fall_back_when_it_is_cut()
 -> Result<(), String> {
     let window_ms = 60_000;
     for seed in 0..20 {
@@ -555,10 +554,11 @@ fn two_nodes_heard_on_a_cheaper_network_last_link_over_it_and_fall_back_when_it_
     Ok(())
 }
 
-/// Two nodes whose configurations disagree while a new one is rolled out: node `ahead`,
-/// the lower id or the higher, restarted with eth0 dearer than wlan0, the other still
-/// holds it cheaper. The cost of a link is the larger of its ends', so both send over
-/// wlan0, the same link, and once the other restarts too nothing changes: over 20 seeds.
+/// Two nodes whose corrections of a cost disagree while a new one is rolled out: node
+/// `ahead`, the lower id or the higher, restarted with a correction that makes eth0 dearer
+/// than wlan0, the other still has none. The cost of a link is the larger of its ends', so
+/// both send over wlan0, the same link, and once the other restarts too nothing changes:
+/// over 20 seeds.
 #[test]
 fn two_nodes_that_disagree_on_a_cost_send_over_the_same_link() -> Result<(), String> {
     for seed in 0..20 {
@@ -569,12 +569,10 @@ fn two_nodes_that_disagree_on_a_cost_send_over_the_same_link() -> Result<(), Str
             let over_eth0 = link_over(&sim, eth0);
             assert!(over_eth0.is_some(), "{case}: no link over eth0");
             assert_eq!(next_hops(&sim), [over_eth0; 2], "{case}");
-            sim.set_cost(
-                at(seed, NetworkName::new("eth0"))?,
-                at(seed, Cost::new(100))?,
-            );
+            let dearer = at(seed, ExtraCost::new(90))?;
             for restarted in [ahead, 1 - ahead] {
                 sim.crash(restarted);
+                sim.set_extra_cost(Port::new(restarted, eth0), dearer);
                 at(seed, sim.run_for(DISCOVERY.expiry_ms + SETTLE_MS))?;
                 at(seed, sim.revive(restarted))?;
                 at(seed, settled(&mut sim, 2 * SETTLE_MS))?;
@@ -588,10 +586,10 @@ fn two_nodes_that_disagree_on_a_cost_send_over_the_same_link() -> Result<(), Str
 }
 
 /// A node crashed, forgotten and revived is attached to both media again: it ends
-/// linked over the cheaper one and both ends send over it, whichever medium the first
+/// linked over the faster one and both ends send over it, whichever medium the first
 /// link after the restart took: over 20 seeds, the lower id restarted and the higher.
 #[test]
-fn a_node_links_over_the_cheaper_network_again_after_a_restart() -> Result<(), String> {
+fn a_node_links_over_the_faster_network_again_after_a_restart() -> Result<(), String> {
     for seed in 0..20 {
         for restarted in [0, 1] {
             let (mut sim, _, eth0, _) = heard_on_eth0_last(seed)?;
@@ -608,28 +606,34 @@ fn a_node_links_over_the_cheaper_network_again_after_a_restart() -> Result<(), S
     Ok(())
 }
 
-/// The check that links are maximal flags two links between a pair on one network, as while
-/// one gives way to the other, and no longer once one is left. A link on each of two networks
+/// The check that links are maximal flags two links between a pair on one cable, as while
+/// one gives way to the other, and no longer once one is left. A link on each of two cables
 /// is no violation.
 #[test]
-fn two_links_between_a_pair_on_one_network_violate_the_check() -> Result<(), String> {
+fn two_links_between_a_pair_on_one_cable_violate_the_check() -> Result<(), String> {
     let seed = 0;
-    let elsewhere = at(seed, NetworkName::new("elsewhere"))?;
-    for (second, flagged, left) in [(NetworkName::DEFAULT, true, 1), (elsewhere, false, 2)] {
+    for (on_the_same, flagged, left) in [(true, true, 1), (false, false, 2)] {
         let mut sim = at(
             seed,
             Sim::with_peering(seed, 2, Config::default(), DISCOVERY),
         )?;
-        sim.connect_on(0, 1, NetworkName::DEFAULT);
+        let cable = at(seed, Path::new(5, 0, 0))?;
+        let [first, other] = [cable; 2].map(|path| sim.add_cable(path));
+        sim.connect_on(0, 1, first);
         at(seed, sim.run_for(1_000))?;
+        let second = if on_the_same { first } else { other };
         sim.connect_on(0, 1, second);
-        assert_eq!(sim.links_between(0, 1).len(), 2, "{second}");
+        assert_eq!(sim.links_between(0, 1).len(), 2, "{on_the_same}");
         let said = sim.check_links_maximal().map_err(|e| e.to_string());
         let two = |said: &String| said.contains("two links between 0 and 1");
-        assert_eq!(said.as_ref().is_err_and(two), flagged, "{second}: {said:?}");
-        assert_eq!(said.is_err(), flagged, "{second}: {said:?}");
+        assert_eq!(
+            said.as_ref().is_err_and(two),
+            flagged,
+            "{on_the_same}: {said:?}"
+        );
+        assert_eq!(said.is_err(), flagged, "{on_the_same}: {said:?}");
         at(seed, sim.run_for(1_000))?;
-        assert_eq!(sim.links_between(0, 1).len(), left, "{second}");
+        assert_eq!(sim.links_between(0, 1).len(), left, "{on_the_same}");
         at(seed, sim.check_links_maximal())?;
     }
     Ok(())

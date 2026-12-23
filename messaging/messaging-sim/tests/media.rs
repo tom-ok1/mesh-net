@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 
 use messaging_proto::{CandidateSource, CandidateState, DialFailure};
-use messaging_sim::{Config, Event, MediumKind, Network, Path, PeeringConfig, Sim, Time};
+use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Sim, Time};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -13,17 +13,21 @@ const HELLO_MS: u64 = 1_000;
 /// How long a dial that no one answers takes to fail.
 const DIAL_FAILS_AFTER_MS: u64 = 18_000;
 
-fn sim(seed: u64, n: usize, networks: &[Network]) -> TestResult<Sim> {
-    let peering = PeeringConfig::default();
-    Sim::with_fleet(seed, n, Config::default(), peering, networks)
+fn sim(seed: u64, n: usize, media: &[MediumKind]) -> TestResult<Sim> {
+    let mut sim = Sim::with_peering(seed, n, Config::default(), PeeringConfig::default())?;
+    for kind in media {
+        sim.add_medium(*kind);
+    }
+    Ok(sim)
 }
 
-/// `n` nodes attached to one network of `kind`, seeded by node 0 where nothing else
+/// `n` nodes attached to one medium of `kind`, seeded by node 0 where nothing else
 /// makes them meet.
 fn on_one(seed: u64, n: usize, kind: MediumKind, path: Option<Path>) -> TestResult<Sim> {
-    let seeds = (kind == MediumKind::Routed).then_some(0);
-    let network = Network::new("only", 10, kind)?.seeded_by(seeds);
-    let mut sim = sim(seed, n, &[network])?;
+    let mut sim = sim(seed, n, &[kind])?;
+    if kind == MediumKind::Routed {
+        sim.add_seed(0, 0);
+    }
     if let Some(path) = path {
         sim.set_path(0, path);
     }
@@ -46,16 +50,12 @@ fn has_link(sim: &Sim, node: usize) -> bool {
         .is_some_and(|core| !core.links(sim.now()).is_empty())
 }
 
-/// Every announcement and every route a node has comes from a network, so two nodes on
-/// two networks of one fleet, each with the other's configured, never meet.
+/// Every announcement and every route a node has comes from a medium it is attached to, so
+/// two nodes on two of them never meet.
 #[test]
 fn nodes_on_different_networks_never_meet_and_a_routed_one_needs_an_address() -> TestResult {
     for seed in 0..5 {
-        let networks = [
-            Network::new("lan-a", 10, MediumKind::Switched)?,
-            Network::new("lan-b", 10, MediumKind::Switched)?,
-        ];
-        let mut apart = sim(seed, 2, &networks)?;
+        let mut apart = sim(seed, 2, &[MediumKind::Switched; 2])?;
         apart.attach(0, 0);
         apart.attach(1, 1);
         apart.run_for(30_000)?;
@@ -66,8 +66,10 @@ fn nodes_on_different_networks_never_meet_and_a_routed_one_needs_an_address() ->
             (MediumKind::Routed, vec![], 0),
             (MediumKind::Routed, vec![1], 1),
         ] {
-            let network = Network::new("net", 10, kind)?.seeded_by(seeds.clone());
-            let mut sim = sim(seed, 2, &[network])?;
+            let mut sim = sim(seed, 2, &[kind])?;
+            for node in &seeds {
+                sim.add_seed(*node, 0);
+            }
             sim.attach(0, 0);
             sim.attach(1, 0);
             sim.run_for(30_000)?;
@@ -84,26 +86,30 @@ fn nodes_on_different_networks_never_meet_and_a_routed_one_needs_an_address() ->
     Ok(())
 }
 
-/// Two networks give the same private address to different nodes. The seed of `wan-a`
-/// is the address of node 0 there and of node 2 on `wan-b`: node 1, on both, reaches
-/// node 0 by it and never node 2.
+/// Two networks give the same private address to different nodes. The seed is the address
+/// of node 0 on the first and of node 2 on the second. Node 1, on both, dials it from each:
+/// each dial reaches the node that has the address there and links to that one, on that
+/// network alone, and nobody reaches a node of the other network.
 #[test]
 fn one_address_on_two_networks_is_two_nodes() -> TestResult {
     for seed in 0..5 {
-        let networks = [
-            Network::new("wan-a", 10, MediumKind::Routed)?.seeded_by([0]),
-            Network::new("wan-b", 10, MediumKind::Routed)?,
-        ];
-        let mut sim = sim(seed, 3, &networks)?;
+        let mut sim = sim(seed, 3, &[MediumKind::Routed; 2])?;
+        sim.add_seed(0, 0);
         assert_eq!(sim.address(0, 0), sim.address(2, 1));
         assert_ne!(sim.address(0, 0), sim.address(0, 1));
         for (node, medium) in [(0, 0), (1, 0), (1, 1), (2, 1)] {
             sim.attach(node, medium);
         }
         sim.run_for(30_000)?;
-        assert_eq!(sim.links_between(0, 1).len(), 1, "seed {seed}");
-        assert_eq!(sim.dial_attempts(1, 2), 0, "seed {seed}");
-        assert!(sim.linked_peers(2).is_empty(), "seed {seed}");
+        let media = |a: usize, b: usize| -> Vec<usize> {
+            let links = sim.links_between(a, b);
+            links.iter().map(|(_, medium)| *medium).collect()
+        };
+        assert_eq!(media(0, 1), [0], "seed {seed}");
+        assert_eq!(media(1, 2), [1], "seed {seed}");
+        assert_eq!(media(0, 2), [0; 0], "seed {seed}");
+        let between_the_others = sim.dial_attempts(0, 2) + sim.dial_attempts(2, 0);
+        assert_eq!(between_the_others, 0, "seed {seed}");
     }
     Ok(())
 }
@@ -317,9 +323,9 @@ fn seed_of(sim: &Sim, node: usize) -> TestResult<CandidateState> {
 #[test]
 fn a_dial_takes_the_crossings_of_a_handshake_and_a_dial_into_silence_18_s() -> TestResult {
     let far = Path::new(300, 0, 0)?;
-    let network = Network::new("only", 10, MediumKind::Routed)?.seeded_by([0]);
     let start = |silent: bool| -> TestResult<Sim> {
-        let mut sim = sim(6, 2, std::slice::from_ref(&network))?;
+        let mut sim = sim(6, 2, &[MediumKind::Routed])?;
+        sim.add_seed(0, 0);
         sim.set_path(0, far);
         sim.attach(0, 0);
         sim.run_for(10)?;
