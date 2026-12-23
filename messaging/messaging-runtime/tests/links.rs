@@ -286,6 +286,31 @@ async fn a_static_dial_refused_as_untrusted_waits_the_longest_backoff_and_one_th
     Ok(())
 }
 
+/// The runtime tells its core whom a dial reached that the acceptor closed: node 1 closes
+/// each link node 0 dials, since the two have the one it dialed itself. Node 0 dials its
+/// static address no more.
+#[tokio::test(start_paused = true)]
+async fn a_static_address_whose_node_is_linked_and_closes_the_dial_is_not_dialed_again()
+-> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1), (1, 0)])?;
+    net.lock().map_err(|_| "poisoned")?.closed.insert((0, 1));
+    assert!(
+        running
+            .advance_until(0, 10_000, |s| s.adjacent.contains(&ids[1]))
+            .await?
+    );
+    running.advance(5_000).await?;
+    let before = attempts(&net, 0, 1)?;
+    running.advance(60_000).await?;
+    assert_eq!(attempts(&net, 0, 1)?, before, "dialed again while linked");
+    Ok(())
+}
+
 /// F: two static addresses that reach one peer on one network leave one link to it, the
 /// newer, whether or not the transport names an attachment.
 #[tokio::test(start_paused = true)]

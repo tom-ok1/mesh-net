@@ -117,6 +117,29 @@ impl Connections {
         }
     }
 
+    pub(super) fn seed_closed(
+        &mut self,
+        now: Time,
+        id: StaticId,
+        peer: NodeId,
+        surroundings: &Surroundings<'_>,
+    ) {
+        let target = DialTarget::Static(id);
+        self.in_flight.remove(&target);
+        let Some(seed) = self.seeds.get_mut(&id) else {
+            return;
+        };
+        seed.reached = Some(peer);
+        let network = seed.network;
+        self.rerouted(surroundings);
+        if let Some(link) = self.link_to(surroundings.links, PeerOn { peer, network }) {
+            self.serves.entry(link).or_default().insert(target);
+            self.reset(target, now);
+        } else {
+            self.back_off(now, target, None);
+        }
+    }
+
     fn network_of(&self, target: DialTarget) -> Option<NetworkName> {
         match target {
             DialTarget::Static(id) => self.seeds.get(&id).map(|seed| seed.network),
@@ -125,7 +148,13 @@ impl Connections {
     }
 
     pub(super) fn is_linked(&self, links: &Links, peer: PeerOn) -> bool {
-        self.linked(links).any(|(_, link)| link.peer_on() == peer)
+        self.link_to(links, peer).is_some()
+    }
+
+    fn link_to(&self, links: &Links, peer: PeerOn) -> Option<LinkId> {
+        self.linked(links)
+            .find(|(_, link)| link.peer_on() == peer)
+            .map(|(id, _)| id)
     }
 
     pub(super) fn links_on(&self, links: &Links, attachment: AttachmentId) -> Vec<LinkId> {

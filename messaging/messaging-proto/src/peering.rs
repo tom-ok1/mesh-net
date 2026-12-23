@@ -308,6 +308,17 @@ impl Peering {
         self.dial_due(now, surroundings.links);
     }
 
+    pub(crate) fn seed_closed(
+        &mut self,
+        now: Time,
+        id: StaticId,
+        peer: NodeId,
+        surroundings: &Surroundings<'_>,
+    ) {
+        self.connections.seed_closed(now, id, peer, surroundings);
+        self.dial_due(now, surroundings.links);
+    }
+
     pub(crate) fn reached_itself(&mut self, now: Time, id: StaticId) {
         self.connections.reached_itself(now, id);
     }

@@ -12,7 +12,7 @@ mod networks;
 
 use std::collections::BTreeMap;
 
-use messaging_identity::{Membership, NodeKey};
+use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, Dial, DialFailure,
     DialTarget, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, NetworkName, PeerOn,
@@ -223,6 +223,11 @@ impl PeeringSide {
     /// The dial of `target` reached a key the link layer did not trust.
     fn dial_untrusted(&mut self, now: Time, target: DialTarget) {
         self.core.dial_failed(now, target, DialFailure::Untrusted);
+    }
+
+    /// The dial of `target` reached `by`, which closed it before it was a link.
+    fn dial_closed(&mut self, now: Time, target: DialTarget, by: u8) {
+        self.core.dial_closed(now, target, &public_key([by; 32]));
     }
 
     fn handle_timeout(&mut self, now: Time) {

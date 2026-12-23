@@ -82,6 +82,11 @@ enum Datagram {
         target: DialTarget,
         why: DialFailure,
     },
+    DialClosed {
+        from: usize,
+        target: DialTarget,
+        by: usize,
+    },
     Closed {
         to: usize,
         link: WireId,
@@ -100,7 +105,9 @@ impl Datagram {
         match self {
             Self::Announce { to, .. } | Self::Closed { to, .. } => *to == node,
             Self::Dial(dialing) | Self::Answer { dialing, .. } => dialing.from == node,
-            Self::OwnAnswer { from, .. } | Self::DialFailed { from, .. } => *from == node,
+            Self::OwnAnswer { from, .. }
+            | Self::DialFailed { from, .. }
+            | Self::DialClosed { from, .. } => *from == node,
             Self::Held(frame) => frame.to == node,
             Self::Free(uplink) => uplink.from() == node,
             Self::Accept { .. } | Self::Expire { .. } => false,
@@ -1194,6 +1201,16 @@ impl Sim {
         self.drain(from);
     }
 
+    fn dial_closed(&mut self, from: usize, target: DialTarget, by: usize) {
+        let now = self.now;
+        if let Some(key) = self.key_of(by)
+            && let Some(core) = self.core_mut(from)
+        {
+            core.dial_closed(now, target, &key);
+        }
+        self.drain(from);
+    }
+
     fn deliver_datagram(&mut self) {
         let Some((_, datagram)) = self.datagrams.pop_first() else {
             return;
@@ -1218,6 +1235,7 @@ impl Sim {
                 target,
             } => self.own_answer(from, medium, target),
             Datagram::DialFailed { from, target, why } => self.dial_failed(from, target, why),
+            Datagram::DialClosed { from, target, by } => self.dial_closed(from, target, by),
             Datagram::Closed { to, link, local } => self.closed_by_peer(to, link, local),
             Datagram::Expire { link, epoch } => {
                 if self.links.get(&link).is_some_and(|l| l.epoch == epoch) {

@@ -314,6 +314,10 @@ fn handshake_error(error: quinn::ConnectionError) -> LinkError {
     }
 }
 
+fn is_final(error: &LinkError) -> bool {
+    error.kind() == LinkErrorKind::Untrusted || error.reached().is_some()
+}
+
 fn authenticated_peer(connection: &Connection) -> Result<PeerKey, LinkError> {
     connection
         .peer_identity()
@@ -381,7 +385,7 @@ impl QuinnTransport {
         for route in self.endpoints.routes(addr) {
             match self.reach(&route, crypto).await {
                 Ok(link) => return Ok(link),
-                Err(error) if error.kind() == LinkErrorKind::Untrusted => return Err(error),
+                Err(error) if is_final(&error) => return Err(error),
                 Err(error) => failed = error,
             }
         }
@@ -405,9 +409,7 @@ impl QuinnTransport {
             };
             match finished {
                 Ok(Some(Ok(link))) => return Ok(link),
-                Ok(Some(Err(error)))
-                    if error.kind() == LinkErrorKind::Untrusted || dials.is_empty() =>
-                {
+                Ok(Some(Err(error))) if is_final(&error) || dials.is_empty() => {
                     return Err(error);
                 }
                 Ok(Some(Err(_))) => {}
@@ -436,7 +438,9 @@ impl QuinnTransport {
             .await
             .map_err(handshake_error)?;
         let peer = authenticated_peer(&connection)?;
-        let streams = while_quinn_keeps(&connection, take_stream(&connection)).await?;
+        let streams = while_quinn_keeps(&connection, take_stream(&connection))
+            .await
+            .map_err(|error| error.reaching(peer))?;
         Ok(link(&route.from, peer, connection, streams, gate))
     }
 }

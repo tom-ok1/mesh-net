@@ -244,6 +244,25 @@ impl Core {
         self.settle(now);
     }
 
+    pub fn dial_closed(&mut self, now: Time, target: DialTarget, key: &[u8; 32]) {
+        let me = self.node.node_id();
+        match (target, self.node.membership().node_of(key)) {
+            (DialTarget::Static(id), Some(peer)) if peer == me => {
+                self.peering.reached_itself(now, id);
+            }
+            (DialTarget::Static(id), Some(peer)) => {
+                self.peering
+                    .seed_closed(now, id, peer, &self.node.surroundings());
+            }
+            (_, peer) => {
+                let why = peer.map_or(DialFailure::Untrusted, |_| DialFailure::Unreachable);
+                self.peering
+                    .dial_failed(now, target, why, self.node.links());
+            }
+        }
+        self.settle(now);
+    }
+
     pub fn handle_timeout(&mut self, now: Time) {
         self.node.handle_timeout(now);
         if self.peering.review_due(now) {

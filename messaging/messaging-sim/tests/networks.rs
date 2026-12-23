@@ -944,6 +944,42 @@ fn a_loss_is_stated_before_messages_go_round_unless_it_is_the_second_in_a_hold_d
     Ok(())
 }
 
+/// Two nodes with the same two seeds on a routed network, and the one with the higher id
+/// `head_start_ms` before the other. Both dial the other as a seed, and the lower id closes
+/// the link the higher dialed before the dial is through there. The higher has its answer:
+/// it dials that seed no more while the two are linked.
+#[test]
+fn a_seed_whose_node_is_linked_already_is_not_dialed_again() -> TestResult {
+    let mut again = Vec::new();
+    for topology in [Topology::Adaptive, Topology::Fixed] {
+        for head_start_ms in [0, 100, 5_000, 30_000] {
+            for seed in 0..10 {
+                let wan = Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1]);
+                let peering = PeeringConfig {
+                    topology,
+                    ..PeeringConfig::default()
+                };
+                let mut sim = Sim::with_fleet(seed, 2, Config::default(), peering, &[wan])?;
+                sim.set_path(0, Path::new(40, 5, 0)?);
+                let higher = usize::from(sim.id(0) < sim.id(1));
+                sim.attach(higher, 0);
+                sim.run_for(head_start_ms)?;
+                sim.attach(1 - higher, 0);
+                sim.run_for(60_000)?;
+                assert_eq!(sim.links_between(0, 1).len(), 1);
+                let before = sim.dial_attempts(0, 1);
+                sim.run_for(300_000)?;
+                let dials = sim.dial_attempts(0, 1) - before;
+                if dials > 0 {
+                    again.push((topology, head_start_ms, seed, dials));
+                }
+            }
+        }
+    }
+    assert_eq!(again, [], "dials in five minutes at rest");
+    Ok(())
+}
+
 /// Eleven nodes at rest on a routed network, `latency_ms` one way, and a twelfth that
 /// joins: the links that become redundant are released while every node sends to
 /// another every 50 ms for a minute. Gives the links released and what was lost.

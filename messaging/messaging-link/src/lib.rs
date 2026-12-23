@@ -34,6 +34,7 @@ impl fmt::Debug for PeerKey {
 pub struct LinkError {
     kind: LinkErrorKind,
     source: Option<Box<dyn Error + Send + Sync>>,
+    reached: Option<PeerKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,11 @@ pub enum LinkErrorKind {
 impl LinkError {
     #[must_use]
     pub fn new(kind: LinkErrorKind) -> Self {
-        Self { kind, source: None }
+        Self {
+            kind,
+            source: None,
+            reached: None,
+        }
     }
 
     #[must_use]
@@ -59,12 +64,26 @@ impl LinkError {
         Self {
             kind,
             source: Some(source.into()),
+            reached: None,
+        }
+    }
+
+    #[must_use]
+    pub fn reaching(self, peer: PeerKey) -> Self {
+        Self {
+            reached: Some(peer),
+            ..self
         }
     }
 
     #[must_use]
     pub fn kind(&self) -> LinkErrorKind {
         self.kind
+    }
+
+    #[must_use]
+    pub fn reached(&self) -> Option<PeerKey> {
+        self.reached
     }
 }
 

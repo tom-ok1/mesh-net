@@ -626,6 +626,65 @@ fn a_seed_is_not_held_by_a_path_that_starts_on_another_network() -> TestResult {
     Ok(())
 }
 
+/// The lower id dialed the link the two have, so it closes each link the higher id dials
+/// at the seed, before that is one here. The seed then is the node it reached, and is not
+/// dialed again until the link the two have ends.
+#[test]
+fn a_seed_whose_node_closes_the_dial_is_held_while_the_two_are_linked() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        let config = PeeringConfig { topology, ..CONFIG };
+        let mut d = peering_side_with(high, &[1, 2], config)?;
+        let accepted = LinkKind::Accepted;
+        assert!(d.link_up(Time::ZERO, link(1), id(low), Some(ATTACHMENT), accepted));
+        d.link_adjacent(Time::ZERO, link(1));
+        let seed = d.add_static(Time::ZERO);
+        assert_eq!(static_dials(&drain(&mut d)), [seed]);
+        d.dial_closed(at(100), DialTarget::Static(seed), low);
+        let state = Some((CandidateState::Linked, false));
+        assert_eq!(seed_state(&d, at(100)), state);
+        let held = run(&mut d, at(100), at(120_000), 100);
+        assert_eq!(static_dials(&held), [], "{topology:?}");
+        d.link_down(at(120_000), link(1));
+        assert_eq!(static_dials(&drain(&mut d)), [seed], "{topology:?}");
+    }
+    Ok(())
+}
+
+/// The node at the seed has no room and the two have no link: the seed is dialed again
+/// after the backoff of a link that ended at once, and shows whom it reached.
+#[test]
+fn a_seed_whose_node_closes_the_dial_and_has_no_link_here_backs_off() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    let seed = d.add_static(Time::ZERO);
+    let target = DialTarget::Static(seed);
+    let mut dials = 0;
+    for ms in (0..60_000).step_by(50) {
+        d.handle_timeout(at(ms));
+        for _ in static_dials(&drain(&mut d)) {
+            dials += 1;
+            d.dial_closed(at(ms), target, 2);
+        }
+    }
+    let of_the_seed = d.core.peering(at(60_000));
+    assert_eq!(of_the_seed.first().and_then(|seed| seed.peer), Some(id(2)));
+    let longest = CONFIG.backoff_max_ms;
+    let fewest = 60_000 / longest;
+    assert!((fewest..=2 * fewest + 4).contains(&dials), "{dials} dials");
+    Ok(())
+}
+
+#[test]
+fn a_seed_that_is_the_node_itself_is_known_from_a_dial_that_was_closed_too() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    let seed = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    d.dial_closed(at(10), DialTarget::Static(seed), 1);
+    let held = run(&mut d, at(10), at(60_000), 100);
+    assert_eq!(static_dials(&held), []);
+    Ok(())
+}
+
 /// Every node has the same list of seeds, so one of them is the node itself: its dial
 /// brings up both ends of a link at one core.
 #[test]

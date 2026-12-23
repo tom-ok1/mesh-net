@@ -1,8 +1,8 @@
 //! The in-memory transport the runtimes of these tests run over, and the nodes of a
 //! test mesh on it. A link is a pair of channels; [`Net`] holds what a test reaches
 //! into: it cuts the links between two nodes, stalls, fails or holds the sends of the
-//! links a node dialed, puts two nodes out of range or has their dial refused as
-//! untrusted, and reads what each lane of a dialed link began to send.
+//! links a node dialed, puts two nodes out of range, has their dial refused as untrusted
+//! or closed by the acceptor, and reads what each lane of a dialed link began to send.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -137,6 +137,9 @@ pub struct Net {
     /// The pairs whose dial the link layer refuses as untrusted, as TLS refuses a key
     /// no member record holds.
     pub untrusted: BTreeSet<(usize, usize)>,
+    /// The dials, by dialer and address, that the acceptor closes once the dialer knows
+    /// who it is and before it has a link.
+    pub closed: BTreeSet<(usize, usize)>,
     /// How often each node dialed each address, failed dials included.
     pub attempts: BTreeMap<(usize, usize), u64>,
     /// The attachment both ends of every new link are on, if any.
@@ -217,6 +220,9 @@ impl Transport for MemTransport {
         }
         if net.untrusted.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Untrusted));
+        }
+        if net.closed.contains(&(self.me, *addr)) {
+            return Err(LinkError::new(LinkErrorKind::Transport).reaching(peer));
         }
         let attachment = net.attachment.map(AttachmentId::from_raw);
         let network = net.network;
