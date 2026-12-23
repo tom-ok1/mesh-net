@@ -148,7 +148,7 @@ impl Connections {
         let on = own
             .attachment
             .and_then(|attachment| self.attachments.get(&attachment).copied())
-            .unwrap_or_default();
+            .unwrap_or(own.preference);
         let wanted = own.preference.max(on);
         own.dialed_a_peer()
             && own.peer < self.me

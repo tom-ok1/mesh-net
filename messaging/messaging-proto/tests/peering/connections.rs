@@ -1733,3 +1733,35 @@ fn of_two_links_dialed_at_once_on_two_attachments_the_higher_id_closes_its_own()
     }
     Ok(())
 }
+
+/// An attachment that went down is not dialed, so it is no reason for the higher id to
+/// keep the link it dialed there, also when every preference is below the default.
+#[test]
+fn a_link_dialed_at_once_on_an_attachment_that_went_down_is_closed_too() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let below = Preference::from_raw(-5);
+    let peer = id(low);
+    let mut d = two_attachments(high, &[1, 2], config, below)?;
+    for (link, on, kind) in [
+        (
+            link(1),
+            ATTACHMENT,
+            LinkKind::Dialed(DialTarget::Peer(peer)),
+        ),
+        (link(2), ATTACHMENT2, LinkKind::Accepted),
+    ] {
+        assert!(d.link_up_with(Time::ZERO, link, peer, Some(on), below, kind));
+        d.link_adjacent(Time::ZERO, link);
+    }
+    d.attachment_down(Time::ZERO, ATTACHMENT);
+    let outputs = run(&mut d, Time::ZERO, Time::from_millis(1_000), 10);
+    assert!(
+        outputs.contains(&PeeringOutput::Close { link: link(1) }),
+        "{outputs:?}"
+    );
+    Ok(())
+}
