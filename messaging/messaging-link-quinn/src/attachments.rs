@@ -12,14 +12,14 @@ use messaging_link::{
 use tokio::sync::{Notify, watch};
 
 use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
-use crate::endpoints::{Endpoints, Over, QuicAddr};
+use crate::endpoints::{EVERY_INTERFACE, Endpoints, Over, QuicAddr};
 use crate::interfaces::{Attachment, attach, attach_any};
 use crate::networks::{AnyBeacon, Attached, Coverage, Discovery};
 use crate::problems::{About, Duty, Problem, Problems, Reported, said_as_one};
 use crate::{SetupError, TARGET};
 
-const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
 const UNREADABLE: u8 = 0;
+const SCOPED: u8 = 1;
 const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
@@ -438,7 +438,7 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     let mut readable = Vec::new();
     for bytes in addrs {
         match beacon.addr(id, bytes) {
-            Some(addr) => readable.push(encode_addr(addr)),
+            Some(addr) => readable.push(encode_found(id, addr)),
             None => unreadable.push([&[UNREADABLE], bytes.as_slice()].concat()),
         }
     }
@@ -450,13 +450,34 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     }
 }
 
+fn encode_found(id: AttachmentId, addr: SocketAddr) -> Vec<u8> {
+    let encoded = encode_addr(addr);
+    match addr {
+        SocketAddr::V6(v6) if id == EVERY_INTERFACE && v6.scope_id() != 0 => {
+            let scope = v6.scope_id().to_be_bytes();
+            [&[SCOPED][..], &scope, &encoded].concat()
+        }
+        _ => encoded,
+    }
+}
+
+fn decode_scoped(bytes: &[u8]) -> Option<SocketAddr> {
+    let (scope, addr) = bytes.strip_prefix(&[SCOPED])?.split_first_chunk::<4>()?;
+    let mut addr = decode_addr(addr)?;
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_scope_id(u32::from_be_bytes(*scope));
+    }
+    Some(addr)
+}
+
 impl Beacon for Attachments {
     type Addr = QuicAddr;
 
     fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<QuicAddr> {
+        let scoped = || decode_scoped(bytes).filter(|_| attachment == EVERY_INTERFACE);
         Some(QuicAddr {
             over: Over::Attachment(attachment),
-            addr: decode_addr(bytes)?,
+            addr: decode_addr(bytes).or_else(scoped)?,
         })
     }
 

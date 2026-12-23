@@ -836,6 +836,30 @@ async fn an_address_its_own_beacon_cannot_read_is_dialed_nowhere() -> TestResult
     Ok(())
 }
 
+/// A link-local address says nothing without its interface. With a list of networks that
+/// is the one the beacon was made for; without a list only the address says which.
+#[tokio::test]
+async fn a_link_local_address_keeps_the_interface_it_was_found_on() -> TestResult {
+    let at = vec![b"[fe80::1%7]:7300".to_vec(), b"[fe80::1]:7300".to_vec()];
+    let every_interface = AttachmentId::from_raw(0);
+    let unlisted = found_at(Coverage::AnyInterface, at.clone()).await?;
+    let read = |over, addr: &str| -> TestResult<Option<QuicAddr>> {
+        let (over, addr) = (Over::Attachment(over), addr.parse()?);
+        Ok(Some(QuicAddr { over, addr }))
+    };
+    let expected = [
+        read(every_interface, "[fe80::1%7]:7300")?,
+        read(every_interface, "[fe80::1]:7300")?,
+    ];
+    assert_eq!(unlisted, expected);
+    let (listed, _) = networks(Discovery::None, Discovery::None)?;
+    let only_radio = listed.into_iter().take(1).collect();
+    let expected = read(WLAN, "[fe80::1]:7300")?;
+    let listed = found_at(Coverage::Networks(only_radio), at).await?;
+    assert_eq!(listed, [expected, expected]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_beacon_is_gone_with_its_interface_and_made_again_when_the_address_changes() -> TestResult
 {

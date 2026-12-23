@@ -13,6 +13,8 @@ use crate::Links;
 use crate::interfaces::{self, Attachment, Interface, InterfaceAddress};
 use crate::problems::{About, Problem};
 
+pub(crate) const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
+
 const NOT_ALLOWED: &str =
     "; to bind a socket to an interface Linux needs 5.7 or later, or the capability CAP_NET_RAW";
 
@@ -317,8 +319,8 @@ impl Endpoints {
         let QuicAddr { over, addr } = *addr;
         if let Some(endpoint) = &self.only {
             let to = match over {
+                Over::Attachment(EVERY_INTERFACE) | Over::Network(NetworkName::DEFAULT) => addr,
                 Over::Attachment(id) => scoped(addr, id.as_raw()),
-                Over::Network(NetworkName::DEFAULT) => addr,
                 Over::Network(_) => return Vec::new(),
             };
             return vec![Route {

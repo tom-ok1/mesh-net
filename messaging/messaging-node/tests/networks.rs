@@ -16,8 +16,8 @@ use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
     Attached, Attachment, AttachmentId, BeaconEvent, Cost, DEFAULT_BEACON_PORT, Discovery, Host,
     Interface, InterfaceAddress, LinkBeacon, LinkError, LinkErrorKind, ListedNetwork, MeshConfig,
-    NetworkName, Networks, NodeId, QuicConfig, Seed, addresses, discovered, link_local, no_beacon,
-    start,
+    NetworkName, Networks, NodeId, QuicConfig, Seed, ThisHost, addresses, discovered, link_local,
+    no_beacon, start,
 };
 use model_testkit::running::Running;
 
@@ -278,6 +278,42 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
         running.advance(100).await?;
     }
     Err(format!("linked {links:?}").into())
+}
+
+/// The beacon says on which interface, by its number, since the node has no list of
+/// networks to say it. Both nodes are on one host, so its loopback interface will do.
+#[tokio::test]
+#[ignore = "needs a loopback interface with fe80::1: cargo xtask link-local, or lo0 of macOS"]
+async fn a_peer_found_at_a_link_local_address_is_linked_without_a_list_of_networks() -> TestResult {
+    let held = ThisHost.interfaces()?;
+    let loopback = held.iter().find(|on| on.loopback).ok_or("no loopback")?;
+    for (host, linked) in [
+        (format!("fe80::1%{}", loopback.index), true),
+        ("fe80::1".to_owned(), false),
+    ] {
+        let mut running = Running::default();
+        let there = start(
+            &config(1),
+            QuicConfig::new("[::]:0".parse()?),
+            Vec::new(),
+            no_beacon,
+        )?;
+        let at = format!("[{host}]:{}", there.bound.local_addr.port());
+        running.start(there.node);
+        let finds = Discovery::custom(move |_: &Attached| {
+            Ok::<_, &str>(Told(Mutex::new(Some(BeaconEvent::PeerFound {
+                attachment: AttachmentId::from_raw(99),
+                peer: NodeId::from_raw(2),
+                addrs: vec![at.clone().into_bytes()],
+            }))))
+        });
+        let quic = QuicConfig::new("[::]:0".parse()?);
+        let here = start(&config(0), quic, Vec::new(), discovered(|_| finds.clone()))?;
+        running.start(here.node);
+        running.advance(5_000).await?;
+        assert_eq!(!on(&running, 0).is_empty(), linked, "{host}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
