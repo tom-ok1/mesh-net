@@ -308,16 +308,16 @@ impl Connections {
         };
         let (old, rival) = rivals().find(|(_, link)| !link.gives_way())?;
         let is_third = rivals().count() > 1;
-        Some(
-            if is_third || rival.dialed_by(self.me) < new.dialed_by(self.me) {
-                PeeringOutput::Close {
-                    link: id,
-                    reason: CloseReason::Replaced,
-                }
-            } else {
-                PeeringOutput::GiveWay { link: old }
-            },
-        )
+        let of_old = rival.dialed_by(self.me);
+        let of_new = new.dialed_by(self.me);
+        Some(if of_old < of_new || (is_third && of_old == of_new) {
+            PeeringOutput::Close {
+                link: id,
+                reason: CloseReason::Replaced,
+            }
+        } else {
+            PeeringOutput::GiveWay { link: old }
+        })
     }
 
     #[must_use]

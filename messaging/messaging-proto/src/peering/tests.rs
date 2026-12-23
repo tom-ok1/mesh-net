@@ -973,21 +973,27 @@ fn rivals_are_told_at_the_first_hello_by_both_ends_and_the_run() -> TestResult {
         link: LinkId::from_raw(link),
     };
     let first = there(1, 1);
-    for (old, new, origin, expected) in [
-        (dialed, ACCEPTED, first, vec![closes(2)]),
-        (ACCEPTED, dialed, first, vec![gives_way(1)]),
-        (ACCEPTED, ACCEPTED, first, vec![gives_way(1)]),
-        (dialed, ACCEPTED, there(2, 1), vec![]),
-        (dialed, ACCEPTED, there(1, 2), vec![]),
+    for (old, new, origin, expected, of_a_third) in [
+        (dialed, ACCEPTED, first, vec![closes(2)], None),
+        (ACCEPTED, dialed, first, vec![gives_way(1)], Some(closes(3))),
+        (
+            ACCEPTED,
+            ACCEPTED,
+            first,
+            vec![gives_way(1)],
+            Some(gives_way(2)),
+        ),
+        (dialed, ACCEPTED, there(2, 1), vec![], None),
+        (dialed, ACCEPTED, there(1, 2), vec![], None),
     ] {
         let mut node = node(&[1, 2], Config::default())?;
         let mut peering = Peering::new(key(1)?, members(&[1, 2])?, CONFIG, 1, 1, Time::ZERO)?;
         assert_eq!(greeted(&mut node, &mut peering, 1, old, first)?, []);
         let decided = greeted(&mut node, &mut peering, 2, new, origin)?;
         assert_eq!(decided, expected, "{old:?}, then {new:?} of {origin:?}");
-        if expected == [gives_way(1)] {
+        if let Some(of_a_third) = of_a_third {
             let third = greeted(&mut node, &mut peering, 3, dialed, first)?;
-            assert_eq!(third, [closes(3)], "a third");
+            assert_eq!(third, [of_a_third], "a third after {old:?} and {new:?}");
         }
     }
     Ok(())
