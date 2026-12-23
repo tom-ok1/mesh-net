@@ -67,6 +67,9 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
             run.seed_file.display()
         )?;
     }
+    if let Some(unheard) = run.unheard() {
+        writeln!(std::io::stderr().lock(), "warning: {unheard}")?;
+    }
     let metrics = match run.metrics {
         Some(address) => format!(", and /metrics on {address}"),
         None => String::new(),

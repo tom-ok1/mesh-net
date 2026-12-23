@@ -435,6 +435,46 @@ async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> Tes
     Ok(())
 }
 
+/// The node listens on 127.0.0.1 and leaves discovery at its default.
+#[tokio::test]
+async fn a_node_that_can_find_no_one_starts_and_check_config_and_the_log_say_so_once() -> TestResult
+{
+    let dir = Scratch::new("unheard")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", "")?;
+    let reason = "no node is found by link-local discovery on default: ";
+    let checked = meshd(&["check-config", "--config", &config]).await?;
+    assert!(checked.status.success(), "{checked:?}");
+    let warning = text(&checked.stderr);
+    assert!(
+        warning.starts_with(&format!("warning: {reason}")) && warning.lines().count() == 1,
+        "{warning}"
+    );
+    assert!(warning.contains("listen on [::]:0"), "{warning}");
+    let mut run = Daemon::run(&["--config", &config], None)?;
+    let (_, before) = run.line_with(&["INFO", "meshd is serving"]).await?;
+    assert_eq!(before.matches(reason).count(), 1, "{before}");
+    assert_eq!(before.matches("WARN").count(), 1, "{before}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_config_and_run_refuse_multicast_asked_for_on_ipv4_alone() -> TestResult {
+    let dir = Scratch::new("unheard-asked")?;
+    dir.admit("a", 7).await?;
+    let radio = "[[network]]\nname = \"radio\"\ninterfaces = [\"wlan0\"]\n";
+    let config = dir.config("a", "", &format!("{radio}discovery = \"link-local\"\n"))?;
+    for command in ["check-config", "run"] {
+        let refused = meshd(&[command, "--config", &config, "--listen", "0.0.0.0:0"]).await?;
+        assert!(!refused.status.success(), "{command}: {refused:?}");
+        let reason = text(&refused.stderr);
+        for needle in [config.as_str(), "on radio", "listen on [::]:0,"] {
+            assert!(reason.contains(needle), "{command}: {needle}: {reason}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts() -> TestResult {
     let dir = Scratch::new("exposed")?;

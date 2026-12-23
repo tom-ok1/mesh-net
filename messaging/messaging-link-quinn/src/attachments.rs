@@ -14,7 +14,7 @@ use tokio::sync::{Notify, watch};
 use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
 use crate::endpoints::{EVERY_INTERFACE, Endpoints, Over, QuicAddr};
 use crate::interfaces::{Attachment, attach, attach_any};
-use crate::networks::{AnyBeacon, Attached, Coverage, Discovery};
+use crate::networks::{AnyBeacon, Attached, Coverage, Discovery, Unheard};
 use crate::problems::{About, Duty, Problem, Problems, Reported, said_as_one};
 use crate::{SetupError, TARGET};
 
@@ -96,7 +96,14 @@ impl Listening {
     ) -> Result<Attachments, SetupError> {
         let endpoints = self.endpoints.upgrade();
         let endpoints = endpoints.ok_or_else(|| SetupError::new("the transport is gone"))?;
-        let discovery = self.coverage.discovered(by);
+        let mut discovery = self.coverage.discovered(by);
+        let listen = endpoints.local_addr().map_err(SetupError::new)?;
+        if let Some(unheard) = Unheard::among(listen, &discovery) {
+            tracing::warn!(target: TARGET, "{unheard}");
+            for network in unheard.networks() {
+                discovery.insert(*network, Discovery::None);
+            }
+        }
         if let (Coverage::AnyInterface, Some(Discovery::LinkLocal { port })) =
             (&self.coverage, discovery.get(&NetworkName::DEFAULT))
         {

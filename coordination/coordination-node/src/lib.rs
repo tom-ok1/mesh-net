@@ -22,7 +22,7 @@ pub use messaging_node::{
     AddressRange, Attached, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError,
     InterfacePattern, Issuer, ListedNetwork, MemberRecord, MeshConfig, MeshId, Networks,
     NetworksError, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
-    Seed, StartError as MessagingStartError, Topology, public_key,
+    Seed, StartError as MessagingStartError, Topology, Unheard, public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{

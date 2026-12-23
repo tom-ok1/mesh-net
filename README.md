@@ -124,10 +124,15 @@ only on the radio is served by the other networks of a node that is on both.
 Every interface on a network gets a QUIC socket of its own, bound to the interface, so
 that what is sent for a network leaves by it whatever the routing table prefers. On Linux
 that needs 5.7 or later (or CAP_NET_RAW); `run` says so when it is refused. `listen` must
-then be `[::]:<port>` or `0.0.0.0:<port>`. An interface on two networks is an error that
-names both. `check-config` refuses a list that cannot work on any machine: a name, a
-pattern or an address twice, or a range, a cost or a seed that is none. With no
-`[[network]]`, every interface but loopback is on one network, `default`.
+then be `[::]:<port>`, which takes IPv4 as well, or `0.0.0.0:<port>` on a machine without
+IPv6. Link-local multicast needs IPv6, so on the latter it finds no one: give each network
+`discovery = "none"` and seeds. `run` and `check-config` refuse a network that asks for
+`discovery = "link-local"` there, and warn of one that leaves `discovery` out.
+
+An interface on two networks is an error that names both. `check-config` refuses a list
+that cannot work on any machine: a name, a pattern or an address twice, or a range, a cost
+or a seed that is none. With no `[[network]]`, every interface but loopback is on one
+network, `default`.
 
 A Rust application gives the same list as `QuicConfig::networks`, and passes `start` the
 seeds and how each network is discovered. It may discover a network its own way:

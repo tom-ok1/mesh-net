@@ -15,7 +15,7 @@ pub use interfaces::{
     InterfacePattern, InterfacePatternError, Matched, attach,
 };
 pub use networks::{
-    Attached, Coverage, Discovery, MakeBeacon, Network, NetworksError, validate_networks,
+    Attached, Coverage, Discovery, MakeBeacon, Network, NetworksError, Unheard, validate_networks,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

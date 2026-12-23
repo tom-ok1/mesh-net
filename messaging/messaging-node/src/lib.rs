@@ -22,7 +22,7 @@ pub use messaging_link::{
 pub use messaging_link_quinn::{
     AddressRange, AddressRangeError, Attached, Attachment, DEFAULT_PORT as DEFAULT_BEACON_PORT,
     DEFAULT_SEND_WINDOW, Discovery, Host, Interface, InterfaceAddress, InterfacePattern,
-    InterfacePatternError, Over, ThisHost, addresses,
+    InterfacePatternError, Over, ThisHost, Unheard, addresses,
 };
 pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
@@ -116,6 +116,11 @@ impl QuicConfig {
 
     pub fn validate(&self, dial: &[Seed]) -> Result<(), NetworksError> {
         self.networks.validate(self.listen, dial)
+    }
+
+    #[must_use]
+    pub fn unheard(&self, by: impl Fn(NetworkName) -> Discovery) -> Option<Unheard> {
+        Unheard::on(&self.networks.clone().coverage(), self.listen, by)
     }
 }
 

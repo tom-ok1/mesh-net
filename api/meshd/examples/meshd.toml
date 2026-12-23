@@ -15,7 +15,8 @@
 # meshd runs as should be able to read. `meshd keygen --out <file>` makes one and
 # prints its public key; `meshd public-key --seed-file <file>` prints it again.
 seed_file = "/var/lib/meshd/seed"
-# The QUIC address other nodes link to. [::] takes IPv4 as well.
+# The QUIC address other nodes link to. [::] takes IPv4 as well; on an IPv4 address the
+# node finds no one by link-local multicast.
 listen = "[::]:7300"
 # The Unix domain socket applications call the node on, for its entities and
 # tasks (mesh.v1.Mesh in mesh.proto). It must not exist when meshd starts;
@@ -68,10 +69,11 @@ members_files = []
 # the node has no path to them on the network. This node may be among them.
 # cost: 1 to 1000, 10 when left out. A route takes the links whose costs add up to
 # the least, so a high cost keeps a network for when the others do not reach.
-# With networks listed, `listen` is [::] or 0.0.0.0, and each interface on a network
-# gets a socket of its own on that port, bound to the interface: on Linux that needs
-# 5.7 or later. With none listed, every interface but loopback is on one network,
-# "default", found by link-local multicast.
+# With networks listed, `listen` is [::]:<port>, which takes IPv4 as well. A machine
+# without IPv6 may listen on 0.0.0.0:<port>, but link-local discovery finds no one there:
+# write "none" and seeds. Each interface on a network gets a socket of its own on that
+# port, bound to the interface: on Linux that needs 5.7 or later. With none listed, every
+# interface but loopback is on one network, "default", found by link-local multicast.
 
 [admin]
 # The Unix domain socket the operator calls the node on (mesh.admin.v1.Admin in

@@ -144,6 +144,59 @@ impl<B: Beacon<Addr = SocketAddr>> AnyBeacon for B {
     }
 }
 
+pub(crate) fn takes_ipv4_alone(listen: SocketAddr) -> bool {
+    listen.ip().to_canonical().is_ipv4()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unheard {
+    listen: SocketAddr,
+    networks: Vec<NetworkName>,
+}
+
+impl Unheard {
+    #[must_use]
+    pub fn on(
+        coverage: &Coverage,
+        listen: SocketAddr,
+        by: impl Fn(NetworkName) -> Discovery,
+    ) -> Option<Self> {
+        Self::among(listen, &coverage.discovered(by))
+    }
+
+    pub(crate) fn among(
+        listen: SocketAddr,
+        discovery: &BTreeMap<NetworkName, Discovery>,
+    ) -> Option<Self> {
+        let networks: Vec<NetworkName> = discovery
+            .iter()
+            .filter(|(_, how)| matches!(how, Discovery::LinkLocal { .. }))
+            .map(|(network, _)| *network)
+            .collect();
+        (takes_ipv4_alone(listen) && !networks.is_empty()).then_some(Self { listen, networks })
+    }
+
+    #[must_use]
+    pub fn networks(&self) -> &[NetworkName] {
+        &self.networks
+    }
+}
+
+impl fmt::Display for Unheard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.networks.iter().map(NetworkName::as_str).collect();
+        write!(
+            f,
+            "no node is found by link-local discovery on {}: it needs IPv6, and the node listens \
+             on {}, IPv4 alone. Either listen on [::]:{}, which takes IPv4 as well, or turn discovery \
+             off there and give the address of a node",
+            names.join(", "),
+            self.listen,
+            self.listen.port()
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworksError {
     reason: String,
@@ -169,7 +222,7 @@ pub fn validate_networks(networks: &[Network], listen: SocketAddr) -> Result<(),
     if !listen.ip().is_unspecified() {
         return Err(NetworksError::new(format_args!(
             "with a list of networks each interface gets a socket of its own: listen on every \
-             address, [::]:{port} or 0.0.0.0:{port}, not on {listen}",
+             address, [::]:{port}, or 0.0.0.0:{port} for IPv4 alone, not on {listen}",
             port = listen.port()
         )));
     }

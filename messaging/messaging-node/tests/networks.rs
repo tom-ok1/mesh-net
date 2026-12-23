@@ -19,6 +19,7 @@ use messaging_node::{
     NetworkName, Networks, NodeId, QuicConfig, Seed, ThisHost, addresses, discovered, link_local,
     no_beacon, start,
 };
+use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 
 const SEEDS: [[u8; 32]; 3] = [[61; 32], [62; 32], [63; 32]];
@@ -278,6 +279,36 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
         running.advance(100).await?;
     }
     Err(format!("linked {links:?}").into())
+}
+
+/// A node on IPv4 alone has no address that link-local multicast could tell of, and none
+/// to dial what it tells. It starts all the same, since it has its seeds, and says it once
+/// for all its networks.
+#[tokio::test]
+async fn a_node_that_multicast_cannot_help_starts_and_says_so_once() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let networks = vec![network("radio", "wlan0")?, network("wan", "wwan0")?];
+    let mut quic = QuicConfig::new("0.0.0.0:0".parse()?);
+    quic.networks = Networks::Listed(networks);
+    let link = quic.on(TwoInterfaces::default());
+    let beacon = link_local(DEFAULT_BEACON_PORT);
+    let mut running = Running::default();
+    running.start(start(&config(0), link, Vec::new(), beacon)?.node);
+    running.advance(1_000).await?;
+    let seen = capture.seen();
+    let warned: Vec<_> = seen
+        .events
+        .iter()
+        .filter(|on| on.level.as_str() == "WARN")
+        .collect();
+    let [warned] = warned.as_slice() else {
+        return Err(format!("{warned:?}").into());
+    };
+    let said = warned.field("message").ok_or("it says nothing")?;
+    for needle in ["on radio, wan:", "IPv4 alone", "[::]:0"] {
+        assert!(said.contains(needle), "{needle}: {said}");
+    }
+    Ok(())
 }
 
 /// The beacon says on which interface, by its number, since the node has no list of
