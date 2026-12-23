@@ -809,9 +809,7 @@ struct Overhead {
 }
 
 #[derive(Debug)]
-struct AtRest {
-    settled_after_ms: u64,
-    still_after_ms: u64,
+struct Minute {
     links: usize,
     made: u64,
     statements: u64,
@@ -819,52 +817,69 @@ struct AtRest {
 }
 
 /// `nodes` on a LAN, and on a routed network too if they have `interfaces` 2, each sending no
-/// more than `rate` bytes a second there. How long until everyone knows everyone and each
-/// network joins them all, how long until a minute passes without a new link, then what the
-/// minute after that one is.
-fn at_rest(seed: u64, nodes: usize, interfaces: usize, rate: Option<u64>) -> TestResult<AtRest> {
-    let mut sim = Sim::with_peering(seed, nodes, Config::default(), PeeringConfig::default())?;
+/// more than `rate` bytes a second there, run until everyone knows everyone, each network
+/// joins them all and a minute has passed without a new link. Returns those networks too.
+fn at_rest(nodes: usize, interfaces: usize, rate: Option<u64>) -> TestResult<(Sim, Vec<usize>)> {
+    let mut sim = Sim::with_peering(0, nodes, Config::default(), PeeringConfig::default())?;
     let lan = medium(&mut sim, MediumKind::Switched, 2)?;
     let wan = medium(&mut sim, MediumKind::Routed, 40)?;
     for seed in [0, 1] {
         sim.add_seed(seed, wan);
     }
     let on: Vec<usize> = [lan, wan].into_iter().take(interfaces).collect();
+    if let Some(rate) = rate {
+        narrow(&mut sim, &on, rate)?;
+    }
     for medium in &on {
-        for node in 0..nodes {
-            if let Some(rate) = rate.and_then(NonZeroU64::new) {
-                sim.set_uplink(*medium, node, rate);
-            }
-            sim.attach(node, *medium);
-        }
+        attach(&mut sim, 0..nodes, *medium);
     }
     let joined = |sim: &Sim| on.iter().all(|medium| sim.planes_on(*medium).len() == 1);
     while !joined(&sim) || sim.check_converged().is_err() {
         sim.run_for(1_000)?;
         assert!(sim.now().as_millis() < 600_000, "not settled in 600 s");
     }
-    let settled_after_ms = sim.now().as_millis();
+    let settled_after = sim.now();
     let mut made = None;
     while made != Some(sim.links_created()) {
         made = Some(sim.links_created());
         sim.run_for(60_000)?;
         assert!(sim.now().as_millis() < 900_000, "links still made at 900 s");
     }
-    let still_after_ms = sim.now().as_millis() - 60_000;
-    let total = |sim: &Sim, bytes: fn(&Load) -> u64| -> u64 {
-        on.iter().map(|medium| bytes(&sim.load(*medium))).sum()
+    report!(
+        "P8 {nodes} nodes, {interfaces} interfaces, up at {rate:?} B/s: everyone known after {} s, \
+         the last link before {} s",
+        settled_after.as_millis() / 1_000,
+        sim.now().as_millis() / 1_000 - 60
+    );
+    Ok((sim, on))
+}
+
+/// Lets each node send no more than `rate` bytes a second on each of `on`.
+fn narrow(sim: &mut Sim, on: &[usize], rate: u64) -> TestResult {
+    for medium in on {
+        for node in 0..sim.len() {
+            sim.set_uplink(*medium, node, NonZeroU64::new(rate).ok_or("rate")?);
+        }
+    }
+    Ok(())
+}
+
+/// What the next minute is on the networks `on`.
+fn minute(sim: &mut Sim, on: &[usize]) -> TestResult<Minute> {
+    let overhead = |sim: &Sim| {
+        let total = |bytes: fn(&Load) -> u64| -> u64 {
+            on.iter().map(|medium| bytes(&sim.load(*medium))).sum()
+        };
+        Overhead {
+            hello: total(|of| of.hello_bytes),
+            link_state: total(|of| of.link_state_bytes),
+            announce: total(|of| of.announce_bytes),
+        }
     };
-    let overhead = |sim: &Sim| Overhead {
-        hello: total(sim, |of| of.hello_bytes),
-        link_state: total(sim, |of| of.link_state_bytes),
-        announce: total(sim, |of| of.announce_bytes),
-    };
-    let (before, stated, made) = (overhead(&sim), sim.lsa_originations(), sim.links_created());
+    let (before, stated, made) = (overhead(sim), sim.lsa_originations(), sim.links_created());
     sim.run_for(60_000)?;
-    let after = overhead(&sim);
-    Ok(AtRest {
-        settled_after_ms,
-        still_after_ms,
+    let after = overhead(sim);
+    Ok(Minute {
         links: sim.up_links().len(),
         made: sim.links_created() - made,
         statements: sim.lsa_originations() - stated,
@@ -876,33 +891,33 @@ fn at_rest(seed: u64, nodes: usize, interfaces: usize, rate: Option<u64>) -> Tes
     })
 }
 
-/// P8. What the links of `nodes` nodes cost at rest, on one interface and on two, where
-/// nothing queues and where each node may send no more than each of `rates` on a network. On
-/// a second network a node says as many Hellos again. A statement goes to each neighbour
-/// once whatever the links to it, so the statements grow by the longer lists alone: by less
-/// than the links do. No queue makes a node restate or a link end.
-fn overhead_at_rest(nodes: usize, rates: &[Option<u64>]) -> TestResult {
+/// P8. What the links of `nodes` nodes cost in a minute at rest, on one interface and on
+/// two. On a second network a node says as many Hellos again. A statement goes to each
+/// neighbour once whatever the links to it, so the statements grow by the longer lists
+/// alone: by less than the links do. No queue makes a node restate or a link end.
+fn compare(nodes: usize, rate: Option<u64>, one: &Minute, two: &Minute) -> TestResult {
+    for (interfaces, of) in [(1, one), (2, two)] {
+        report!("P8 {nodes} nodes, {interfaces} interfaces, at rest at {rate:?} B/s: {of:?}");
+    }
     let refreshes = 2 * u64::try_from(nodes)?;
+    for of in [one, two] {
+        assert_eq!((of.made, of.statements), (0, refreshes), "{of:?}");
+        let per_link = of.overhead.hello / u64::try_from(of.links)?;
+        assert_eq!(per_link, 18, "two Hellos of 9 bytes a second: {of:?}");
+    }
+    assert!(two.links <= 2 * one.links, "{one:?} {two:?}");
+    assert!(two.overhead.link_state <= 2 * one.overhead.link_state);
+    Ok(())
+}
+
+/// P8 where nothing queues and where each node may send no more than each of `rates` on a
+/// network from the start.
+fn overhead_at_rest(nodes: usize, rates: &[Option<u64>]) -> TestResult {
     for rate in rates {
-        let one = at_rest(0, nodes, 1, *rate)?;
-        let two = at_rest(0, nodes, 2, *rate)?;
-        for (interfaces, of) in [(1, &one), (2, &two)] {
-            report!(
-                "P8 {nodes} nodes, {interfaces} interfaces, {rate:?} B/s: everyone known after \
-                 {} ms, last link before {} ms, {} links, {:?} B/s",
-                of.settled_after_ms,
-                of.still_after_ms,
-                of.links,
-                of.overhead
-            );
-        }
-        for of in [&one, &two] {
-            assert_eq!((of.made, of.statements), (0, refreshes), "{of:?}");
-            let per_link = of.overhead.hello / u64::try_from(of.links)?;
-            assert_eq!(per_link, 18, "two Hellos of 9 bytes a second: {of:?}");
-        }
-        assert!(two.links <= 2 * one.links, "{one:?} {two:?}");
-        assert!(two.overhead.link_state <= 2 * one.overhead.link_state);
+        let (mut sim, on) = at_rest(nodes, 1, *rate)?;
+        let one = minute(&mut sim, &on)?;
+        let (mut sim, on) = at_rest(nodes, 2, *rate)?;
+        compare(nodes, *rate, &one, &minute(&mut sim, &on)?)?;
     }
     Ok(())
 }
@@ -917,9 +932,40 @@ fn p8_thirty_nodes_at_rest_say_hello_on_each_link_and_restate_only_to_refresh() 
     overhead_at_rest(30, &[None, Some(10_000), Some(2_000)])
 }
 
-/// A hundred nodes state 290 kB a second between them, 3 kB each, so the narrowest networks
-/// that carry it are those of 10 kB/s.
 #[test]
 fn hundred_nodes_at_rest_say_hello_on_each_link_and_restate_only_to_refresh() -> TestResult {
-    overhead_at_rest(100, &[None, Some(10_000)])
+    overhead_at_rest(100, &[None])
+}
+
+/// The two networks of a hundred nodes at rest narrow to 10 kB/s for each node. A round trip
+/// is longer there, so once the shorter ones are 30 s old every node restates its costs, and
+/// what that queues makes some restate again. It dies out: within ten minutes a minute comes
+/// with no statement but the refreshes, and so is the one after. No link ends for it.
+#[test]
+fn hundred_nodes_whose_networks_narrow_restate_their_costs_and_come_to_rest_again() -> TestResult {
+    let refreshes = 200;
+    let (mut sim, on) = at_rest(100, 2, None)?;
+    let (made, narrowed) = (sim.links_created(), sim.now());
+    narrow(&mut sim, &on, 10_000)?;
+    let mut stated = Vec::new();
+    while stated.last() != Some(&refreshes) {
+        stated.push(minute(&mut sim, &on)?.statements);
+        let gone = sim.now().millis_since(narrowed);
+        assert!(gone < 600_000, "still restating: {stated:?} times a minute");
+    }
+    let next = minute(&mut sim, &on)?;
+    report!("P8 100 nodes on narrowed networks: {stated:?} statements a minute, then {next:?}");
+    assert_eq!((next.made, next.statements), (0, refreshes));
+    assert_eq!(sim.links_created(), made, "a link was made");
+    assert!(
+        stated.first() > Some(&refreshes),
+        "the costs did not follow"
+    );
+    let quiet = sim.now().plus_millis(60_000);
+    while sim.check_converged().is_err() {
+        assert!(sim.now() < quiet, "no moment without a refresh on its way");
+        sim.run_for(100)?;
+    }
+    sim.check_routes()?;
+    Ok(())
 }
