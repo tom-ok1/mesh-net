@@ -302,10 +302,10 @@ fn a_peer_that_never_finishes_a_handover_has_one_link_after_240_s() -> TestResul
             } else {
                 (OLD, NEW)
             };
-            let given_up = PeeringOutput::Close {
+            let ended = PeeringOutput::Close {
                 link: link(gives_up),
             };
-            assert_eq!(closes(&mut d), [given_up], "{stalls:?} at {me}");
+            assert_eq!(closes(&mut d), [ended], "{stalls:?} at {me}");
             assert_eq!(d.sends_on(id(peer)), Some(link(left)));
             assert_eq!(d.core.links(at(240_010)).len(), 1);
         }
