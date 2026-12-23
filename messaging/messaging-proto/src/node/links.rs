@@ -53,6 +53,10 @@ impl Link {
         }
     }
 
+    pub(crate) fn dialed_a_peer(&self) -> bool {
+        matches!(self.kind, LinkKind::Dialed(DialTarget::Peer(_)))
+    }
+
     pub(crate) fn with_preference(self, preference: Preference) -> Self {
         Self { preference, ..self }
     }

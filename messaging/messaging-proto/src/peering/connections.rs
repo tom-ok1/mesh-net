@@ -136,12 +136,23 @@ impl Connections {
         );
         for (id, link) in self.linked(links) {
             let release = releases.contains(&id);
-            if release && link.peer_offers_release() {
+            if (release && link.peer_offers_release()) || self.crosses(link, links) {
                 outputs.push_back(PeeringOutput::Close { link: id });
             } else if link.offers_release() != release {
                 outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
             }
         }
+    }
+
+    fn crosses(&self, own: &Link, links: &Links) -> bool {
+        own.dialed_a_peer()
+            && own.peer < self.me
+            && self.linked(links).any(|(_, link)| {
+                link.peer == own.peer
+                    && link.dialed_by(self.me) == own.peer
+                    && link.two_way_since().is_some()
+                    && link.preference >= own.preference
+            })
     }
 
     fn releasable(&self, now: Time, links: &Links) -> Vec<(LinkId, NodeId)> {

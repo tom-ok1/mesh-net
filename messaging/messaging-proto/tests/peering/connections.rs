@@ -1667,3 +1667,66 @@ fn a_peer_a_dead_static_address_reached_is_dialed_when_discovered_until_the_addr
     );
     Ok(())
 }
+
+/// On the adaptive topology both ends may dial at once, each on an attachment of its
+/// own. The higher id alone gives up the link it dialed, once the one the lower id
+/// dialed is two-way, so the ends never close different links. It keeps a link it
+/// dialed on an attachment it prefers, or to a static address.
+#[test]
+fn of_two_links_dialed_at_once_on_two_attachments_the_higher_id_closes_its_own() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let (own, theirs) = (link(1), link(2));
+    let plain = Preference::default();
+    for (me, other, preference, by_static, two_way, closes) in [
+        (high, low, plain, false, true, true),
+        (high, low, ETH0, false, true, false),
+        (high, low, plain, true, true, false),
+        (high, low, plain, false, false, false),
+        (low, high, plain, false, true, false),
+    ] {
+        for own_first in [true, false] {
+            let peer = id(other);
+            let mut d = two_attachments(me, &[1, 2], config, preference)?;
+            let target = if by_static {
+                DialTarget::Static(d.add_static(Time::ZERO))
+            } else {
+                DialTarget::Peer(peer)
+            };
+            let mut arrivals = [
+                (own, ATTACHMENT, preference, LinkKind::Dialed(target)),
+                (theirs, ATTACHMENT2, plain, LinkKind::Accepted),
+            ];
+            if !own_first {
+                arrivals.reverse();
+            }
+            for (link, on, preference, kind) in arrivals {
+                assert!(d.link_up_with(Time::ZERO, link, peer, Some(on), preference, kind));
+            }
+            d.link_adjacent(Time::ZERO, own);
+            if two_way {
+                d.link_adjacent(Time::ZERO, theirs);
+            }
+            let mut closed = Vec::new();
+            for ms in (0..2_500).step_by(10) {
+                let now = Time::from_millis(ms);
+                d.handle_timeout(now);
+                for output in drain(&mut d) {
+                    if let PeeringOutput::Close { link } = output {
+                        closed.push(link);
+                        d.link_down(now, link);
+                    }
+                }
+            }
+            let expected = if closes { vec![own] } else { vec![] };
+            assert_eq!(
+                closed, expected,
+                "at {me}, {preference:?}, static {by_static}, two-way {two_way}, own first {own_first}"
+            );
+        }
+    }
+    Ok(())
+}
