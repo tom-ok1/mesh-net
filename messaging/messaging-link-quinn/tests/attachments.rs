@@ -29,6 +29,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(300);
+/// An interface that is back is up again within this, whatever was under way on it.
+const SOON: Duration = Duration::from_secs(2);
 const WLAN: AttachmentId = AttachmentId::from_raw(3);
 const WWAN: AttachmentId = AttachmentId::from_raw(5);
 
@@ -269,8 +271,8 @@ async fn let_go(transport: &QuinnTransport) -> TestResult {
     }
 }
 
-/// The next attachment of a node that comes up, once the links it had on the port have
-/// ended and let go of it. Until then its socket is refused.
+/// The next attachment of a node that comes up, once the socket it had on the port is let go
+/// of. Until then the new one is refused.
 async fn up_again(
     transport: &QuinnTransport,
     attachments: &Attachments,
@@ -284,7 +286,9 @@ async fn up_again(
             }
         }
     };
-    timeout(PATIENCE, coming).await?
+    timeout(SOON, coming)
+        .await
+        .map_err(|_| "it is not up again soon")?
 }
 
 /// Asserts that what `from` sends arrives at `to`.
@@ -779,6 +783,7 @@ async fn an_interface_that_goes_takes_its_links_and_one_that_comes_back_takes_ne
         next(&b.attachments).await?,
         BeaconEvent::AttachmentDown { attachment: WLAN }
     );
+    let_go(&b.transport).await?;
     quiet(&b.attachments).await?;
     let mut links = links.into_iter();
     let (mut wifi, wifi_at_b) = links.next().ok_or("no link")?;
@@ -799,6 +804,41 @@ async fn an_interface_that_goes_takes_its_links_and_one_that_comes_back_takes_ne
     let (dialed, accepted) = linked(&a.transport, &over(WLAN, there), &b.transport).await?;
     assert_eq!(dialed.attachment, WLAN);
     assert_eq!(accepted.attachment, WLAN);
+    Ok(())
+}
+
+/// Nobody answers the dial, so its end is heard by no one, and QUIC goes on waiting for a
+/// late answer to it for longer than the address was away, with its interface or without.
+#[tokio::test]
+async fn an_address_that_went_in_the_middle_of_a_dial_is_up_again_soon_after_it_is_back()
+-> TestResult {
+    let nobody = UdpSocket::bind("127.0.0.1:0")?;
+    let to_nobody = over(WLAN, nobody.local_addr()?);
+    for other_address in [None, Some("10.0.0.9")] {
+        let (host, elsewhere) = (FakeHost::on_both()?, FakeHost::on_both()?);
+        let (a, b) = (on_both(1, &elsewhere).await?, on_both(2, &host).await?);
+        let mut dial = std::pin::pin!(b.transport.connect(&to_nobody));
+        assert!(timeout(QUIET, &mut dial).await.is_err());
+
+        match other_address {
+            Some(ip) => host.hold("wlan0", WLAN, ip, 32)?,
+            None => host.lose("wlan0"),
+        }
+        b.attachments.rescan().await?;
+        let _gone = next(&b.attachments).await?;
+        assert!(timeout(QUIET, dial).await?.is_err());
+        host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+        assert_eq!(
+            up_again(&b.transport, &b.attachments).await?,
+            (WLAN, b.at(WLAN)?),
+            "{other_address:?}"
+        );
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let there = over(WLAN, to.at(WLAN)?);
+            let (dialed, mut accepted) = linked(&from.transport, &there, &to.transport).await?;
+            passes(&dialed, &mut accepted).await?;
+        }
+    }
     Ok(())
 }
 

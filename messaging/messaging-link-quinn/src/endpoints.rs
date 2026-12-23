@@ -149,6 +149,7 @@ struct State {
     interfaces: BTreeMap<AttachmentId, Vec<InterfaceAddress>>,
     on: BTreeMap<AttachmentId, Opened>,
     fresh: Vec<Listener>,
+    left: Vec<Endpoint>,
 }
 
 impl State {
@@ -197,10 +198,8 @@ impl Opened {
         Some(endpoint)
     }
 
-    fn close(&self) {
-        self.bound
-            .values()
-            .for_each(|(_, endpoint)| close(endpoint));
+    fn close(&self) -> impl Iterator<Item = Endpoint> {
+        self.bound.values().map(|(_, endpoint)| closed(endpoint))
     }
 }
 
@@ -230,6 +229,7 @@ impl Endpoints {
                 interfaces: BTreeMap::new(),
                 on: BTreeMap::new(),
                 fresh: Vec::new(),
+                left: Vec::new(),
             }),
             opened: Notify::new(),
         };
@@ -264,6 +264,10 @@ impl Endpoints {
         std::mem::take(&mut self.state().fresh)
     }
 
+    pub(crate) fn take_left(&self) -> Vec<Endpoint> {
+        std::mem::take(&mut self.state().left)
+    }
+
     pub(crate) async fn opened(&self) {
         self.opened.notified().await;
     }
@@ -290,7 +294,7 @@ impl Endpoints {
             .on
             .extract_if(.., |id, opened| !is_same(id, opened))
             .collect();
-        left.values().for_each(Opened::close);
+        state.left.extend(left.values().flat_map(Opened::close));
         let mut problems = Vec::new();
         let open = present
             .into_iter()
@@ -316,6 +320,7 @@ impl Endpoints {
             listen,
             on: opened,
             fresh,
+            left,
             ..
         } = state;
         let opened = opened.entry(id).or_insert_with(|| Opened::new(on));
@@ -324,7 +329,7 @@ impl Endpoints {
         opened.bound.retain(|ip, (_, endpoint)| {
             let kept = wanted.iter().any(|bind| bind.ip() == *ip);
             if !kept {
-                close(endpoint);
+                left.push(closed(endpoint));
             }
             kept
         });
@@ -442,8 +447,9 @@ fn free_port(ip: IpAddr) -> io::Result<u16> {
     Ok(port)
 }
 
-fn close(endpoint: &Endpoint) {
+fn closed(endpoint: &Endpoint) -> Endpoint {
     endpoint.close(VarInt::from_u32(0), b"off the network");
+    endpoint.clone()
 }
 
 fn refusal(on: &Attachment, bind: SocketAddr, error: &io::Error) -> String {

@@ -29,6 +29,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use futures_util::stream::{BoxStream, FuturesUnordered, SelectAll, unfold};
 
 use messaging_identity::Membership;
@@ -43,6 +44,7 @@ use quinn::{Connection, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
 use tokio::sync::OwnedSemaphorePermit;
 
+use closing::leave_socket;
 use congestion::{Gate, QueueDelayFactory};
 use endpoints::{Endpoints, Listener, Route};
 use pieces::{Pieces, Step};
@@ -129,6 +131,7 @@ pub struct QuinnTransport {
 struct Accepting {
     dials: SelectAll<BoxStream<'static, InboundDial>>,
     pending: FuturesUnordered<Handshake>,
+    leaving: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
 struct InboundDial {
@@ -333,9 +336,17 @@ impl Transport for QuinnTransport {
             for listener in self.endpoints.take_fresh() {
                 accepting.dials.push(dials(listener));
             }
-            let Accepting { dials, pending } = &mut *accepting;
+            for closed in self.endpoints.take_left() {
+                accepting.leaving.push(Box::pin(leave_socket(closed)));
+            }
+            let Accepting {
+                dials,
+                pending,
+                leaving,
+            } = &mut *accepting;
             tokio::select! {
                 () = self.endpoints.opened() => {}
+                Some(()) = leaving.next() => {}
                 () = self.endpoints.closing().close_what_ended() => {}
                 Some(inbound) = dials.next() => {
                     let links = self.endpoints.links().clone();

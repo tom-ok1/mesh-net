@@ -10,14 +10,16 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, UdpPoller};
+use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
 use socket2::SockRef;
 use tokio::sync::Notify;
-use tokio::time::{Interval, MissedTickBehavior, interval};
+use tokio::time::{Interval, MissedTickBehavior, interval, timeout};
 
 use crate::endpoints::Host;
 
 const LETS_GO_WITHIN: Duration = Duration::from_millis(50);
+const TELLS_ITS_PEERS_WITHIN: Duration = Duration::from_millis(50);
+const SOCKETS_QUINN_KEEPS: usize = 2;
 const MOST_ENDED_ON_ONE_PORT: u16 = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,5 +290,44 @@ impl AsyncUdpSocket for QuicSocket {
 
     fn may_fragment(&self) -> bool {
         self.socket.may_fragment()
+    }
+}
+
+#[derive(Debug)]
+struct Nowhere;
+
+impl UdpPoller for Nowhere {
+    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncUdpSocket for Nowhere {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Self)
+    }
+
+    fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _cx: &mut Context<'_>,
+        _bufs: &mut [IoSliceMut<'_>],
+        _meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok((Ipv6Addr::UNSPECIFIED, 0).into())
+    }
+}
+
+pub(crate) async fn leave_socket(closed: Endpoint) {
+    drop(timeout(TELLS_ITS_PEERS_WITHIN, closed.wait_idle()).await);
+    for _ in 0..SOCKETS_QUINN_KEEPS {
+        drop(closed.rebind_abstract(Arc::new(Nowhere)));
     }
 }
