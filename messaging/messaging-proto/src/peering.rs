@@ -260,6 +260,10 @@ impl Peering {
         self.dial_due(now, links);
     }
 
+    pub(crate) fn may_find(&self, attachment: AttachmentId, peer: NodeId) -> bool {
+        self.announcements.may_find(attachment, peer)
+    }
+
     pub(crate) fn found(
         &mut self,
         now: Time,

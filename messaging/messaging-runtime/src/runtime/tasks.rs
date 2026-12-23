@@ -4,6 +4,7 @@ use messaging_identity::Membership;
 use messaging_link::{Beacon, LinkError, LinkErrorKind, PeerKey, Transport};
 use messaging_proto::{AttachmentId, DialFailure, DialTarget, LinkKind};
 use tokio::sync::mpsc;
+use tokio::task::yield_now;
 use tracing::field::{Empty, display};
 use tracing::{Instrument, Span, info_span, warn};
 
@@ -12,13 +13,12 @@ use super::log::{Reason, source};
 use crate::TARGET;
 use crate::sys::Clock;
 
-const PAUSE_AFTER_ERROR_MS: u64 = 100;
+const BEACON_PAUSE_MS: u64 = 100;
 
 pub(super) type AnnounceBatch = Vec<(AttachmentId, Vec<u8>)>;
 
 pub(super) async fn accept_loop<T: Transport>(
     transport: Arc<T>,
-    clock: Clock,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     loop {
@@ -43,7 +43,7 @@ pub(super) async fn accept_loop<T: Transport>(
                     %error,
                     "accept failed"
                 );
-                clock.sleep_for(PAUSE_AFTER_ERROR_MS).await;
+                yield_now().await;
             }
         }
     }
@@ -164,7 +164,7 @@ pub(super) async fn beacon_recv_loop<B: Beacon, S, R>(
                     %error,
                     "beacon receive failed"
                 );
-                clock.sleep_for(PAUSE_AFTER_ERROR_MS).await;
+                clock.sleep_for(BEACON_PAUSE_MS).await;
             }
         }
     }

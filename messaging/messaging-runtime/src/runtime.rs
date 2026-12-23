@@ -545,7 +545,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         self.phase = Phase::Running { announcements };
         self.tasks.spawn(accept_loop(
             Arc::clone(&self.transport),
-            self.clock,
             self.events.clone(),
         ));
         self.tasks
@@ -633,16 +632,24 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 peer,
                 addrs,
             } => {
-                let addrs = self.usable(attachment, Some(peer), addrs);
-                self.core.peer_found(now, attachment, peer, addrs);
+                let (usable, left_out) = AddrList::first_usable(addrs);
+                if self.core.may_find(attachment, peer) {
+                    self.say_left_out(attachment, Some(peer), left_out);
+                }
+                if let Some(addrs) = usable {
+                    self.core.peer_found(now, attachment, peer, addrs);
+                }
             }
             BeaconEvent::AttachmentUp {
                 attachment,
                 addrs,
                 preference,
             } => {
-                let addrs = self.usable(attachment, None, addrs);
-                self.core.attachment_up(now, attachment, preference, addrs);
+                let (usable, left_out) = AddrList::first_usable(addrs);
+                self.say_left_out(attachment, None, left_out);
+                if let Some(addrs) = usable {
+                    self.core.attachment_up(now, attachment, preference, addrs);
+                }
             }
             BeaconEvent::AttachmentDown { attachment } => {
                 self.left_out_said.retain(|(on, _)| *on != attachment);
@@ -652,28 +659,16 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    fn usable(
-        &mut self,
-        attachment: AttachmentId,
-        peer: Option<NodeId>,
-        addrs: Vec<Vec<u8>>,
-    ) -> AddrList {
-        let (addrs, left_out) = AddrList::first_usable(addrs);
-        let members = self.core.membership();
-        if left_out > 0
-            && peer.is_none_or(|peer| members.contains(&peer))
-            && self.left_out_said.insert((attachment, peer))
-        {
+    fn say_left_out(&mut self, attachment: AttachmentId, peer: Option<NodeId>, left_out: usize) {
+        if left_out > 0 && self.left_out_said.insert((attachment, peer)) {
             warn!(
                 target: TARGET,
                 attachment = attachment.as_raw(),
                 peer = peer.map(display),
-                kept = addrs.as_slice().len(),
                 left_out,
                 "beacon addresses left out"
             );
         }
-        addrs
     }
 
     fn flush(&mut self) {

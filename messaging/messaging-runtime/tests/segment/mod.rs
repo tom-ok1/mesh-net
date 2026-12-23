@@ -281,6 +281,17 @@ impl Segment {
         Ok(bus.members.get(&i).ok_or("no such member")?.recv_errors)
     }
 
+    /// Has node `i`'s beacon give `event`.
+    pub fn say(&self, i: usize, event: BeaconEvent) -> TestResult {
+        let bus = self.bus.lock().map_err(|_| "poisoned")?;
+        let member = bus.members.get(&i).ok_or("no such member")?;
+        member
+            .events
+            .send(event)
+            .map_err(|_| "the beacon is gone")?;
+        Ok(())
+    }
+
     pub fn sent(&self, i: usize, attachment: u32) -> TestResult<u64> {
         let bus = self.bus.lock().map_err(|_| "poisoned")?;
         let member = bus.members.get(&i).ok_or("no such member")?;

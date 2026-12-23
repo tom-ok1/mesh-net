@@ -453,6 +453,12 @@ impl Announcements {
         })
     }
 
+    pub(super) fn may_find(&self, attachment: AttachmentId, peer: NodeId) -> bool {
+        self.attachments.contains_key(&attachment)
+            && peer != self.key.node_id()
+            && self.members.contains(&peer)
+    }
+
     #[must_use]
     pub(super) fn found(
         &mut self,
@@ -461,11 +467,7 @@ impl Announcements {
         peer: NodeId,
         addrs: AddrList,
     ) -> Option<Found> {
-        if !self.attachments.contains_key(&attachment)
-            || peer == self.key.node_id()
-            || !self.members.contains(&peer)
-            || addrs.as_slice().is_empty()
-        {
+        if !self.may_find(attachment, peer) || addrs.as_slice().is_empty() {
             return None;
         }
         let announced = self.known.announced.get(&peer);
