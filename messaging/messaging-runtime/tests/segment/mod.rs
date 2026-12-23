@@ -21,6 +21,7 @@ pub struct Member {
     pub reported: BTreeSet<u32>,
     pub preferences: BTreeMap<u32, Preference>,
     pub dialable: bool,
+    pub spare_addrs: usize,
     pub sent: BTreeMap<u32, u64>,
     pub stalled: bool,
 }
@@ -101,11 +102,12 @@ impl Beacon for MemBeacon {
             .get_mut(&self.me)
             .ok_or(LinkError::new(LinkErrorKind::Closed))?;
         for index in me.wanted.difference(&me.reported) {
-            let addrs = if me.dialable {
+            let mut addrs = if me.dialable {
                 vec![addr_on(*index, self.me)]
             } else {
                 Vec::new()
             };
+            addrs.extend((0..me.spare_addrs).map(|spare| format!("spare {spare}").into_bytes()));
             drop(me.events.send(BeaconEvent::AttachmentUp {
                 attachment: AttachmentId::from_raw(*index),
                 addrs,
@@ -138,6 +140,8 @@ pub struct Spec {
     /// The preference the beacon reports each attachment with, the default if absent.
     pub preferences: BTreeMap<u32, Preference>,
     pub dialable: bool,
+    /// How many addresses the beacon reports beside the one the node is dialed at.
+    pub spare_addrs: usize,
     pub max_neighbors: usize,
     pub dial: Vec<usize>,
     pub interface_poll_ms: u64,
@@ -151,6 +155,7 @@ impl Spec {
             attachments: vec![1],
             preferences: BTreeMap::new(),
             dialable: true,
+            spare_addrs: 0,
             max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
             interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
@@ -200,6 +205,7 @@ impl Segment {
                 reported: BTreeSet::new(),
                 preferences: spec.preferences,
                 dialable: spec.dialable,
+                spare_addrs: spec.spare_addrs,
                 sent: BTreeMap::new(),
                 stalled: false,
             },

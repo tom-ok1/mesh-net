@@ -14,6 +14,7 @@ use std::time::Duration;
 use messaging_link::Preference;
 use messaging_proto::ORDERED;
 use messaging_runtime::Notice;
+use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 
 use crate::net::{
@@ -101,6 +102,47 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         "{:?}: never linked over attachment 2",
         running.nodes[0].status()
     );
+    Ok(())
+}
+
+/// The beacon of each node reports nine addresses, one more than an announcement holds:
+/// the nodes announce the first eight, which are enough to link, and say once each time
+/// the attachment comes up that one was left out.
+#[tokio::test(start_paused = true)]
+async fn an_attachment_with_more_addresses_than_an_announcement_holds_is_announced_with_the_first()
+-> TestResult {
+    let (capture, _guard) = Capture::install();
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    for i in 0..2 {
+        let spec = Spec {
+            spare_addrs: 8,
+            interface_poll_ms: 100,
+            ..Spec::on_attachment_1(1)
+        };
+        running.start(Box::new(segment.start_with(i, spec)?.0));
+    }
+    let peer = segment.nodes.ids[1];
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "never linked: {:?}",
+        running.nodes[0].status()
+    );
+    let left_out = || -> Vec<Option<String>> {
+        capture
+            .seen()
+            .events_saying("beacon addresses left out")
+            .map(|e| e.field("left_out").map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(left_out(), vec![Some("1".to_owned()); 2]);
+    for up in [false, true] {
+        segment.set_attachment(1, 1, up)?;
+        running.advance(500).await?;
+    }
+    assert_eq!(left_out(), vec![Some("1".to_owned()); 3]);
     Ok(())
 }
 

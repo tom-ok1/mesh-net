@@ -2,13 +2,13 @@ mod link;
 mod log;
 mod tasks;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use messaging_link::{
-    Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, Transport,
+    AttachmentId, Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, Transport,
 };
 use messaging_proto::{
     Core, CoreOutput, Dial, DialFailure, DialTarget, LANES, LaneIndex, LinkId, LinkKind, Refused,
@@ -153,6 +153,7 @@ pub struct LinkRuntime<T: Transport, B> {
     requests: BTreeMap<RequestId, Span>,
     timed_out: BTreeMap<RequestId, Timeout>,
     ending: BTreeMap<LinkId, Span>,
+    left_out_said: BTreeSet<(AttachmentId, Option<NodeId>)>,
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
@@ -426,6 +427,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             requests: BTreeMap::new(),
             timed_out: BTreeMap::new(),
             ending: BTreeMap::new(),
+            left_out_said: BTreeSet::new(),
         };
         (runtime, Notices { inner: notices_rx })
     }
@@ -629,24 +631,47 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 peer,
                 addrs,
             } => {
-                if let Ok(addrs) = AddrList::new(addrs) {
-                    self.core.peer_found(now, attachment, peer, addrs);
-                }
+                let addrs = self.usable(attachment, Some(peer), addrs);
+                self.core.peer_found(now, attachment, peer, addrs);
             }
             BeaconEvent::AttachmentUp {
                 attachment,
                 addrs,
                 preference,
             } => {
-                if let Ok(addrs) = AddrList::new(addrs) {
-                    self.core.attachment_up(now, attachment, preference, addrs);
-                }
+                let addrs = self.usable(attachment, None, addrs);
+                self.core.attachment_up(now, attachment, preference, addrs);
             }
             BeaconEvent::AttachmentDown { attachment } => {
+                self.left_out_said.retain(|(on, _)| *on != attachment);
                 self.core.attachment_down(now, attachment);
             }
             _ => {}
         }
+    }
+
+    fn usable(
+        &mut self,
+        attachment: AttachmentId,
+        peer: Option<NodeId>,
+        addrs: Vec<Vec<u8>>,
+    ) -> AddrList {
+        let (addrs, left_out) = AddrList::first_usable(addrs);
+        let members = self.core.membership();
+        if left_out > 0
+            && peer.is_none_or(|peer| members.contains(&peer))
+            && self.left_out_said.insert((attachment, peer))
+        {
+            warn!(
+                target: TARGET,
+                attachment = attachment.as_raw(),
+                peer = peer.map(display),
+                kept = addrs.as_slice().len(),
+                left_out,
+                "beacon addresses left out"
+            );
+        }
+        addrs
     }
 
     fn flush(&mut self) {

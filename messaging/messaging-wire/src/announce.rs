@@ -36,6 +36,20 @@ impl AddrList {
     }
 
     #[must_use]
+    pub fn first_usable(addrs: impl IntoIterator<Item = Vec<u8>>) -> (Self, usize) {
+        let mut kept = Vec::new();
+        let mut left_out = 0;
+        for addr in addrs {
+            if kept.len() < MAX_ANNOUNCE_ADDRS && addr.len() <= MAX_ADDR_LEN {
+                kept.push(addr);
+            } else {
+                left_out += 1;
+            }
+        }
+        (Self { addrs: kept }, left_out)
+    }
+
+    #[must_use]
     pub fn as_slice(&self) -> &[Vec<u8>] {
         &self.addrs
     }
