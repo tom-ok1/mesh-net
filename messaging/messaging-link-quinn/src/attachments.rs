@@ -445,14 +445,19 @@ fn on_attachment(
 }
 
 fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8>]) -> BeaconEvent {
+    let mut unreadable = Vec::new();
+    let mut readable = Vec::new();
+    for bytes in addrs {
+        match beacon.addr(id, bytes) {
+            Some(addr) => readable.push(encode_addr(addr)),
+            None => unreadable.push(bytes.clone()),
+        }
+    }
+    readable.append(&mut unreadable);
     BeaconEvent::PeerFound {
         attachment: id,
         peer,
-        addrs: addrs
-            .iter()
-            .filter_map(|bytes| beacon.addr(id, bytes))
-            .map(encode_addr)
-            .collect(),
+        addrs: readable,
     }
 }
 
