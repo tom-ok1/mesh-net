@@ -1582,3 +1582,49 @@ fn every_peer_that_fails_is_dialed_again_in_its_turn() -> TestResult {
     }
     Ok(())
 }
+
+/// Thirty dead peers that are each forgotten and heard again all the time are not new
+/// each time they come back: a live peer that fails too waits for no more than the four
+/// turns all of them take in ten slots.
+#[test]
+fn dead_peers_that_expire_and_come_back_keep_their_place_behind_a_live_one() -> TestResult {
+    const UNTIL: u64 = 600_000;
+    let live = 32;
+    let trust: Vec<u8> = (1..=live).collect();
+    let mut d = peering_side_with(1, &trust, PeeringConfig::default())?;
+    let mut fails = BTreeSet::new();
+    let mut times = Vec::new();
+    for ms in (0..UNTIL).step_by(100) {
+        for peer in 2..=live {
+            let heard = if peer == live {
+                ms % 5_000 == 0
+            } else {
+                ms >= 5_000 && (ms + u64::from(peer) * 600) % 20_000 == 0
+            };
+            if heard {
+                let announce = key(peer)?.sign_announce(ms + 1, addrs("somewhere")?);
+                d.receive(at(ms), ATTACHMENT, &announce.as_announce().encode());
+            }
+        }
+        while let Some(&(due, peer)) = fails.first().filter(|(due, _)| *due <= ms) {
+            fails.remove(&(due, peer));
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+        d.handle_timeout(at(ms));
+        for (peer, _) in dials(&drain(&mut d)) {
+            fails.insert((ms + DEAD_DIAL_MS, peer));
+            if peer == id(live) {
+                times.push(ms);
+            }
+        }
+    }
+    times.push(UNTIL);
+    assert!(
+        times.len() > 2
+            && times
+                .windows(2)
+                .all(|two| two[1] - two[0] <= 4 * DEAD_DIAL_MS + 1_000),
+        "the live peer was dialed at {times:?}"
+    );
+    Ok(())
+}
