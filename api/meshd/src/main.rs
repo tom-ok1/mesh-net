@@ -210,8 +210,8 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     config.neighbours = run.neighbours;
     config.protocol = run.protocol;
     config.runtime = run.runtime;
-    let discover = run.quic.discovery != Discovery::Off;
-    let node = coordination_node::start(&config, run.quic)
+    let discover = run.discovery != Discovery::Off;
+    let node = coordination_node::start(&config, run.quic, run.dial, run.discovery)
         .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
         target: TARGET,

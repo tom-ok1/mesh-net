@@ -10,7 +10,7 @@ use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
     Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
-    Preference, RawTransport, Transport,
+    PeerKey, Preference, RawTransport, Transport,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ServerConnection};
@@ -47,6 +47,7 @@ impl std::error::Error for SetupError {
 pub struct Secured<R: RawTransport> {
     raw: R,
     client: Arc<rustls::ClientConfig>,
+    client_of: BTreeMap<PeerKey, Arc<rustls::ClientConfig>>,
     server: Arc<rustls::ServerConfig>,
     pending: tokio::sync::Mutex<FuturesUnordered<Handshake<R>>>,
 }
@@ -59,15 +60,33 @@ impl<R: RawTransport> fmt::Debug for Secured<R> {
 
 impl<R: RawTransport> Secured<R> {
     pub fn new(raw: R, seed: [u8; 32], members: &Membership) -> Result<Self, SetupError> {
-        let TlsConfigs { client, mut server } =
-            tls_configs(seed, members, ALPN).map_err(SetupError)?;
+        let TlsConfigs {
+            client,
+            client_of,
+            mut server,
+        } = tls_configs(seed, members, ALPN).map_err(SetupError)?;
         server.send_tls13_tickets = 0;
         Ok(Self {
             raw,
             client: Arc::new(client),
+            client_of: client_of
+                .into_iter()
+                .map(|(peer, client)| (peer, Arc::new(client)))
+                .collect(),
             server: Arc::new(server),
             pending: tokio::sync::Mutex::new(FuturesUnordered::new()),
         })
+    }
+
+    async fn dial(
+        &self,
+        addr: &R::Addr,
+        client: &Arc<rustls::ClientConfig>,
+    ) -> Result<SecuredLink<R>, LinkError> {
+        let (tx, rx) = self.raw.connect(addr).await?;
+        let name = ServerName::try_from(SERVER_NAME).map_err(untrusted)?;
+        let tls = ClientConnection::new(Arc::clone(client), name).map_err(untrusted)?;
+        handshake::<R>(Connection::Client(tls), tx, rx).await
     }
 }
 
@@ -96,10 +115,19 @@ impl<R: RawTransport> Transport for Secured<R> {
     }
 
     async fn connect(&self, addr: &R::Addr) -> Result<SecuredLink<R>, LinkError> {
-        let (tx, rx) = self.raw.connect(addr).await?;
-        let name = ServerName::try_from(SERVER_NAME).map_err(untrusted)?;
-        let tls = ClientConnection::new(Arc::clone(&self.client), name).map_err(untrusted)?;
-        handshake::<R>(Connection::Client(tls), tx, rx).await
+        self.dial(addr, &self.client).await
+    }
+
+    async fn connect_to(
+        &self,
+        addr: &R::Addr,
+        peer: &PeerKey,
+    ) -> Result<SecuredLink<R>, LinkError> {
+        let client = self
+            .client_of
+            .get(peer)
+            .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
+        self.dial(addr, client).await
     }
 }
 

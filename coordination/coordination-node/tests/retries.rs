@@ -64,7 +64,13 @@ where
     let start = |seed: u8, other: u8, dials| {
         let config = members::mesh_config([seed; 32], &[[other; 32]]);
         let radio = air.radio(u16::from(seed).into()).0;
-        messaging_node::start_with_static(&config, dials, radio).map(|s| start_on(s.node))
+        messaging_node::start(
+            &config,
+            messaging_node::Raw(radio),
+            dials,
+            messaging_node::no_beacon,
+        )
+        .map(|s| start_on(s.node))
     };
     let (author, owner) = (start(1, 2, vec![2])?, start(2, 1, vec![])?);
     let (caller, at_owner): (CoordinationHandle, CoordinationHandle) =

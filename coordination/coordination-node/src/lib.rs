@@ -21,10 +21,11 @@ pub use coordination_proto::{
 };
 use coordination_proto::{AgentSessionId, Engine, Output, Report};
 pub use messaging_node::{
-    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
+    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, InterfaceSelection, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
     RecordTextError, RuntimeConfig, StartError, Topology, public_key,
 };
+use messaging_node::{DEFAULT_BEACON_PORT, link_local, no_beacon};
 use model::IncomingEvent as MessagingEvent;
 pub use model::{
     CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
@@ -124,8 +125,37 @@ impl Runner {
     }
 }
 
-pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
-    let (started, local_addr) = messaging_node::start(mesh, quic)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Discovery {
+    Off,
+    LinkLocal {
+        interfaces: InterfaceSelection,
+        port: u16,
+    },
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self::LinkLocal {
+            interfaces: InterfaceSelection::All,
+            port: DEFAULT_BEACON_PORT,
+        }
+    }
+}
+
+pub fn start(
+    mesh: &MeshConfig,
+    quic: QuicConfig,
+    dial: Vec<SocketAddr>,
+    discovery: Discovery,
+) -> Result<Started, StartError> {
+    let started = match discovery {
+        Discovery::Off => messaging_node::start(mesh, quic, dial, no_beacon),
+        Discovery::LinkLocal { interfaces, port } => {
+            messaging_node::start(mesh, quic, dial, link_local(interfaces, port))
+        }
+    }?;
     let StartedOn {
         node_id,
         handle,
@@ -133,7 +163,7 @@ pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError>
     } = start_on(started.node);
     Ok(Started {
         node_id,
-        local_addr,
+        local_addr: started.bound.local_addr,
         handle,
         notices: started.notices,
         runner,

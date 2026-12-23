@@ -142,6 +142,37 @@ async fn a_dial_refused_for_a_key_fails_as_untrusted_at_either_end() -> TestResu
     Ok(())
 }
 
+/// The acceptor never holds a connection that was meant for another member: it would take
+/// it for a new link of the dialer and close the one it has.
+#[tokio::test]
+async fn a_dial_meant_for_another_member_gives_neither_end_a_link() -> TestResult {
+    let members = [1, 2, 3];
+    let a = transport(1, &members)?;
+    let b = transport(2, &members)?;
+    let addr = b.local_addr()?;
+    let (meant, there) = (key(3), key(2));
+    let (dialed, accepted) = tokio::join!(
+        tokio::time::timeout(PATIENCE, a.connect_to(&addr, &meant)),
+        tokio::time::timeout(PATIENCE, b.accept())
+    );
+    let refused = dialed?.err().ok_or("reached 2 and took it for 3")?;
+    assert_eq!(refused.kind(), LinkErrorKind::Untrusted, "{refused}");
+    assert!(accepted.is_err(), "the acceptor took a link");
+    for _ in 0..2 {
+        let (dialed, accepted) = tokio::join!(
+            tokio::time::timeout(PATIENCE, a.connect_to(&addr, &there)),
+            tokio::time::timeout(PATIENCE, b.accept())
+        );
+        assert_eq!((dialed??.peer, accepted??.peer), (there, key(1)));
+    }
+    let (dialed, _) = tokio::join!(
+        tokio::time::timeout(PATIENCE, a.connect_to(&addr, &meant)),
+        tokio::time::timeout(PATIENCE, b.accept())
+    );
+    assert!(dialed?.is_err(), "a session with 2 passed for 3");
+    Ok(())
+}
+
 #[tokio::test]
 async fn oversized_message_is_refused_before_sending() {
     let a = transport(1, &[1, 2]).unwrap();

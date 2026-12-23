@@ -26,7 +26,7 @@ use coordination_proto::{
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{Config, start_with_static};
+use messaging_node::{Config, Raw, no_beacon};
 use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
 use tokio::sync::mpsc;
 use tracing::Level;
@@ -93,7 +93,7 @@ fn mesh_node(
     config.neighbours.probe_max_ms = 400;
     let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(&config, dial, transport)?.node)
+    Ok(messaging_node::start(&config, Raw(transport), dial, no_beacon)?.node)
 }
 
 /// What [`forger`] is told to do with its messaging node.
@@ -1124,10 +1124,8 @@ mod link_local {
     use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
     use std::time::Duration;
 
-    use coordination_node::RuntimeError;
-    use messaging_node::{
-        Discovery, InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig,
-    };
+    use coordination_node::{Discovery, RuntimeError};
+    use messaging_node::{InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig};
 
     use super::{TestResult, members, node_id, node_in, pass};
     use model_testkit::capture::{Capture, Seen};
@@ -1208,17 +1206,17 @@ mod link_local {
         let (interface, index) = interface()?;
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
-        let mut h_quic = QuicConfig::new(any_port());
-        h_quic.discovery = Discovery::Off;
+        let h_quic = QuicConfig::new(any_port());
         let h = coordination_node::start(
             &MeshConfig::new(SH, members::MESH, members::issuer(), records.clone()),
             h_quic,
+            Vec::new(),
+            Discovery::Off,
         )?;
         let mut l_quic = QuicConfig::new(any_port());
-        l_quic.discovery = Discovery::Off;
         l_quic.interface_preference = ranking(&interface);
         let fe80_1 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-        l_quic.dial = vec![SocketAddr::V6(SocketAddrV6::new(
+        let dial = vec![SocketAddr::V6(SocketAddrV6::new(
             fe80_1,
             h.local_addr.port(),
             0,
@@ -1227,6 +1225,8 @@ mod link_local {
         let l = coordination_node::start(
             &MeshConfig::new(SL, members::MESH, members::issuer(), records),
             l_quic,
+            dial,
+            Discovery::Off,
         )?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
@@ -1245,7 +1245,7 @@ mod link_local {
         Ok(())
     }
 
-    /// The table reaches the beacon messaging-node builds. Linked to a peer over
+    /// The table reaches the beacon `coordination_node::start` builds. Linked to a peer over
     /// `::1`, which no table ranks, the node whose table ranks the link-local interface
     /// higher dials the peer again over it once it hears the peer there, though its id is the higher
     /// one, which dials no peer it has no link to, and keeps the first link. The
@@ -1267,16 +1267,15 @@ mod link_local {
                 ..PeeringConfig::default()
             };
             let mut quic = QuicConfig::new(any_port());
-            quic.dial = dial;
-            quic.discovery = Discovery::LinkLocal {
+            quic.interface_preference = interface_preference;
+            let discovery = Discovery::LinkLocal {
                 interfaces: InterfaceSelection::Named(vec![interface.clone()]),
                 port: BEACON_PORT,
             };
-            quic.interface_preference = interface_preference;
-            let (started, local_addr) = messaging_node::start(&config, quic)?;
-            Ok((coordination_node::start_on(started.node), local_addr.port()))
+            Ok(coordination_node::start(&config, quic, dial, discovery)?)
         };
-        let (h, h_port) = node(SH, Vec::new(), ranking(&interface))?;
+        let h = node(SH, Vec::new(), ranking(&interface))?;
+        let h_port = h.local_addr.port();
         let h_runner = h.runner.run();
         tokio::pin!(h_runner);
         beside(&mut h_runner, async {
@@ -1285,7 +1284,7 @@ mod link_local {
         })
         .await?;
         let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, h_port));
-        let (l, _) = node(SL, vec![loopback], BTreeMap::new())?;
+        let l = node(SL, vec![loopback], BTreeMap::new())?;
         let runners = async {
             let (h, l) = tokio::join!(h_runner, l.runner.run());
             h.and(l)

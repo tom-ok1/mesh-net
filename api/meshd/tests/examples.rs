@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use api_grpc::mesh::admin::v1::{MessagingCounters, NodeStatus};
-use coordination_node::{Issuer, MeshConfig, MeshId, NodeId, QuicConfig, public_key};
+use coordination_node::{Discovery, Issuer, MeshConfig, MeshId, NodeId, QuicConfig, public_key};
 use meshd::Failure;
 use meshd::cli::{Command, parse};
 use meshd::config::{File, resolve};
@@ -12,7 +12,12 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let mesh = MeshId::from_bytes([1; 16]);
     let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
     let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
-    let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
+    let node = coordination_node::start(
+        &config,
+        QuicConfig::new("[::]:7300".parse()?),
+        Vec::new(),
+        Discovery::default(),
+    )?;
     let admins = meshd::Group::find("mesh-admin")?;
     let sockets = meshd::Sockets {
         mesh: meshd::Socket::bind("/run/meshd.sock", meshd::Access::Umask)?,

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use messaging_identity::Membership;
-use messaging_link::{Beacon, LinkErrorKind, Transport};
+use messaging_link::{Beacon, LinkError, LinkErrorKind, PeerKey, Transport};
 use messaging_proto::{AttachmentId, DialFailure, DialTarget, LinkKind};
 use tokio::sync::mpsc;
+use tokio::task::yield_now;
 use tracing::field::{Empty, display};
 use tracing::{Instrument, Span, info_span, warn};
 
@@ -11,6 +12,8 @@ use super::Input;
 use super::log::{Reason, source};
 use crate::TARGET;
 use crate::sys::Clock;
+
+const BEACON_PAUSE_MS: u64 = 100;
 
 pub(super) type AnnounceBatch = Vec<(AttachmentId, Vec<u8>)>;
 
@@ -33,12 +36,15 @@ pub(super) async fn accept_loop<T: Transport>(
                 }
             }
             Err(error) if error.kind() == LinkErrorKind::Closed => return,
-            Err(error) => warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "accept failed"
-            ),
+            Err(error) => {
+                warn!(
+                    target: TARGET,
+                    reason = Reason::Link(error.kind()).as_str(),
+                    %error,
+                    "accept failed"
+                );
+                yield_now().await;
+            }
         }
     }
 }
@@ -63,7 +69,19 @@ pub(super) async fn dial_target<T: Transport>(
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     let dial = dial_span(target);
-    match transport.connect(&addr).instrument(dial.clone()).await {
+    let connecting = async {
+        match target {
+            DialTarget::Static(_) => transport.connect(&addr).await,
+            DialTarget::Peer(peer) => {
+                let key = members
+                    .key_of(peer)
+                    .map(PeerKey::from_bytes)
+                    .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
+                transport.connect_to(&addr, &key).await
+            }
+        }
+    };
+    match connecting.instrument(dial.clone()).await {
         Ok(link) => {
             if let (DialTarget::Static(_), Some(reached)) =
                 (target, members.node_of(link.peer.as_bytes()))
@@ -128,6 +146,7 @@ pub(super) async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, 
 
 pub(super) async fn beacon_recv_loop<B: Beacon, S, R>(
     beacon: Arc<B>,
+    clock: Clock,
     events: mpsc::Sender<Input<S, R>>,
 ) {
     loop {
@@ -138,12 +157,15 @@ pub(super) async fn beacon_recv_loop<B: Beacon, S, R>(
                 }
             }
             Err(error) if error.kind() == LinkErrorKind::Closed => return,
-            Err(error) => warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "beacon receive failed"
-            ),
+            Err(error) => {
+                warn!(
+                    target: TARGET,
+                    reason = Reason::Link(error.kind()).as_str(),
+                    %error,
+                    "beacon receive failed"
+                );
+                clock.sleep_for(BEACON_PAUSE_MS).await;
+            }
         }
     }
 }

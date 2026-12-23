@@ -3,7 +3,7 @@ use std::time::Duration;
 use coordination_ddil::player::{InProcess, Radio, RadioShape};
 use coordination_node::{Messaging, StartError};
 use messaging_link_memory::{Air, Shape};
-use messaging_node::{MeshConfig, start_with_static};
+use messaging_node::{MeshConfig, Raw, no_beacon};
 
 struct Memory(Air);
 
@@ -34,7 +34,7 @@ impl Radio for Memory {
         dial: Vec<usize>,
     ) -> Result<Box<dyn Messaging>, StartError> {
         let (transport, _) = self.0.radio(node);
-        start_with_static(config, dial, transport).map(|started| started.node)
+        messaging_node::start(config, Raw(transport), dial, no_beacon).map(|started| started.node)
     }
 }
 

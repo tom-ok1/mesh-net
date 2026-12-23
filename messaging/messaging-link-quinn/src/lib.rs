@@ -141,14 +141,28 @@ impl QuinnTransport {
         members: &Membership,
         config: QuinnConfig,
     ) -> Result<Self, SetupError> {
-        let TlsConfigs { client, server, .. } =
-            tls_configs(seed, members, ALPN).map_err(SetupError::new)?;
+        let TlsConfigs {
+            client,
+            client_of,
+            server,
+            ..
+        } = tls_configs(seed, members, ALPN).map_err(SetupError::new)?;
         let idle_timeout = IDLE_TIMEOUT.try_into().map_err(SetupError::new)?;
         let server_crypto = Arc::new(QuicServerConfig::try_from(server).map_err(SetupError::new)?);
-        let client_crypto = Arc::new(QuicClientConfig::try_from(client).map_err(SetupError::new)?);
+        let quic = |client| {
+            QuicClientConfig::try_from(client)
+                .map(Arc::new)
+                .map_err(SetupError::new)
+        };
+        let client_crypto = quic(client)?;
+        let client_crypto_of = client_of
+            .into_iter()
+            .map(|(peer, client)| Ok((peer, quic(client)?)))
+            .collect::<Result<_, SetupError>>()?;
         let links = Links {
             server_crypto,
             client_crypto,
+            client_crypto_of: Arc::new(client_crypto_of),
             idle_timeout,
             send_window: config.send_window,
             interface_preference: Arc::new(config.interface_preference),
@@ -182,6 +196,7 @@ impl QuinnTransport {
 struct Links {
     server_crypto: Arc<QuicServerConfig>,
     client_crypto: Arc<QuicClientConfig>,
+    client_crypto_of: Arc<BTreeMap<PeerKey, Arc<QuicClientConfig>>>,
     idle_timeout: quinn::IdleTimeout,
     send_window: NonZeroU64,
     interface_preference: Arc<BTreeMap<String, Preference>>,
@@ -224,10 +239,10 @@ impl Links {
         (gate, server)
     }
 
-    fn client(&self) -> (Arc<Gate>, quinn::ClientConfig) {
+    fn client(&self, crypto: &Arc<QuicClientConfig>) -> (Arc<Gate>, quinn::ClientConfig) {
         let factory = QueueDelayFactory::default();
         let gate = factory.gate();
-        let mut client = quinn::ClientConfig::new(self.client_crypto.clone());
+        let mut client = quinn::ClientConfig::new(crypto.clone());
         client.transport_config(self.transport(factory, 1));
         (gate, client)
     }
@@ -290,12 +305,28 @@ impl Transport for QuinnTransport {
         }
     }
 
-    async fn connect(
+    async fn connect(&self, addr: &SocketAddr) -> Result<QuinnLink, LinkError> {
+        self.reach(*addr, &self.links.client_crypto).await
+    }
+
+    async fn connect_to(&self, addr: &SocketAddr, peer: &PeerKey) -> Result<QuinnLink, LinkError> {
+        let crypto = self
+            .links
+            .client_crypto_of
+            .get(peer)
+            .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
+        self.reach(*addr, crypto).await
+    }
+}
+
+impl QuinnTransport {
+    async fn reach(
         &self,
-        addr: &SocketAddr,
-    ) -> Result<Link<QuinnSender, QuinnReceiver>, LinkError> {
+        addr: SocketAddr,
+        crypto: &Arc<QuicClientConfig>,
+    ) -> Result<QuinnLink, LinkError> {
         let mut dials = FuturesUnordered::new();
-        dials.push(self.dial(*addr));
+        dials.push(self.dial(addr, crypto));
         let mut started = 1;
         let mut wait = FRESH_DIAL_AFTER;
         loop {
@@ -314,18 +345,20 @@ impl Transport for QuinnTransport {
                 Ok(Some(Err(_))) => {}
                 Ok(None) => return Err(LinkError::new(LinkErrorKind::Transport)),
                 Err(_) => {
-                    dials.push(self.dial(*addr));
+                    dials.push(self.dial(addr, crypto));
                     started += 1;
                     wait = wait.saturating_mul(2);
                 }
             }
         }
     }
-}
 
-impl QuinnTransport {
-    async fn dial(&self, addr: SocketAddr) -> Result<QuinnLink, LinkError> {
-        let (gate, client) = self.links.client();
+    async fn dial(
+        &self,
+        addr: SocketAddr,
+        crypto: &Arc<QuicClientConfig>,
+    ) -> Result<QuinnLink, LinkError> {
+        let (gate, client) = self.links.client(crypto);
         let connection = self
             .endpoint
             .connect_with(client, addr, SERVER_NAME)

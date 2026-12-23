@@ -29,14 +29,22 @@ async fn driver_counts_an_undecodable_request() {
     let air = Air::new();
     let (a, _) = air.radio(1);
     let (b, _) = air.radio(2);
-    let mut sender =
-        messaging_node::start_with_static(&members::mesh_config([1; 32], &[[2; 32]]), vec![2], a)
-            .unwrap()
-            .node;
-    let receiver =
-        messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)
-            .unwrap()
-            .node;
+    let mut sender = messaging_node::start(
+        &members::mesh_config([1; 32], &[[2; 32]]),
+        messaging_node::Raw(a),
+        vec![2],
+        messaging_node::no_beacon,
+    )
+    .unwrap()
+    .node;
+    let receiver = messaging_node::start(
+        &members::mesh_config([2; 32], &[[1; 32]]),
+        messaging_node::Raw(b),
+        vec![],
+        messaging_node::no_beacon,
+    )
+    .unwrap()
+    .node;
     let started = start_on(receiver);
     let drive = async {
         while !sender.status().reachable.contains(&node(2)) {
@@ -65,7 +73,13 @@ async fn driver_counts_an_undecodable_request() {
 fn new_node() -> Result<(Air, StartedOn), Box<dyn std::error::Error>> {
     let air = Air::new();
     let (a, _) = air.radio(1);
-    let m = messaging_node::start_with_static(&members::mesh_config([1; 32], &[]), vec![], a)?.node;
+    let m = messaging_node::start(
+        &members::mesh_config([1; 32], &[]),
+        messaging_node::Raw(a),
+        vec![],
+        messaging_node::no_beacon,
+    )?
+    .node;
     Ok((air, start_on(m)))
 }
 fn new_task(assignee: EntityId, lifetime: Duration) -> NewTask {
@@ -494,12 +508,22 @@ fn connected_pair() -> Result<(Air, StartedOn, StartedOn), Box<dyn std::error::E
     let (a, _) = air.radio(1);
     let (b, _) = air.radio(2);
     let a = start_on(
-        messaging_node::start_with_static(&members::mesh_config([1; 32], &[[2; 32]]), vec![2], a)?
-            .node,
+        messaging_node::start(
+            &members::mesh_config([1; 32], &[[2; 32]]),
+            messaging_node::Raw(a),
+            vec![2],
+            messaging_node::no_beacon,
+        )?
+        .node,
     );
     let b = start_on(
-        messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)?
-            .node,
+        messaging_node::start(
+            &members::mesh_config([2; 32], &[[1; 32]]),
+            messaging_node::Raw(b),
+            vec![],
+            messaging_node::no_beacon,
+        )?
+        .node,
     );
     Ok((air, a, b))
 }
@@ -790,7 +814,13 @@ fn group(keys: &[u8]) -> Result<(Air, Vec<StartedOn>), Box<dyn std::error::Error
         let dial = (i + 2..=seeds.len()).collect();
         let config = members::mesh_config(*seed, &others);
         nodes.push(start_on(
-            messaging_node::start_with_static(&config, dial, radio)?.node,
+            messaging_node::start(
+                &config,
+                messaging_node::Raw(radio),
+                dial,
+                messaging_node::no_beacon,
+            )?
+            .node,
         ));
     }
     Ok((air, nodes))
@@ -967,9 +997,31 @@ fn beside_an_unpublished_node() -> Tested<(Box<dyn model::Messaging>, StartedOn,
     let config =
         |me: u8, others: [u8; 2]| members::mesh_config([me; 32], &others.map(|other| [other; 32]));
     Ok((
-        messaging_node::start_with_static(&config(1, [2, 3]), vec![2], first)?.node,
-        start_on(messaging_node::start_with_static(&config(2, [1, 3]), vec![3], second)?.node),
-        start_on(messaging_node::start_with_static(&config(3, [1, 2]), vec![], third)?.node),
+        messaging_node::start(
+            &config(1, [2, 3]),
+            messaging_node::Raw(first),
+            vec![2],
+            messaging_node::no_beacon,
+        )?
+        .node,
+        start_on(
+            messaging_node::start(
+                &config(2, [1, 3]),
+                messaging_node::Raw(second),
+                vec![3],
+                messaging_node::no_beacon,
+            )?
+            .node,
+        ),
+        start_on(
+            messaging_node::start(
+                &config(3, [1, 2]),
+                messaging_node::Raw(third),
+                vec![],
+                messaging_node::no_beacon,
+            )?
+            .node,
+        ),
     ))
 }
 
@@ -1245,25 +1297,28 @@ async fn beside_a_silent_author(
     let (first, _) = air.radio(1);
     let (second, _) = air.radio(2);
     let (third, _) = air.radio(3);
-    let mut silent = messaging_node::start_with_static(
+    let mut silent = messaging_node::start(
         &members::mesh_config([1; 32], &[[2; 32], [3; 32]]),
+        messaging_node::Raw(first),
         vec![2],
-        first,
+        messaging_node::no_beacon,
     )?
     .node;
     let owner = start_on(
-        messaging_node::start_with_static(
+        messaging_node::start(
             &members::mesh_config([2; 32], &[[1; 32], [3; 32]]),
+            messaging_node::Raw(second),
             vec![3],
-            second,
+            messaging_node::no_beacon,
         )?
         .node,
     );
     let other = start_on(
-        messaging_node::start_with_static(
+        messaging_node::start(
             &members::mesh_config([3; 32], &[[1; 32], [2; 32]]),
+            messaging_node::Raw(third),
             vec![],
-            third,
+            messaging_node::no_beacon,
         )?
         .node,
     );

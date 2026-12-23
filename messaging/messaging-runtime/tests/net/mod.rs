@@ -139,6 +139,8 @@ pub struct Net {
     pub untrusted: BTreeSet<(usize, usize)>,
     /// How often each node dialed each address, failed dials included.
     pub attempts: BTreeMap<(usize, usize), u64>,
+    /// How many times each node fails to accept, at once, before it accepts.
+    pub accept_errors: BTreeMap<usize, usize>,
     /// The attachment both ends of every new link are on, if any.
     pub attachment: Option<u32>,
     /// What the transport of every link samples when asked, `None` while it measures
@@ -162,12 +164,26 @@ impl Transport for MemTransport {
     type Receiver = MemReceiver;
 
     async fn accept(&self) -> Result<MemLink, LinkError> {
+        if let Ok(mut net) = self.net.lock()
+            && let Some(errors) = net.accept_errors.get_mut(&self.me)
+            && *errors > 0
+        {
+            *errors -= 1;
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
         self.inbox
             .lock()
             .await
             .recv()
             .await
             .ok_or(LinkError::new(LinkErrorKind::Closed))
+    }
+
+    async fn connect_to(&self, addr: &usize, peer: &PeerKey) -> Result<MemLink, LinkError> {
+        if self.keys.get(*addr).is_some_and(|key| key != peer) {
+            return Err(LinkError::new(LinkErrorKind::Untrusted));
+        }
+        self.connect(addr).await
     }
 
     async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {

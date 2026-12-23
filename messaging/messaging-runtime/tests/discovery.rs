@@ -11,9 +11,10 @@ pub mod segment;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use messaging_link::Preference;
+use messaging_link::{AttachmentId, BeaconEvent, Preference};
 use messaging_proto::ORDERED;
 use messaging_runtime::Notice;
+use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 
 use crate::net::{
@@ -101,6 +102,47 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         "{:?}: never linked over attachment 2",
         running.nodes[0].status()
     );
+    Ok(())
+}
+
+/// The beacon of each node reports nine addresses, one more than an announcement holds:
+/// the nodes announce the first eight, which are enough to link, and say once each time
+/// the attachment comes up that one was left out.
+#[tokio::test(start_paused = true)]
+async fn an_attachment_with_more_addresses_than_an_announcement_holds_is_announced_with_the_first()
+-> TestResult {
+    let (capture, _guard) = Capture::install();
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    for i in 0..2 {
+        let spec = Spec {
+            spare_addrs: 8,
+            interface_poll_ms: 100,
+            ..Spec::on_attachment_1(1)
+        };
+        running.start(Box::new(segment.start_with(i, spec)?.0));
+    }
+    let peer = segment.nodes.ids[1];
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "never linked: {:?}",
+        running.nodes[0].status()
+    );
+    let left_out = || -> Vec<Option<String>> {
+        capture
+            .seen()
+            .events_saying("beacon addresses left out")
+            .map(|e| e.field("left_out").map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(left_out(), vec![Some("1".to_owned()); 2]);
+    for up in [false, true] {
+        segment.set_attachment(1, 1, up)?;
+        running.advance(500).await?;
+    }
+    assert_eq!(left_out(), vec![Some("1".to_owned()); 3]);
     Ok(())
 }
 
@@ -275,5 +317,143 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
             "nothing announced on attachment {attachment}"
         );
     }
+    Ok(())
+}
+
+/// More errors than a node that pauses between them meets in a test, and few enough for
+/// one that does not to run through.
+const ERRORS: usize = 10_000;
+
+/// A beacon that fails at once whenever it is asked gives its thread back to whatever
+/// else runs on it: the node asks it again, and pauses in between.
+#[tokio::test(start_paused = true)]
+async fn a_node_pauses_between_the_errors_of_its_beacon() -> TestResult {
+    let segment = Segment::new(1)?;
+    let spec = Spec {
+        recv_errors: ERRORS,
+        ..Spec::on_attachment_1(1)
+    };
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(0, spec)?.0));
+    running.advance(1_000).await?;
+    let failed = ERRORS - segment.recv_errors(0)?;
+    assert!(
+        (2..=20).contains(&failed),
+        "the beacon failed {failed} times in a second"
+    );
+    Ok(())
+}
+
+/// A transport that fails at once whenever it is asked for a link lets whatever else is
+/// ready on its thread run between two errors.
+#[tokio::test(start_paused = true)]
+async fn a_node_gives_its_thread_back_between_the_errors_of_its_transport() -> TestResult {
+    let segment = Segment::new(1)?;
+    fail_to_accept(&segment, 0, ERRORS)?;
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(0, Spec::on_attachment_1(1))?.0));
+    running.advance(0).await?;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let net = segment.nodes.net.lock().map_err(|_| "poisoned")?;
+    let failed = ERRORS - net.accept_errors.get(&0).ok_or("no errors to accept")?;
+    assert!(
+        (2..=1_000).contains(&failed),
+        "the transport failed {failed} times in a hundred turns"
+    );
+    Ok(())
+}
+
+fn fail_to_accept(segment: &Segment, i: usize, errors: usize) -> TestResult {
+    let mut net = segment.nodes.net.lock().map_err(|_| "poisoned")?;
+    net.accept_errors.insert(i, errors);
+    Ok(())
+}
+
+/// Both nodes link within half a second although their beacons fail once first, and
+/// three hundred links fail to be accepted before the one that counts.
+#[tokio::test(start_paused = true)]
+async fn an_error_of_a_beacon_and_many_of_a_transport_barely_delay_a_link() -> TestResult {
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    for i in 0..2 {
+        fail_to_accept(&segment, i, 300)?;
+        let spec = Spec {
+            recv_errors: 1,
+            ..Spec::on_attachment_1(1)
+        };
+        running.start(Box::new(segment.start_with(i, spec)?.0));
+    }
+    let peer = segment.nodes.ids[1];
+    assert!(
+        running
+            .advance_until(0, 500, |s| s.adjacent.contains(&peer))
+            .await?,
+        "{:?}",
+        running.nodes[0].status()
+    );
+    Ok(())
+}
+
+/// A list of addresses none of which a node can use says nothing of where the node is:
+/// it keeps announcing the address reported before, so a peer that starts later links it.
+#[tokio::test(start_paused = true)]
+async fn an_attachment_reported_with_no_usable_address_keeps_the_ones_it_had() -> TestResult {
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(1, Spec::on_attachment_1(1))?.0));
+    running.advance(500).await?;
+    segment.say(
+        1,
+        BeaconEvent::AttachmentUp {
+            attachment: AttachmentId::from_raw(1),
+            addrs: vec![vec![0; 65]],
+            preference: Preference::default(),
+        },
+    )?;
+    running.advance(500).await?;
+    let undialable = Spec {
+        dialable: false,
+        ..Spec::on_attachment_1(1)
+    };
+    running.start(Box::new(segment.start_with(0, undialable)?.0));
+    let peer = segment.nodes.ids[0];
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "{:?}",
+        running.nodes[0].status()
+    );
+    Ok(())
+}
+
+/// A node uses no finding on an attachment it is not on, so it says nothing of the
+/// addresses left out of one, however many attachments the beacon names.
+#[tokio::test(start_paused = true)]
+async fn the_addresses_left_out_on_an_attachment_a_node_is_not_on_are_not_said() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(0, Spec::on_attachment_1(1))?.0));
+    running.advance(500).await?;
+    for attachment in 1..=50 {
+        segment.say(
+            0,
+            BeaconEvent::PeerFound {
+                attachment: AttachmentId::from_raw(attachment),
+                peer: segment.nodes.ids[1],
+                addrs: vec![vec![0; 65]],
+            },
+        )?;
+    }
+    running.advance(500).await?;
+    let seen = capture.seen();
+    let on: Vec<_> = seen
+        .events_saying("beacon addresses left out")
+        .map(|e| e.field("attachment"))
+        .collect();
+    assert_eq!(on, [Some("1")]);
     Ok(())
 }

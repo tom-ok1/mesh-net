@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
-use messaging_node::{Discovery, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
+use messaging_node::{MeshConfig, NodeId, Pattern, QuicConfig, Topic, no_beacon};
 use model_testkit::running::{Running, Source};
 use netem::Relay;
 
@@ -141,16 +141,18 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     let mut running = Running::default();
     let mut addrs = Vec::new();
     for (node, seed) in seeds.iter().enumerate() {
-        let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
-        quic.discovery = Discovery::Off;
-        if let Some(relay) = relays.get(node) {
-            quic.dial = vec![relay.addr()?];
-        }
-        let (started, local_addr) = messaging_node::start(
+        let quic = QuicConfig::new("127.0.0.1:0".parse()?);
+        let dial = match relays.get(node) {
+            Some(relay) => vec![relay.addr()?],
+            None => Vec::new(),
+        };
+        let started = messaging_node::start(
             &MeshConfig::new(*seed, MESH, issuer(), members.clone()),
             quic,
+            dial,
+            no_beacon,
         )?;
-        addrs.push(local_addr);
+        addrs.push(started.bound.local_addr);
         running.start(started.node);
     }
     let (first, second) = match (relays.first(), relays.get(1), addrs.get(1), addrs.get(2)) {

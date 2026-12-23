@@ -20,7 +20,7 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{Config, MeshConfig, NodeId, public_key, start_with_static};
+use messaging_node::{Config, MeshConfig, NodeId, Raw, no_beacon, public_key};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -152,9 +152,9 @@ where
     fast(&mut a_config);
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
-    let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
+    let a = messaging_node::start(&a_config, Raw(air.radio(1).0), Vec::new(), no_beacon)?;
     let a = coordination_node::start_on(a.node);
-    let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
+    let b = messaging_node::start(&b_config, Raw(air.radio(2).0), vec![1], no_beacon)?;
     let b = coordination_node::start_on(b.node);
     let a_sockets = meshd::Sockets {
         mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,
@@ -1507,7 +1507,9 @@ async fn malformed_task_id_is_rejected_before_waiting_for_an_entity() -> TestRes
     let issuer = issuer();
     let members = vec![issuer.issue(MESH, NodeId::from_raw(1), public_key(seed), 1)?];
     let config = MeshConfig::new(seed, MESH, issuer.public_key(), members);
-    let a = coordination_node::start_on(start_with_static(&config, vec![], air.radio(1).0)?.node);
+    let a = coordination_node::start_on(
+        messaging_node::start(&config, Raw(air.radio(1).0), vec![], no_beacon)?.node,
+    );
     let service = meshd::MeshService::new(a.handle);
     let req = pb::RunTaskRequest {
         task_id: vec![1; 15],

@@ -16,7 +16,12 @@ async fn start_a_node_on_the_member_records_of_a_file_and_publish_an_entity()
         .map(str::parse)
         .collect::<Result<_, _>>()?;
     let config = MeshConfig::new([7; 32], mesh, issuer, records);
-    let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
+    let node = coordination_node::start(
+        &config,
+        QuicConfig::new("[::]:7300".parse()?),
+        Vec::new(),
+        Discovery::default(),
+    )?;
     let coordination = node.handle.clone();
     let running = node.runner.run();
     coordination
@@ -66,8 +71,7 @@ fn two_generated_seeds_differ() -> Result<(), SeedError> {
 #[test]
 fn a_new_config_dials_nothing_discovers_and_has_the_default_tuning() -> Result<(), Box<dyn Error>> {
     let config = QuicConfig::new("[::]:7300".parse()?);
-    assert!(config.dial.is_empty());
-    assert_ne!(config.discovery, Discovery::Off);
+    assert_ne!(Discovery::default(), Discovery::Off);
     assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
     assert!(config.interface_preference.is_empty());
     Ok(())

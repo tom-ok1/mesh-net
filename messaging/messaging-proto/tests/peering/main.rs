@@ -1,11 +1,13 @@
 //! The rules of the coordinator of a node's links, checked by feeding one `Core`
 //! hand-made announcements and links and inspecting what its peering decides: what it
 //! announces and which announcements it accepts in `announcements`, whom it dials and
-//! which links it keeps in `connections`, and here the side of a `Core` they drive and
+//! which links it keeps in `connections`, what it makes of peers a beacon found without
+//! an announcement in `found`, and here the side of a `Core` they drive and
 //! the rules of its config.
 
 mod announcements;
 mod connections;
+mod found;
 
 use std::collections::BTreeMap;
 
@@ -112,6 +114,10 @@ impl PeeringSide {
 
     fn receive(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
         self.core.receive_announcement(now, attachment, bytes);
+    }
+
+    fn found(&mut self, now: Time, attachment: AttachmentId, peer: NodeId, addrs: AddrList) {
+        self.core.peer_found(now, attachment, peer, addrs);
     }
 
     /// Brings up a link to `peer` and names it `link`; whether the node took it.

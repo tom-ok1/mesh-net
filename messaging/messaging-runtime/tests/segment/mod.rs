@@ -21,8 +21,10 @@ pub struct Member {
     pub reported: BTreeSet<u32>,
     pub preferences: BTreeMap<u32, Preference>,
     pub dialable: bool,
+    pub spare_addrs: usize,
     pub sent: BTreeMap<u32, u64>,
     pub stalled: bool,
+    pub recv_errors: usize,
 }
 
 #[derive(Debug, Default)]
@@ -101,11 +103,12 @@ impl Beacon for MemBeacon {
             .get_mut(&self.me)
             .ok_or(LinkError::new(LinkErrorKind::Closed))?;
         for index in me.wanted.difference(&me.reported) {
-            let addrs = if me.dialable {
+            let mut addrs = if me.dialable {
                 vec![addr_on(*index, self.me)]
             } else {
                 Vec::new()
             };
+            addrs.extend((0..me.spare_addrs).map(|spare| format!("spare {spare}").into_bytes()));
             drop(me.events.send(BeaconEvent::AttachmentUp {
                 attachment: AttachmentId::from_raw(*index),
                 addrs,
@@ -122,6 +125,13 @@ impl Beacon for MemBeacon {
     }
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        if let Ok(mut bus) = self.bus.lock()
+            && let Some(me) = bus.members.get_mut(&self.me)
+            && me.recv_errors > 0
+        {
+            me.recv_errors -= 1;
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
         self.rx
             .lock()
             .await
@@ -138,9 +148,13 @@ pub struct Spec {
     /// The preference the beacon reports each attachment with, the default if absent.
     pub preferences: BTreeMap<u32, Preference>,
     pub dialable: bool,
+    /// How many addresses the beacon reports beside the one the node is dialed at.
+    pub spare_addrs: usize,
     pub max_neighbors: usize,
     pub dial: Vec<usize>,
     pub interface_poll_ms: u64,
+    /// How many times the beacon fails to receive, at once, before it receives.
+    pub recv_errors: usize,
 }
 
 impl Spec {
@@ -151,9 +165,11 @@ impl Spec {
             attachments: vec![1],
             preferences: BTreeMap::new(),
             dialable: true,
+            spare_addrs: 0,
             max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
             interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
+            recv_errors: 0,
         }
     }
 }
@@ -200,8 +216,10 @@ impl Segment {
                 reported: BTreeSet::new(),
                 preferences: spec.preferences,
                 dialable: spec.dialable,
+                spare_addrs: spec.spare_addrs,
                 sent: BTreeMap::new(),
                 stalled: false,
+                recv_errors: spec.recv_errors,
             },
         );
         let beacon = MemBeacon {
@@ -254,6 +272,23 @@ impl Segment {
     pub fn stall_beacon(&self, i: usize) -> TestResult {
         let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
         bus.members.get_mut(&i).ok_or("no such member")?.stalled = true;
+        Ok(())
+    }
+
+    /// How many of its errors to receive node `i`'s beacon has yet to give.
+    pub fn recv_errors(&self, i: usize) -> TestResult<usize> {
+        let bus = self.bus.lock().map_err(|_| "poisoned")?;
+        Ok(bus.members.get(&i).ok_or("no such member")?.recv_errors)
+    }
+
+    /// Has node `i`'s beacon give `event`.
+    pub fn say(&self, i: usize, event: BeaconEvent) -> TestResult {
+        let bus = self.bus.lock().map_err(|_| "poisoned")?;
+        let member = bus.members.get(&i).ok_or("no such member")?;
+        member
+            .events
+            .send(event)
+            .map_err(|_| "the beacon is gone")?;
         Ok(())
     }
 

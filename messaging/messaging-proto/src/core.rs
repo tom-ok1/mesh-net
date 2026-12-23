@@ -186,6 +186,23 @@ impl Core {
         self.settle(now);
     }
 
+    #[must_use]
+    pub fn may_find(&self, attachment: AttachmentId, peer: NodeId) -> bool {
+        self.peering.may_find(attachment, peer)
+    }
+
+    pub fn peer_found(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        peer: NodeId,
+        addrs: AddrList,
+    ) {
+        self.peering
+            .found(now, attachment, peer, addrs, self.node.links());
+        self.settle(now);
+    }
+
     pub fn attachment_up(
         &mut self,
         now: Time,
