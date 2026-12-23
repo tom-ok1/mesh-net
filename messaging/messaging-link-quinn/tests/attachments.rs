@@ -10,6 +10,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use messaging_link::{
     AttachmentId, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, NetworkName,
     NodeId, Transport,
@@ -279,6 +281,69 @@ async fn an_address_is_dialed_over_the_interface_whose_subnet_holds_it() -> Test
     );
     assert_eq!(dialed??.attachment, Some(WWAN));
     Ok(())
+}
+
+/// The most handshakes a node has in progress on one network.
+const HANDSHAKES: usize = 64;
+
+/// Strangers send the first datagram of a dial to one network and then nothing more, as
+/// anyone on it can. Each takes a handshake until it has been idle for ten seconds.
+#[tokio::test]
+async fn dials_that_stall_on_one_network_hold_up_no_dial_on_another() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let (a, b) = (on_both(1, &host).await?, on_both(2, &host).await?);
+    let at = |text| -> TestResult<(NetworkName, SocketAddr)> {
+        let network = name(text)?;
+        Ok((network, *b.at.get(&network).ok_or("b is not on it")?))
+    };
+    let (_, radio) = at("radio")?;
+
+    let nowhere = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let to_nowhere = nowhere.local_addr()?.into();
+    let members = messaging_testkit::members(&[9])?;
+    let stranger = QuinnTransport::bind("127.0.0.1:0".parse()?, [9; 32], &members)?;
+    let mut dials: FuturesUnordered<_> = (0..HANDSHAKES)
+        .map(|_| stranger.connect(&to_nowhere))
+        .collect();
+    let stalling = async {
+        let mut silent = Vec::new();
+        let mut datagram = [0; 2_048];
+        while silent.len() < HANDSHAKES {
+            let (len, _) = nowhere.recv_from(&mut datagram).await?;
+            let from = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            from.send_to(datagram.get(..len).ok_or("too long")?, radio)
+                .await?;
+            silent.push(from);
+        }
+        Ok::<_, Box<dyn std::error::Error>>(silent)
+    };
+    let _silent = tokio::select! {
+        silent = timeout(PATIENCE, stalling) => silent??,
+        ended = dials.next() => return Err(format!("a dial to nowhere ended: {ended:?}").into()),
+    };
+    drop(dials);
+
+    for (text, patience, reached) in [("radio", QUIET, false), ("wan", PATIENCE, true)] {
+        let (network, there) = at(text)?;
+        let to = QuicAddr::on(network, there);
+        let dialed = tokio::select! {
+            dialed = timeout(patience, a.transport.connect(&to)) => dialed,
+            accepted = accepting(&b.transport) => return Err(accepted.into()),
+        };
+        assert_eq!(dialed.is_ok_and(|link| link.is_ok()), reached, "{text}");
+    }
+    Ok(())
+}
+
+/// Accepts links until accepting fails, which it says.
+async fn accepting(transport: &QuinnTransport) -> LinkError {
+    let mut links = Vec::new();
+    loop {
+        match transport.accept().await {
+            Ok(link) => links.push(link),
+            Err(error) => return error,
+        }
+    }
 }
 
 const ALPN: &[u8] = b"mesh/4";

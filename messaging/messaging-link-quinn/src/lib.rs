@@ -40,6 +40,7 @@ use nix::errno::Errno;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use congestion::{Gate, QueueDelayFactory};
 use endpoints::{Endpoints, Listener, Route};
@@ -55,7 +56,7 @@ const HANDSHAKE_LANE: Lane = match Lane::new(0) {
 };
 const LENGTH_PREFIX: usize = 4;
 const LINK_ENDED: VarInt = VarInt::from_u32(1);
-const MAX_PENDING_HANDSHAKES: usize = 64;
+const MAX_PENDING_HANDSHAKES_OF_A_NETWORK: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
 const TLS_ALERTS: std::ops::RangeInclusive<u64> = 0x100..=0x1ff;
@@ -127,8 +128,26 @@ pub struct QuinnTransport {
 
 #[derive(Default)]
 struct Accepting {
-    dials: SelectAll<BoxStream<'static, (Listener, quinn::Incoming)>>,
+    dials: SelectAll<BoxStream<'static, InboundDial>>,
     pending: FuturesUnordered<Handshake>,
+    room: BTreeMap<NetworkName, Arc<Semaphore>>,
+}
+
+struct InboundDial {
+    dial: quinn::Incoming,
+    listener: Listener,
+    place: OwnedSemaphorePermit,
+}
+
+impl Accepting {
+    fn listen(&mut self, listener: Listener) {
+        let network = listener.on.map_or(NetworkName::DEFAULT, |(_, on)| on);
+        let room = self
+            .room
+            .entry(network)
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_OF_A_NETWORK)));
+        self.dials.push(dials(listener, Arc::clone(room)));
+    }
 }
 
 impl fmt::Debug for QuinnTransport {
@@ -210,10 +229,16 @@ impl QuinnTransport {
     }
 }
 
-fn dials(listener: Listener) -> BoxStream<'static, (Listener, quinn::Incoming)> {
-    unfold(listener, |listener| async move {
-        let incoming = listener.endpoint.accept().await?;
-        Some(((listener.clone(), incoming), listener))
+fn dials(listener: Listener, room: Arc<Semaphore>) -> BoxStream<'static, InboundDial> {
+    unfold((listener, room), |(listener, room)| async move {
+        let dial = listener.endpoint.accept().await?;
+        let place = Arc::clone(&room).acquire_owned().await.ok()?;
+        let inbound = InboundDial {
+            dial,
+            listener: listener.clone(),
+            place,
+        };
+        Some((inbound, (listener, room)))
     })
     .boxed()
 }
@@ -338,19 +363,16 @@ impl Transport for QuinnTransport {
 
     async fn accept(&self) -> Result<QuinnLink, LinkError> {
         let mut accepting = self.accepting.lock().await;
-        let Accepting {
-            dials: incoming,
-            pending,
-        } = &mut *accepting;
         loop {
             for listener in self.endpoints.take_fresh() {
-                incoming.push(dials(listener));
+                accepting.listen(listener);
             }
+            let Accepting { dials, pending, .. } = &mut *accepting;
             tokio::select! {
                 () = self.endpoints.opened() => {}
-                Some((listener, dial)) = incoming.next(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                Some(inbound) = dials.next() => {
                     let links = self.endpoints.links().clone();
-                    pending.push(Box::pin(inbound_handshake(dial, listener, links)));
+                    pending.push(Box::pin(inbound_handshake(inbound, links)));
                 }
                 Some(finished) = pending.next() => {
                     if let Ok(link) = finished {
@@ -502,12 +524,15 @@ async fn open_stream(connection: &Connection) -> Result<(SendStream, RecvStream)
 }
 
 async fn inbound_handshake(
-    incoming: quinn::Incoming,
-    listener: Listener,
+    InboundDial {
+        dial,
+        listener,
+        place: _place,
+    }: InboundDial,
     links: Links,
 ) -> Result<QuinnLink, LinkError> {
     let (gate, server) = links.server();
-    let connection = incoming
+    let connection = dial
         .accept_with(Arc::new(server))
         .map_err(transport_error)?
         .await
