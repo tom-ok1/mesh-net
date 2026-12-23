@@ -22,6 +22,7 @@ pub struct Member {
     pub networks: BTreeMap<u32, NetworkName>,
     pub dialable: bool,
     pub spare_addrs: usize,
+    pub spare_routable: usize,
     pub sent: BTreeMap<u32, u64>,
     pub stalled: bool,
     pub recv_errors: usize,
@@ -123,7 +124,7 @@ impl Beacon for MemBeacon {
                         .copied()
                         .unwrap_or(NetworkName::DEFAULT),
                     addrs,
-                    routable: Vec::new(),
+                    routable: spare(me.spare_routable).collect(),
                 }),
             );
         }
@@ -162,6 +163,8 @@ pub struct Spec {
     pub dialable: bool,
     /// How many addresses the beacon reports beside the one the node is dialed at.
     pub spare_addrs: usize,
+    /// How many addresses the beacon reports that any node on the network can dial.
+    pub spare_routable: usize,
     pub max_neighbors: usize,
     pub dial: Vec<usize>,
     pub interface_poll_ms: u64,
@@ -178,6 +181,7 @@ impl Spec {
             networks: BTreeMap::new(),
             dialable: true,
             spare_addrs: 0,
+            spare_routable: 0,
             max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
             interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
@@ -229,6 +233,7 @@ impl Segment {
                 networks: spec.networks,
                 dialable: spec.dialable,
                 spare_addrs: spec.spare_addrs,
+                spare_routable: spec.spare_routable,
                 sent: BTreeMap::new(),
                 stalled: false,
                 recv_errors: spec.recv_errors,

@@ -145,6 +145,39 @@ async fn an_attachment_with_more_addresses_than_an_announcement_holds_is_announc
     Ok(())
 }
 
+/// The beacon of each node reports nine addresses that any node on the network can dial,
+/// one more than a statement holds. The attachment comes up all the same, and the node
+/// says once that one was left out.
+#[tokio::test(start_paused = true)]
+async fn an_attachment_with_more_routable_addresses_than_a_statement_holds_comes_up() -> TestResult
+{
+    let (capture, _guard) = Capture::install();
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    for i in 0..2 {
+        let spec = Spec {
+            spare_routable: 9,
+            ..Spec::on_attachment_1(1)
+        };
+        running.start(Box::new(segment.start_with(i, spec)?.0));
+    }
+    let peer = segment.nodes.ids[1];
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "never linked: {:?}",
+        running.nodes[0].status()
+    );
+    let seen = capture.seen();
+    let left_out: Vec<_> = seen
+        .events_saying("beacon addresses left out")
+        .map(|e| (e.field("reported"), e.field("kept"), e.field("left_out")))
+        .collect();
+    assert_eq!(left_out, [(Some("routable"), Some("8"), Some("1")); 2]);
+    Ok(())
+}
+
 /// Node 0, whose beacon reports attachment 2 on a cheaper network than attachment 1, is
 /// linked to node 1 over attachment 1 and then hears it on attachment 2: it dials node 1
 /// there too, the transport hands the new link on that network, and what waits for node

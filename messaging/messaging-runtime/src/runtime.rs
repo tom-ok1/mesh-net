@@ -140,6 +140,30 @@ enum Phase {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reported {
+    Announced,
+    Routable,
+    OfPeer(NodeId),
+}
+
+impl Reported {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Announced => "announced",
+            Self::Routable => "routable",
+            Self::OfPeer(_) => "of_peer",
+        }
+    }
+
+    fn peer(self) -> Option<NodeId> {
+        match self {
+            Self::Announced | Self::Routable => None,
+            Self::OfPeer(peer) => Some(peer),
+        }
+    }
+}
+
 pub struct LinkRuntime<T: Transport, B> {
     core: Core,
     transport: Arc<T>,
@@ -159,7 +183,7 @@ pub struct LinkRuntime<T: Transport, B> {
     requests: BTreeMap<RequestId, Span>,
     timed_out: BTreeMap<RequestId, Timeout>,
     ending: BTreeMap<LinkId, Span>,
-    left_out_said: BTreeSet<(AttachmentId, Option<NodeId>)>,
+    left_out_said: BTreeSet<(AttachmentId, Reported)>,
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
@@ -657,7 +681,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 peer,
                 addrs,
             } => {
-                let addrs = self.usable(attachment, Some(peer), addrs);
+                let addrs = self.usable(attachment, Reported::OfPeer(peer), addrs);
                 self.core.peer_found(now, attachment, peer, addrs);
             }
             BeaconEvent::AttachmentUp {
@@ -666,11 +690,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 addrs,
                 routable,
             } => {
-                let addrs = self.usable(attachment, None, addrs);
-                if let Ok(routable) = AddrList::new(routable) {
-                    self.core
-                        .attachment_up(now, attachment, network, addrs, routable);
-                }
+                let addrs = self.usable(attachment, Reported::Announced, addrs);
+                let routable = self.usable(attachment, Reported::Routable, routable);
+                self.core
+                    .attachment_up(now, attachment, network, addrs, routable);
             }
             BeaconEvent::AttachmentDown { attachment } => {
                 self.left_out_said.retain(|(on, _)| *on != attachment);
@@ -683,19 +706,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     fn usable(
         &mut self,
         attachment: AttachmentId,
-        peer: Option<NodeId>,
+        reported: Reported,
         addrs: Vec<Vec<u8>>,
     ) -> AddrList {
         let (addrs, left_out) = AddrList::first_usable(addrs);
         let members = self.core.membership();
+        let peer = reported.peer();
         if left_out > 0
             && peer.is_none_or(|peer| members.contains(&peer))
-            && self.left_out_said.insert((attachment, peer))
+            && self.left_out_said.insert((attachment, reported))
         {
             warn!(
                 target: TARGET,
                 attachment = attachment.as_raw(),
                 peer = peer.map(display),
+                reported = reported.as_str(),
                 kept = addrs.as_slice().len(),
                 left_out,
                 "beacon addresses left out"
