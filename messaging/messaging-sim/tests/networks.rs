@@ -980,6 +980,75 @@ fn a_seed_whose_node_is_linked_already_is_not_dialed_again() -> TestResult {
     Ok(())
 }
 
+/// Six nodes come onto a routed network `apart_ms` after one another, `latency_ms` one
+/// way, and dial its two seeds and each other, so that some pairs end up with a link from
+/// either side. From the start every node sends to every other it has a route to, every
+/// 20 ms. Gives the links made, the messages sent and how many of them were lost.
+fn sent_while_joining(
+    seed: u64,
+    latency_ms: u64,
+    apart_ms: u64,
+    topology: Topology,
+) -> TestResult<(u64, usize, usize)> {
+    const NODES: usize = 6;
+    let networks = [Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1])];
+    let mut sim = fleet(seed, NODES, false, topology, &networks)?;
+    sim.set_path(0, Path::new(latency_ms, 0, 0)?);
+    let mut sent = 0;
+    for ms in (0..30_000).step_by(20) {
+        for node in 0..NODES {
+            if ms == u64::try_from(node)? * apart_ms {
+                sim.attach(node, 0);
+            }
+        }
+        for (from, to) in pairs(NODES) {
+            sent += usize::from(sim.notify(from, to, None, b"x").is_ok());
+        }
+        sim.run_for(20)?;
+    }
+    sim.run_for(3_000)?;
+    for (a, b) in pairs(NODES) {
+        assert_eq!(sim.links_between(a, b).len(), 1, "{a} and {b}, seed {seed}");
+    }
+    let heard: usize = (0..NODES)
+        .map(|node| {
+            let events = sim.events(node).iter();
+            events
+                .filter(|(_, event)| matches!(event, Event::Notification { .. }))
+                .count()
+        })
+        .sum();
+    Ok((sim.links_created(), sent, sent - heard))
+}
+
+/// Every ordered pair of `n` nodes.
+fn pairs(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n).flat_map(move |a| (0..n).filter(move |b| *b != a).map(move |b| (a, b)))
+}
+
+/// Of two links between a pair one gives way, and it may have carried for a while by the
+/// time the other is up. No message is lost with it, and one link stays.
+#[test]
+fn of_two_links_between_a_pair_the_one_that_gives_way_loses_no_message() -> TestResult {
+    for topology in [Topology::Adaptive, Topology::Fixed] {
+        for latency_ms in [40, 300] {
+            let (mut spare, mut lost) = (0, 0);
+            for (seed, apart_ms) in (0..6).flat_map(|seed| [(seed, 20), (seed, 200), (seed, 1_000)])
+            {
+                let (links, _, missing) = sent_while_joining(seed, latency_ms, apart_ms, topology)?;
+                spare += links - 15;
+                lost += missing;
+            }
+            assert!(spare > 5, "only {spare} pairs had two links");
+            assert_eq!(
+                lost, 0,
+                "at {latency_ms} ms, {topology:?}, {spare} links gave way"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Eleven nodes at rest on a routed network, `latency_ms` one way, and a twelfth that
 /// joins: the links that become redundant are released while every node sends to
 /// another every 50 ms for a minute. Gives the links released and what was lost.

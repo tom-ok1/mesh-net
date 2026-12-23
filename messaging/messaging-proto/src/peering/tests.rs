@@ -351,6 +351,7 @@ fn review(node: &mut Node, peering: &mut Peering, now: Time) -> (Vec<LinkId>, Ve
                 retired.push(link);
             }
             PeeringOutput::Close { .. }
+            | PeeringOutput::GiveWay { .. }
             | PeeringOutput::Announce { .. }
             | PeeringOutput::Dial(_) => {}
         }

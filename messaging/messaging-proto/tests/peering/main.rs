@@ -9,6 +9,7 @@ mod announcements;
 mod connections;
 mod found;
 mod networks;
+mod rivals;
 
 use std::collections::BTreeMap;
 
@@ -192,6 +193,30 @@ impl PeeringSide {
             });
             self.core.receive(now, given, &hello.encode());
         }
+    }
+
+    /// Hands the node `frame` on `link`.
+    fn hears(&mut self, now: Time, link: LinkId, frame: &Frame) {
+        if let Some(given) = self.given.get(&link).copied() {
+            self.core.receive(now, given, &frame.encode());
+        }
+    }
+
+    /// The frames the node has for `link`.
+    fn says(&mut self, now: Time, link: LinkId) -> TestResult<Vec<Frame>> {
+        let given = *self.given.get(&link).ok_or("no such link")?;
+        let mut frames = Vec::new();
+        while let Some((sending, bytes)) = self.core.poll_transmit(now, given) {
+            self.core.sent(now, sending);
+            frames.push(Frame::decode(&bytes)?);
+        }
+        Ok(frames)
+    }
+
+    /// The link that what is for `peer` leaves on, if it is a neighbour.
+    fn sends_on(&self, peer: NodeId) -> Option<LinkId> {
+        let route = self.core.routes().into_iter().find(|to| to.dst == peer)?;
+        self.named.get(&LinkId::from_raw(route.link)).copied()
     }
 
     fn link_down(&mut self, now: Time, link: LinkId) {

@@ -321,6 +321,11 @@ impl Node {
         }
     }
 
+    pub(crate) fn give_way(&mut self, now: Time, id: LinkId) {
+        let change = self.links.give_way(id);
+        self.after_change(now, change);
+    }
+
     pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
         self.at(now);
         self.burst = 0;

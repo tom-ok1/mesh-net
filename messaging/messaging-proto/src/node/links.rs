@@ -24,6 +24,7 @@ pub(crate) struct Link {
     hello: Option<Hello>,
     release: Release,
     listing: Listing,
+    gives_way: bool,
     in_flight: BytesInFlight,
     carried_lsa: bool,
 }
@@ -66,6 +67,7 @@ impl Link {
             hello: None,
             release: Release::new(me, peer),
             listing: Listing::NotYet,
+            gives_way: false,
             in_flight: BytesInFlight::new(),
             carried_lsa: false,
         }
@@ -76,6 +78,15 @@ impl Link {
             peer: self.peer,
             network: self.network,
         }
+    }
+
+    pub(crate) fn is_heard(&self) -> bool {
+        let hello = self.hello.as_ref();
+        hello.is_some_and(|hello| hello.state != HelloState::Unheard)
+    }
+
+    pub(crate) fn gives_way(&self) -> bool {
+        self.gives_way
     }
 
     pub(crate) fn dialed_by(&self, me: NodeId) -> NodeId {
@@ -97,10 +108,6 @@ impl Link {
             .then_some(hello.window.quality)
     }
 
-    pub(crate) fn is_retiring(&self) -> bool {
-        self.hello.is_some() && !self.release.is_used()
-    }
-
     pub(crate) fn two_way_since(&self) -> Option<Time> {
         self.hello.as_ref()?.two_way_since
     }
@@ -111,6 +118,20 @@ impl Link {
 
     pub(crate) fn peer_offers_release(&self) -> bool {
         self.release.peer_offers()
+    }
+
+    fn propose(&mut self, release: bool) {
+        if self.release.propose(release)
+            && let Some(hello) = &mut self.hello
+        {
+            hello.owed = true;
+        }
+    }
+
+    fn stay(&mut self) {
+        if std::mem::take(&mut self.gives_way) {
+            self.propose(false);
+        }
     }
 
     fn lose_two_way(&mut self, state: HelloState) {
@@ -359,6 +380,7 @@ impl Links {
         let carried_lsa = link.carried_lsa;
         let handed = link.handed();
         link.in_flight.clear();
+        self.settle_rivals(peer);
         self.reselect(peer);
         let peers = Peers::between(&before, &self.quality(peer, network));
         let queue = if self.links_to(peer).is_empty() {
@@ -458,13 +480,11 @@ impl Links {
     }
 
     pub(super) fn offer_release(&mut self, id: LinkId, release: bool) -> Option<Change> {
-        self.change(id, |link| {
-            if link.release.propose(release)
-                && let Some(hello) = &mut link.hello
-            {
-                hello.owed = true;
-            }
-        })
+        self.change(id, |link| link.propose(release))
+    }
+
+    pub(super) fn give_way(&mut self, id: LinkId) -> Option<Change> {
+        self.change(id, |link| link.gives_way = true)
     }
 
     pub(super) fn retire(&mut self, id: LinkId) -> Option<Change> {
@@ -487,11 +507,61 @@ impl Links {
         let was_up = self.is_up(peer);
         let before = self.quality(peer, network);
         change(self.by_id.get_mut(&id)?);
+        self.settle_rivals(peer);
         self.reselect(peer);
         Some(Change {
             came_up: (!was_up && self.is_up(peer)).then_some(peer),
             peers: Peers::between(&before, &self.quality(peer, network)),
         })
+    }
+
+    fn settle_rivals(&mut self, peer: NodeId) {
+        let yielding: Vec<LinkId> = self
+            .by_id
+            .iter()
+            .filter(|(_, link)| link.peer == peer && link.gives_way && link.hello.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in yielding {
+            self.settle_rival(id);
+        }
+    }
+
+    fn settle_rival(&mut self, id: LinkId) -> Option<()> {
+        let rival = self.rival_of(id);
+        let link = self.by_id.get_mut(&id)?;
+        let Some(rival) = rival else {
+            link.stay();
+            return None;
+        };
+        let (leads, is_offered) = (link.release.is_led_here(), link.release.peer_offers());
+        let rival_is_offered = self.by_id.get(&rival)?.release.peer_offers();
+        let (gives_way, stays) = if !leads && rival_is_offered && !is_offered {
+            (rival, id)
+        } else {
+            (id, rival)
+        };
+        let stays = self.by_id.get_mut(&stays)?;
+        stays.stay();
+        let stands_in = stays.quality().is_some();
+        let link = self.by_id.get_mut(&gives_way)?;
+        link.gives_way = true;
+        if leads || link.release.peer_offers() {
+            link.propose(true);
+        }
+        if stands_in {
+            link.release.retire();
+        }
+        Some(())
+    }
+
+    fn rival_of(&self, id: LinkId) -> Option<LinkId> {
+        let on = self.by_id.get(&id)?.peer_on();
+        self.by_id
+            .iter()
+            .filter(|(_, link)| link.peer_on() == on && !link.gives_way && link.hello.is_some())
+            .map(|(rival, _)| *rival)
+            .find(|rival| *rival != id)
     }
 
     fn quality(&self, peer: NodeId, network: NetworkName) -> Option<Quality> {
@@ -646,10 +716,11 @@ impl Links {
             .filter(|(_, link)| link.peer == peer)
             .filter_map(|(id, link)| {
                 let cost = cost_of(link, link.quality()?);
-                Some((link.listing == Listing::Withdrawn, cost, *id))
+                let is_left = link.listing == Listing::Withdrawn;
+                Some(((is_left, cost, link.gives_way), *id))
             })
-            .min_by_key(|(gone, cost, id)| (*gone, *cost, Some(*id) != adjacency.current, *id))
-            .map(|(_, _, id)| id);
+            .min_by_key(|(rank, id)| (*rank, Some(*id) != adjacency.current, *id))
+            .map(|(_, id)| id);
     }
 }
 

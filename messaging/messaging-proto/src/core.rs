@@ -522,6 +522,7 @@ impl Core {
                     self.node.offer_release(now, link, release);
                 }
                 PeeringOutput::Retire { link } => self.node.retire(now, link),
+                PeeringOutput::GiveWay { link } => self.node.give_way(now, link),
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),

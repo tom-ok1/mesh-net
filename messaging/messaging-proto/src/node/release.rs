@@ -47,6 +47,10 @@ impl Release {
         }
     }
 
+    pub(super) fn is_led_here(&self) -> bool {
+        self.end == End::Lower
+    }
+
     pub(super) fn is_used(&self) -> bool {
         matches!(self.stage, Stage::Kept | Stage::Offered(_))
     }
