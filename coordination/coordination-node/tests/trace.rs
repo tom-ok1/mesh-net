@@ -1070,9 +1070,7 @@ mod link_local {
     use std::time::Duration;
 
     use coordination_node::{Discovery, RuntimeError};
-    use messaging_node::{
-        InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig, link_local,
-    };
+    use messaging_node::{InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig};
 
     use super::{TestResult, members, node_id, node_in, pass};
     use model_testkit::capture::{Capture, Seen};
@@ -1192,7 +1190,7 @@ mod link_local {
         Ok(())
     }
 
-    /// The table reaches the beacon messaging-node builds. Linked to a peer over
+    /// The table reaches the beacon `coordination_node::start` builds. Linked to a peer over
     /// `::1`, which no table ranks, the node whose table ranks the link-local interface
     /// higher dials the peer again over it once it hears the peer there, though its id is the higher
     /// one, which dials no peer it has no link to, and keeps the first link. The
@@ -1215,16 +1213,14 @@ mod link_local {
             };
             let mut quic = QuicConfig::new(any_port());
             quic.interface_preference = interface_preference;
-            let named = InterfaceSelection::Named(vec![interface.clone()]);
-            let started =
-                messaging_node::start(&config, quic, dial, link_local(named, BEACON_PORT))?;
-            let local_addr = started.bound.local_addr;
-            Ok((
-                coordination_node::start_on(started.node)?,
-                local_addr.port(),
-            ))
+            let discovery = Discovery::LinkLocal {
+                interfaces: InterfaceSelection::Named(vec![interface.clone()]),
+                port: BEACON_PORT,
+            };
+            Ok(coordination_node::start(&config, quic, dial, discovery)?)
         };
-        let (h, h_port) = node(SH, Vec::new(), ranking(&interface))?;
+        let h = node(SH, Vec::new(), ranking(&interface))?;
+        let h_port = h.local_addr.port();
         let h_runner = h.runner.run();
         tokio::pin!(h_runner);
         beside(&mut h_runner, async {
@@ -1233,7 +1229,7 @@ mod link_local {
         })
         .await?;
         let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, h_port));
-        let (l, _) = node(SL, vec![loopback], BTreeMap::new())?;
+        let l = node(SL, vec![loopback], BTreeMap::new())?;
         let runners = async {
             let (h, l) = tokio::join!(h_runner, l.runner.run());
             h.and(l)
