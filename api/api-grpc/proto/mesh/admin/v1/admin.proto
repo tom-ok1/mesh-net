@@ -222,8 +222,8 @@ message Link {
   optional uint32 attachment = 4;
   // The name of the network it runs over, from the [[network]] of the
   // configuration file that holds the interface; "default" when it names none.
-  // Two nodes keep at most one link on each network they share, and for a moment a
-  // second one that takes over from the first.
+  // Two nodes keep at most one link on each network they share, and for at most
+  // four minutes a second one that takes over from the first.
   string network = 5;
   // This node has heard the peer's Hello on it.
   bool heard = 6;
