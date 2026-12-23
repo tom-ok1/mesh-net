@@ -981,6 +981,51 @@ fn a_seed_whose_node_closes_the_dial_is_held_while_the_two_are_linked() -> TestR
     Ok(())
 }
 
+/// The link a seed is served by ends before it was stable, so the seed waits as after any
+/// link that ended at once.
+#[test]
+fn a_seed_whose_node_closed_the_dial_backs_off_when_their_young_link_ends() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = peering_side(high, &[1, 2])?;
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(1), id(low), Some(ATTACHMENT), accepted));
+    d.link_adjacent(Time::ZERO, link(1));
+    let seed = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    d.dial_closed(at(100), DialTarget::Static(seed), low);
+    let ended = 200;
+    d.link_down(at(ended), link(1));
+    let shortest = CONFIG.backoff_min_ms / 2;
+    let early = run(&mut d, at(ended), at(ended + shortest - 10), 10);
+    assert_eq!(static_dials(&early), []);
+    let late = at(ended + CONFIG.backoff_min_ms);
+    let then = run(&mut d, at(ended + shortest), late, 10);
+    assert_eq!(static_dials(&then), [seed]);
+    Ok(())
+}
+
+/// Node 2 at the seed has no room for this node, and 3 already leads to it on that
+/// network: from the dial it closed on, the seed is held.
+#[test]
+fn a_seed_whose_node_closes_the_dial_is_held_by_a_path_that_was_there() -> TestResult {
+    let mut d = peering_side(1, &[1, 2, 3])?;
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(Time::ZERO, link(3), id(3), Some(ATTACHMENT), accepted));
+    d.link_adjacent(Time::ZERO, link(3));
+    for (origin, peers) in [(2, &[3][..]), (3, &[1, 2])] {
+        let networks = table(&[(DEFAULT, &[], peers)])?;
+        d.states(Time::ZERO, link(3), (origin, 1, u32::MAX), networks)?;
+    }
+    let seed = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    d.dial_closed(at(100), DialTarget::Static(seed), 2);
+    let state = Some((CandidateState::NotSelected, false));
+    assert_eq!(seed_state(&d, at(100)), state);
+    let held = run(&mut d, at(100), at(60_000), 100);
+    assert_eq!(static_dials(&held), [], "dialed though 3 leads there");
+    Ok(())
+}
+
 /// The node at the seed has no room and the two have no link: the seed is dialed again
 /// after the backoff of a link that ended at once, and shows whom it reached.
 #[test]
