@@ -53,3 +53,48 @@ fn a_pair_loses_no_message_however_many_links_it_gets_and_ends_with_one() -> Tes
     );
     Ok(())
 }
+
+/// The path is a radio of 9.6 kbit/s with 1 s one way, which one node at a time sends on. The
+/// higher id linked first, each end puts a message of 60 KiB on that link, which takes 51 s
+/// to leave, and then the link of the lower id comes up and gets as much to carry before
+/// the first is empty. No link closes with a message on it.
+#[test]
+fn a_handover_waits_for_a_long_message_on_a_slow_path() -> TestResult {
+    let mut longest_ms = 0;
+    for salt in 0..32 {
+        let play = Play {
+            seeds: [1, 1],
+            latency_ms: 1_000,
+            late_ms: 0,
+            apart_ms: 0,
+            fixed: [salt % 2 == 0; 2],
+            fast_contacts: false,
+            starts_first: 1,
+            bits_per_s: Some(9_600),
+        };
+        let mut pair = Pair::new(play, salt)?;
+        pair.start(1)?;
+        while !pair.is_linked() {
+            pair.run_for(50)?;
+        }
+        for i in 0..2 {
+            for part in 0..2 {
+                pair.say(i, vec![u8::try_from(2 * i + part)?; 60 * 1024])?;
+            }
+        }
+        assert_eq!(pair.sent.len(), 4);
+        pair.run_for(250 * salt)?;
+        pair.start(0)?;
+        pair.run_for(300_000)?;
+        assert_eq!(pair.lost(), 0, "salt {salt}, {play:?}");
+        assert_eq!(pair.most, 2, "salt {salt}, {play:?}");
+        let [low, high] = pair.up_on();
+        assert_eq!((low.len(), &low), (1, &high), "salt {salt}, {play:?}");
+        longest_ms = longest_ms.max(pair.two_for_ms);
+    }
+    assert!(
+        (200_000..240_000).contains(&longest_ms),
+        "a pair had two links for {longest_ms} ms"
+    );
+    Ok(())
+}

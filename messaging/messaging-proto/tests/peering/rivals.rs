@@ -211,6 +211,96 @@ fn a_link_that_went_silent_is_not_closed_when_another_comes() -> TestResult {
     Ok(())
 }
 
+/// What the peer of a node with two links keeps from happening, whatever it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stalls {
+    /// It never hears the node on the new link, so that the old one has to go on.
+    NewIsOneWay,
+    /// It never offers the old link.
+    Offer,
+    /// It offers the old link and says no more.
+    Drained,
+    /// The lower id says all it has to and does not close.
+    Close,
+}
+
+/// The handover ends 240 s after the second link came up, though the peer greets on both
+/// links all along. The link that closes is not the one the pair has left to use.
+#[test]
+fn a_peer_that_never_finishes_a_handover_has_one_link_after_240_s() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for (me, peer) in [(low, high), (high, low)] {
+        for stalls in [
+            Stalls::NewIsOneWay,
+            Stalls::Offer,
+            Stalls::Drained,
+            Stalls::Close,
+        ] {
+            let mut d = with_two_links(me, peer)?;
+            let theirs = (stalls != Stalls::Offer).then_some(THEIRS);
+            let on_new = Frame::Hello(Hello {
+                heard: stalls != Stalls::NewIsOneWay,
+                release: None,
+            });
+            d.hears(at(20), link(NEW), &on_new);
+            d.hears(at(30), link(OLD), &hello(theirs));
+            let mine = offer(&d.says(at(30), link(OLD))?);
+            if stalls == Stalls::Close
+                && me == high
+                && let Some(higher) = mine
+            {
+                let round = Round {
+                    lower: THEIRS,
+                    higher,
+                };
+                d.hears(at(40), link(OLD), &Frame::Drained(round));
+                assert_eq!(drained(&d.says(at(40), link(OLD))?), Some(round));
+            }
+            let mut last = 0;
+            for ms in (1_000..240_000).step_by(1_000) {
+                d.hears(at(ms), link(NEW), &on_new);
+                d.hears(at(ms), link(OLD), &hello(theirs));
+                last = ms;
+                d.handle_timeout(at(ms));
+            }
+            let closes = |d: &mut PeeringSide| {
+                let outputs = drain(d).into_iter();
+                let closes = outputs.filter(|o| matches!(o, PeeringOutput::Close { .. }));
+                closes.collect::<Vec<_>>()
+            };
+            assert_eq!(closes(&mut d), [], "{stalls:?} at {me}, by {last} ms");
+            d.handle_timeout(at(240_009));
+            assert_eq!(closes(&mut d), [], "{stalls:?} at {me}");
+            d.handle_timeout(at(240_010));
+            let (closed, left) = if stalls == Stalls::NewIsOneWay {
+                (NEW, OLD)
+            } else {
+                (OLD, NEW)
+            };
+            let closed = PeeringOutput::Close { link: link(closed) };
+            assert_eq!(closes(&mut d), [closed], "{stalls:?} at {me}");
+            assert_eq!(d.sends_on(id(peer)), Some(link(left)));
+            assert_eq!(d.core.links(at(240_010)).len(), 1);
+        }
+    }
+    Ok(())
+}
+
+/// The node wakes for the end of a handover by itself.
+#[test]
+fn a_handover_ends_on_its_own_timer() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = with_two_links(low, high)?;
+    let mut woken = 0;
+    while let Some(next) = d.poll_timeout().filter(|next| *next <= at(240_010)) {
+        d.handle_timeout(next);
+        woken += 1;
+        assert!(woken < 1_000, "it wakes all the time");
+    }
+    assert_eq!(d.core.links(at(240_010)).len(), 1);
+    Ok(())
+}
+
 #[test]
 fn both_links_close_with_the_attachment_they_are_on() -> TestResult {
     let (low, high) = two_seeds_low_first();

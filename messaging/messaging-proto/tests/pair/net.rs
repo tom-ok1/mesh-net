@@ -47,7 +47,7 @@ enum Arrival {
 }
 
 #[derive(Debug)]
-pub struct Wire {
+pub(crate) struct Wire {
     dialer: usize,
     target: DialTarget,
     latency_ms: u64,
@@ -60,38 +60,38 @@ pub struct Wire {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Play {
-    pub seeds: [usize; 2],
-    pub latency_ms: u64,
+pub(crate) struct Play {
+    pub(crate) seeds: [usize; 2],
+    pub(crate) latency_ms: u64,
     /// The most that one frame in six is late by.
-    pub late_ms: u64,
+    pub(crate) late_ms: u64,
     /// How much later the second node starts.
-    pub apart_ms: u64,
-    pub fixed: [bool; 2],
-    pub fast_contacts: bool,
-    pub starts_first: usize,
-    /// What the path carries one way, over all links together, or as much as there is.
-    pub bits_per_s: Option<u64>,
+    pub(crate) apart_ms: u64,
+    pub(crate) fixed: [bool; 2],
+    pub(crate) fast_contacts: bool,
+    pub(crate) starts_first: usize,
+    /// What the path carries, over all links and both ways together, or as much as there is.
+    pub(crate) bits_per_s: Option<u64>,
 }
 
-pub struct Pair {
+pub(crate) struct Pair {
     play: Play,
-    pub cores: [Core; 2],
-    pub wires: Vec<Wire>,
+    pub(crate) cores: [Core; 2],
+    pub(crate) wires: Vec<Wire>,
     on_the_way: BTreeMap<(Time, u64), Arrival>,
     next: u64,
-    pub now: Time,
+    pub(crate) now: Time,
     rng: SplitMix64,
-    /// When the path of a node has sent all it was given.
-    path_free: [Time; 2],
-    pub sent: BTreeSet<Vec<u8>>,
+    /// When the path has sent all it was given.
+    path_free: Time,
+    pub(crate) sent: BTreeSet<Vec<u8>>,
     heard: BTreeSet<Vec<u8>>,
     /// The most links a node had at once.
-    pub most: usize,
+    pub(crate) most: usize,
     two_since: [Option<Time>; 2],
     /// The longest that a node had two links for.
-    pub two_for_ms: u64,
-    pub dials: usize,
+    pub(crate) two_for_ms: u64,
+    pub(crate) dials: usize,
 }
 
 fn core(i: usize, play: &Play, salt: u64) -> TestResult<Core> {
@@ -120,7 +120,7 @@ fn core(i: usize, play: &Play, salt: u64) -> TestResult<Core> {
 }
 
 impl Pair {
-    pub fn new(play: Play, salt: u64) -> TestResult<Self> {
+    pub(crate) fn new(play: Play, salt: u64) -> TestResult<Self> {
         Ok(Self {
             play,
             cores: [core(0, &play, salt)?, core(1, &play, salt)?],
@@ -129,7 +129,7 @@ impl Pair {
             next: 0,
             now: Time::ZERO,
             rng: SplitMix64::new(salt),
-            path_free: [Time::ZERO; 2],
+            path_free: Time::ZERO,
             sent: BTreeSet::new(),
             heard: BTreeSet::new(),
             most: 0,
@@ -148,7 +148,7 @@ impl Pair {
         self.at(self.now.plus_millis(ms), arrival);
     }
 
-    fn start(&mut self, i: usize) -> TestResult {
+    pub(crate) fn start(&mut self, i: usize) -> TestResult {
         let addrs = AddrList::new([vec![u8::try_from(i)?]])?;
         let nothing = AddrList::default();
         self.cores[i].attachment_up(self.now, SEGMENT, NetworkName::DEFAULT, addrs, nothing);
@@ -159,7 +159,7 @@ impl Pair {
         Ok(())
     }
 
-    fn say(&mut self, i: usize, message: Vec<u8>) -> TestResult {
+    pub(crate) fn say(&mut self, i: usize, message: Vec<u8>) -> TestResult {
         let to = self.cores[1 - i].node_id();
         let body = Payload::new(message.clone())?;
         if self.cores[i].notify(self.now, to, None, body).is_ok() {
@@ -230,9 +230,9 @@ impl Pair {
             let gone = match self.play.bits_per_s {
                 Some(bits_per_s) if lane != LIVENESS => {
                     let bits = u64::try_from(bytes.len()).unwrap_or(u64::MAX) * 8;
-                    let from = self.path_free[i].max(self.now);
+                    let from = self.path_free.max(self.now);
                     let gone = from.plus_millis(bits * 1_000 / bits_per_s);
-                    self.path_free[i] = gone;
+                    self.path_free = gone;
                     self.at(gone, Arrival::Sent { at: i, sending });
                     gone
                 }
@@ -353,8 +353,18 @@ impl Pair {
         }
     }
 
+    pub(crate) fn run_for(&mut self, ms: u64) -> TestResult {
+        self.run_until(self.now.plus_millis(ms))
+    }
+
+    /// Whether each node can send to the other.
+    pub(crate) fn is_linked(&self) -> bool {
+        let [a, b] = &self.cores;
+        a.next_hop(&b.node_id()).is_some() && b.next_hop(&a.node_id()).is_some()
+    }
+
     /// Starts both nodes, which then send each other a message every [`SAY_EVERY_MS`].
-    pub fn play(&mut self) -> TestResult {
+    pub(crate) fn play(&mut self) -> TestResult {
         let first = self.play.starts_first;
         self.start(first)?;
         let mut second = Some(1 - first);
@@ -378,7 +388,7 @@ impl Pair {
     }
 
     /// The wires each node has a link on.
-    pub fn up_on(&self) -> [Vec<usize>; 2] {
+    pub(crate) fn up_on(&self) -> [Vec<usize>; 2] {
         [0, 1].map(|i| {
             let wires = self.wires.iter().enumerate();
             let up = wires.filter(|(_, wire)| wire.ends[i].is_some());
@@ -386,7 +396,7 @@ impl Pair {
         })
     }
 
-    pub fn lost(&self) -> usize {
+    pub(crate) fn lost(&self) -> usize {
         self.sent.difference(&self.heard).count()
     }
 }

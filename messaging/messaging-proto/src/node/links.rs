@@ -12,6 +12,8 @@ use crate::peering::{DialTarget, LinkKind, PeerOn};
 use crate::spf::edge_cost;
 use crate::time::Time;
 
+const HANDOVER_MS: u64 = 240_000;
+
 #[derive(Debug)]
 pub(crate) struct Link {
     pub(crate) peer: NodeId,
@@ -564,6 +566,20 @@ impl Links {
             .filter(|(_, link)| link.peer_on() == on && !link.gives_way && link.hello.is_some())
             .map(|(rival, _)| *rival)
             .find(|rival| *rival != id)
+    }
+
+    pub(super) fn handovers(&self) -> impl Iterator<Item = (LinkId, Time)> {
+        let yielding = self
+            .by_id
+            .iter()
+            .filter(|(_, link)| link.gives_way && link.hello.is_some());
+        yielding.filter_map(|(id, link)| {
+            let rival_id = self.rival_of(*id)?;
+            let rival = self.by_id.get(&rival_id)?;
+            let takes_over = rival.quality().is_some() || link.quality().is_none();
+            let ends_at = link.up_at.max(rival.up_at).plus_millis(HANDOVER_MS);
+            Some((if takes_over { *id } else { rival_id }, ends_at))
+        })
     }
 
     fn quality(&self, peer: NodeId, network: NetworkName) -> Option<Quality> {
