@@ -1,7 +1,8 @@
+use super::request::Receipt;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use messaging_wire::{ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload, ResponseToken};
+use messaging_wire::{ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload};
 
 use super::{Node, Output};
 use crate::diagnostic::{self, Diagnostic};
@@ -157,24 +158,24 @@ impl Node {
             self.diagnose(Diagnostic::Untrusted { src, dst, class });
             return;
         }
-        let order = self.order(src, data.channel, arrived);
-        let payload = data.payload.into_bytes();
         match data.class {
-            Class::Notification => self.take_notification(src, dst, &order, payload),
+            Class::Notification => {
+                let order = self.order(src, data.channel, arrived);
+                self.take_notification(src, dst, &order, data.payload.into_bytes());
+            }
             Class::Request { id, remaining_ms } => {
-                if let Order::Stale(channel, number) | Order::Fresh(channel, number) = order {
-                    self.raise(src, channel, number);
+                match self.incoming.receive(self.latest, &data, id, remaining_ms) {
+                    Receipt::First(handle) => {
+                        self.offer_request(handle, data.channel, arrived, data.payload);
+                    }
+                    Receipt::Full => self.diagnose(Diagnostic::IncomingFull { src, request: id }),
+                    Receipt::Replay(response) => self.send_response(response),
+                    Receipt::Suppress => {}
                 }
-                let channel = order.channel();
-                self.emit(Event::Request {
-                    claimed: src,
-                    channel,
-                    token: ResponseToken::new(src, id, channel),
-                    remaining: Duration::from_millis(remaining_ms),
-                    payload,
-                });
             }
             Class::Response(id) => {
+                let order = self.order(src, data.channel, arrived);
+                let payload = data.payload.into_bytes();
                 if !self.requests.matches(id, src) {
                     self.diagnose(Diagnostic::Unmatched {
                         src,
@@ -213,6 +214,29 @@ impl Node {
                 self.answer(id, payload);
             }
         }
+    }
+
+    pub(super) fn offer_request(
+        &mut self,
+        handle: model::ReplyHandle,
+        stamp: Option<ChannelStamp>,
+        arrived: Option<super::LinkId>,
+        payload: Payload,
+    ) {
+        let src = handle.token().claimed();
+        let order = self.order(src, stamp, arrived);
+        if let Order::Stale(channel, number) | Order::Fresh(channel, number) = order {
+            self.raise(src, channel, number);
+        }
+        self.emit(Event::Request {
+            claimed: src,
+            channel: order.channel(),
+            remaining: Duration::from_millis(
+                handle.deadline_ms().saturating_sub(self.latest.as_millis()),
+            ),
+            token: handle,
+            payload: payload.into_bytes(),
+        });
     }
 
     fn take_notification(&mut self, src: NodeId, dst: NodeId, order: &Order, payload: Vec<u8>) {
@@ -295,7 +319,7 @@ impl Node {
         }
     }
 
-    pub(super) fn emit(&mut self, event: Event) {
+    pub(super) fn emit(&mut self, event: model::IncomingEvent) {
         self.outputs.push_back(Output::Event(event));
     }
 }

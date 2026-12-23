@@ -153,9 +153,9 @@ where
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
     let a = messaging_node::start(&a_config, Raw(air.radio(1).0), Vec::new(), no_beacon)?;
-    let a = coordination_node::start_on(a.node)?;
+    let a = coordination_node::start_on(a.node);
     let b = messaging_node::start(&b_config, Raw(air.radio(2).0), vec![1], no_beacon)?;
-    let b = coordination_node::start_on(b.node)?;
+    let b = coordination_node::start_on(b.node);
     let a_sockets = meshd::Sockets {
         mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,
         admin: meshd::Socket::bind(dir.join("a-admin.sock"), meshd::Access::Owner)?,
@@ -192,6 +192,7 @@ struct Served {
     requests: mpsc::Sender<pb::ServeRequest>,
     events: Streaming<pb::ServeEvent>,
     next_id: u64,
+    offer: Option<pb::Task>,
 }
 
 fn open(entity_id: &str, entity_type: &str, task_types: &[&str]) -> pb::ServeRequest {
@@ -220,6 +221,7 @@ impl Served {
             requests,
             events,
             next_id: 1,
+            offer: None,
         })
     }
 
@@ -261,7 +263,7 @@ impl Served {
         .await
     }
 
-    async fn update(
+    async fn report(
         &mut self,
         task_id: &[u8],
         state: pb::TaskState,
@@ -269,7 +271,8 @@ impl Served {
         detail: Vec<u8>,
     ) -> TestResult<u64> {
         let request_id = self.next_id.saturating_add(1);
-        self.send(ServeRequest::Update(pb::Update {
+        self.send(ServeRequest::Report(pb::Report {
+            author: 2,
             request_id,
             task_id: task_id.to_vec(),
             state: state.into(),
@@ -298,22 +301,62 @@ impl Served {
         }
     }
 
-    /// The answer to the update `request_id`.
-    async fn updated(&mut self, request_id: u64) -> TestResult<pb::Task> {
+    async fn acknowledged(&mut self, request_id: u64) -> TestResult {
         match self.next_but_published().await? {
-            ServeEvent::Updated(pb::Updated {
-                request_id: answered,
-                task: Some(task),
-            }) if answered == request_id => Ok(task),
-            other => Err(format!("update {request_id} was answered with {other:?}").into()),
+            ServeEvent::Ack(ack) if ack.request_id == request_id => Ok(()),
+            other => Err(format!("expected Ack({request_id}), got {other:?}").into()),
         }
     }
 
-    async fn offered(&mut self) -> TestResult<pb::Task> {
-        match self.next_but_published().await? {
-            ServeEvent::Offered(task) => Ok(task),
-            other => Err(format!("expected an offer, got {other:?}").into()),
+    async fn reply(&mut self, request: u64, accepted: bool) -> TestResult {
+        let id = self
+            .send(ServeRequest::Reply(pb::Reply {
+                request_id: self.next_id.saturating_add(1),
+                request,
+                accepted,
+            }))
+            .await?;
+        self.acknowledged(id).await
+    }
+
+    async fn start_offer(&mut self) -> TestResult<pb::Start> {
+        loop {
+            self.publish(&drone()).await?;
+            if let Ok(event) = tokio::time::timeout(PROBE, self.next_but_published()).await {
+                let ServeEvent::Start(start) = event? else {
+                    return Err("expected Start".into());
+                };
+                return Ok(start);
+            }
         }
+    }
+
+    async fn refused_reply(&mut self, request: u64) -> TestResult {
+        let id = self
+            .send(ServeRequest::Reply(pb::Reply {
+                request_id: self.next_id.saturating_add(1),
+                request,
+                accepted: true,
+            }))
+            .await?;
+        let result = self.next_but_published().await?;
+        assert!(
+            matches!(&result, ServeEvent::Refused(reason) if reason.request_id == id && Code::from_i32(reason.code) == Code::NotFound),
+            "expected NOT_FOUND for request {id}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    async fn admit(&mut self, accepted: bool) -> TestResult {
+        let start = self.start_offer().await?;
+        let task = start.task.ok_or("empty Start")?;
+        assert_eq!((task.author, task.owner), (2, 1));
+        assert!(self.offer.replace(task).is_none());
+        self.reply(start.request, accepted).await
+    }
+
+    fn offered(&mut self) -> TestResult<pb::Task> {
+        self.offer.take().ok_or_else(|| "no Start".into())
     }
 }
 
@@ -326,12 +369,14 @@ fn drone() -> Drone {
 
 fn goto_request(task_type: &str, wait_ms: u64) -> pb::RunTaskRequest {
     pb::RunTaskRequest {
+        task_id: Vec::new(),
         assignee: "drone/a".into(),
         task_type: task_type.into(),
         entity_type: DRONE.into(),
         lifetime_ms: LIFETIME_MS,
         spec: GoTo { x: 3, y: -4 }.encode_to_vec(),
         wait_ms,
+        timeout_ms: 0,
     }
 }
 
@@ -342,13 +387,11 @@ async fn run_task_while_publishing(
     a: &mut Served,
     request: pb::RunTaskRequest,
 ) -> TestResult<Streaming<pb::Task>> {
-    let mut run = pin!(client.run_task(request));
-    loop {
-        a.publish(&drone()).await?;
-        if let Ok(response) = tokio::time::timeout(PROBE, &mut run).await {
-            return Ok(response?.into_inner());
-        }
-    }
+    let (response, ()) = tokio::try_join!(
+        async { Ok::<_, Box<dyn std::error::Error>>(client.run_task(request).await?) },
+        a.admit(true)
+    )?;
+    Ok(response.into_inner())
 }
 
 async fn next_task(stream: &mut Streaming<pb::Task>) -> TestResult<pb::Task> {
@@ -776,12 +819,9 @@ async fn run_task_started_before_the_assignee_is_published_waits_then_streams_to
         );
 
         let mut served = Served::open(&mut a).await?;
-        let mut steps = loop {
-            served.publish(&drone()).await?;
-            if let Ok(response) = tokio::time::timeout(PROBE, &mut run).await {
-                break response?.into_inner();
-            }
-        };
+        let (response, admission) = tokio::join!(run, served.admit(true));
+        admission?;
+        let mut steps = response?.into_inner();
         let pending = next_task(&mut steps).await?;
         assert_eq!(pending.state(), pb::TaskState::Pending);
         assert_eq!(pending.type_name, GOTO);
@@ -790,20 +830,20 @@ async fn run_task_started_before_the_assignee_is_published_waits_then_streams_to
         assert_eq!(pending.assignee, "drone/a");
         assert_eq!(GoTo::decode(pending.spec.as_slice())?, GoTo { x: 3, y: -4 });
 
-        let offer = served.offered().await?;
+        let offer = served.offered()?;
         assert_eq!(offer.id, pending.id);
         assert_eq!(offer.type_name, GOTO);
         assert_eq!(GoTo::decode(offer.spec.as_slice())?, GoTo { x: 3, y: -4 });
         let half = Progress { percent: 50 }.encode_to_vec();
         let asked = served
-            .update(
+            .report(
                 &offer.id,
                 pb::TaskState::Running,
                 pb::Outcome::Unspecified,
                 half,
             )
             .await?;
-        assert_eq!(served.updated(asked).await?.state(), pb::TaskState::Running);
+        served.acknowledged(asked).await?;
 
         let running = next_task(&mut steps).await?;
         assert_eq!(running.state(), pb::TaskState::Running);
@@ -813,9 +853,9 @@ async fn run_task_started_before_the_assignee_is_published_waits_then_streams_to
         );
         let arrived = Arrived { x: 3, y: -4 }.encode_to_vec();
         let asked = served
-            .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, arrived)
+            .report(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, arrived)
             .await?;
-        assert_eq!(served.updated(asked).await?.outcome(), pb::Outcome::Ok);
+        served.acknowledged(asked).await?;
 
         let done = last_task(&mut steps).await?;
         assert_eq!(done.outcome(), pb::Outcome::Ok);
@@ -837,44 +877,46 @@ async fn cancel_task_reaches_the_serve_client_and_the_task_ends_cancelled() -> T
         let mut steps =
             run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
         let task = next_task(&mut steps).await?;
-        let offer = served.offered().await?;
+        let offer = served.offered()?;
         let asked = served
-            .update(
+            .report(
                 &offer.id,
                 pb::TaskState::Running,
                 pb::Outcome::Unspecified,
                 Vec::new(),
             )
             .await?;
-        served.updated(asked).await?;
+        served.acknowledged(asked).await?;
         let running = next_task(&mut steps).await?;
         assert_eq!(running.state(), pb::TaskState::Running);
 
-        let cancelled = b
-            .cancel_task(pb::CancelTaskRequest {
+        let (cancelled, accepted) = tokio::join!(
+            b.cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: task.id.clone(),
                 known_types: vec![GOTO.into()],
-            })
-            .await?
-            .into_inner();
+            }),
+            async {
+                let ServeEvent::CancelRequested(asked) = served.next_but_published().await? else {
+                    return Err("missing Cancel".into());
+                };
+                assert_eq!((asked.task_id, asked.author), (task.id, 2));
+                served.reply(asked.request, true).await
+            }
+        );
+        accepted?;
+        let cancelled = cancelled?.into_inner();
         assert!(cancelled.cancel_requested);
         assert_eq!(cancelled.type_name, GOTO);
-        match served.next_but_published().await? {
-            ServeEvent::CancelRequested(asked) => assert_eq!(asked.task_id, task.id),
-            other => return Err(format!("expected the cancel request, got {other:?}").into()),
-        }
         let asked = served
-            .update(
+            .report(
                 &offer.id,
                 pb::TaskState::Done,
                 pb::Outcome::Cancelled,
                 Vec::new(),
             )
             .await?;
-        assert_eq!(
-            served.updated(asked).await?.outcome(),
-            pb::Outcome::Cancelled
-        );
+        served.acknowledged(asked).await?;
         let done = last_task(&mut steps).await?;
         assert_eq!(done.outcome(), pb::Outcome::Cancelled);
         assert!(done.detail.is_empty());
@@ -883,115 +925,90 @@ async fn cancel_task_reaches_the_serve_client_and_the_task_ends_cancelled() -> T
     .await
 }
 
+/// Detaching keeps the call cancellable by ID until its terminal report.
 #[tokio::test]
-async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() -> TestResult {
-    with_two_nodes("watch", |mesh| async move {
+async fn a_task_is_cancelled_by_its_id_after_its_run_task_stream_ended() -> TestResult {
+    with_two_nodes("detached", |mesh| async move {
         let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
         let mut served = Served::open(&mut a).await?;
-        let mut steps =
+        let mut stream =
             run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
-        let task = next_task(&mut steps).await?;
-        drop(steps);
-        drop(b);
-
-        let offer = served.offered().await?;
-        let asked = served
-            .update(
-                &offer.id,
-                pb::TaskState::Running,
-                pb::Outcome::Unspecified,
-                Progress { percent: 40 }.encode_to_vec(),
-            )
-            .await?;
-        served.updated(asked).await?;
-
-        let mut b = mesh.b().await?;
-        let watch = |known: Vec<String>| pb::WatchTaskRequest {
-            task_id: task.id.clone(),
-            known_types: known,
-        };
-        let mut resumed = b.watch_task(watch(vec![GOTO.into()])).await?.into_inner();
-        let mut now = next_task(&mut resumed).await?;
-        while now.state() == pb::TaskState::Pending {
-            now = next_task(&mut resumed).await?;
-        }
-        assert_eq!(now.id, task.id);
-        assert_eq!(now.state(), pb::TaskState::Running);
-        assert_eq!(now.type_name, GOTO);
-        assert_eq!(Progress::decode(now.detail.as_slice())?.percent, 40);
-
-        let mut at_owner = a.watch_task(watch(Vec::new())).await?.into_inner();
-        let owned = next_task(&mut at_owner).await?;
-        assert_eq!(owned.state(), pb::TaskState::Running);
-        assert!(owned.type_name.is_empty(), "no known_types, no name");
-
-        let asked = served
-            .update(
-                &offer.id,
-                pb::TaskState::Done,
-                pb::Outcome::Ok,
-                Arrived { x: 3, y: -4 }.encode_to_vec(),
-            )
-            .await?;
-        served.updated(asked).await?;
-        let done = last_task(&mut resumed).await?;
-        assert_eq!(done.outcome(), pb::Outcome::Ok);
-        assert_eq!(
-            Arrived::decode(done.detail.as_slice())?,
-            Arrived { x: 3, y: -4 }
+        let id = next_task(&mut stream).await?.id;
+        assert_eq!(served.offered()?.id, id);
+        drop(stream);
+        let (response, agent) = tokio::join!(
+            b.cancel_task(pb::CancelTaskRequest {
+                owner: 1,
+                task_id: id.clone(),
+                known_types: vec![]
+            }),
+            async {
+                let ServeEvent::CancelRequested(cancel) = served.next_but_published().await? else {
+                    return Err("expected explicit cancellation".into());
+                };
+                assert_eq!(cancel.task_id, id);
+                served.reply(cancel.request, true).await
+            }
         );
-        assert_eq!(last_task(&mut at_owner).await?.outcome(), pb::Outcome::Ok);
-
-        let after = b.watch_task(watch(Vec::new())).await?.into_inner();
-        let mut after = after;
-        assert_eq!(
-            last_task(&mut after).await?.outcome(),
-            pb::Outcome::Ok,
-            "a DONE task is still held and read once"
-        );
-
-        let unknown = b
-            .watch_task(pb::WatchTaskRequest {
-                task_id: vec![9; 16],
-                known_types: Vec::new(),
+        agent?;
+        assert!(response?.into_inner().cancel_requested);
+        let result = served
+            .report(&id, pb::TaskState::Done, pb::Outcome::Cancelled, vec![])
+            .await?;
+        served.acknowledged(result).await?;
+        let missing = b
+            .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
+                task_id: id,
+                known_types: vec![],
             })
-            .await
-            .err()
-            .ok_or("an unknown task was followed")?;
-        assert_eq!(unknown.code(), tonic::Code::NotFound);
-        let malformed = b
-            .watch_task(pb::WatchTaskRequest {
-                task_id: vec![9; 3],
-                known_types: Vec::new(),
-            })
-            .await
-            .err()
-            .ok_or("a malformed id was followed")?;
-        assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
+            .await;
+        assert_eq!(missing.err().map(|e| e.code()), Some(Code::NotFound));
         Ok(())
     })
     .await
 }
 
+/// The next session can finish an accepted task. An unreported task times out.
 #[tokio::test]
-async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entity() -> TestResult {
+async fn the_next_serve_stream_can_finish_a_running_task_and_an_unreported_one_times_out()
+-> TestResult {
     with_two_nodes("drop", |mesh| async move {
         let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
         let mut served = Served::open(&mut a).await?;
-        let mut steps =
-            run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
+        let mut steps = run_task_while_publishing(
+            &mut b,
+            &mut served,
+            pb::RunTaskRequest {
+                timeout_ms: 2500,
+                ..goto_request(GOTO, 0)
+            },
+        )
+        .await?;
         next_task(&mut steps).await?;
-        let offer = served.offered().await?;
+        let offer = served.offered()?;
         let asked = served
-            .update(
+            .report(
                 &offer.id,
                 pb::TaskState::Running,
                 pb::Outcome::Unspecified,
                 Vec::new(),
             )
             .await?;
-        served.updated(asked).await?;
+        served.acknowledged(asked).await?;
         assert_eq!(next_task(&mut steps).await?.state(), pb::TaskState::Running);
+        let mut abandoned = run_task_while_publishing(
+            &mut b,
+            &mut served,
+            pb::RunTaskRequest {
+                timeout_ms: 2500,
+                ..goto_request(GOTO, 0)
+            },
+        )
+        .await?;
+        let second = served.offered()?;
+        assert_ne!(second.id, offer.id);
+        assert_eq!(next_task(&mut abandoned).await?.id, second.id);
         let mut records = b
             .subscribe(pb::SubscribeRequest {
                 pattern: "drone/a".into(),
@@ -1009,11 +1026,6 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
 
         drop(served);
 
-        let done = last_task(&mut steps).await?;
-        assert_eq!(
-            (done.outcome(), done.cause()),
-            (pb::Outcome::Failed, pb::Cause::Agent)
-        );
         let freed = loop {
             match records.message().await?.and_then(|e| e.event) {
                 Some(EntityEvent::Changed(record)) if record.accepts.is_empty() => break record,
@@ -1025,15 +1037,19 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
         assert_eq!(Drone::decode(freed.body.as_slice())?, drone());
 
         let mut again = Served::open(&mut a).await?;
-        let refused = again
-            .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
+        let late = again
+            .report(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, vec![])
             .await?;
-        match again.next_but_published().await? {
-            ServeEvent::Refused(r) if r.request_id == refused => {
-                assert_eq!(Code::from_i32(r.code), Code::FailedPrecondition, "{r:?}");
-            }
-            other => return Err(format!("the late update was answered with {other:?}").into()),
-        }
+        again.acknowledged(late).await?;
+        let ended = next_task(&mut steps).await?;
+        assert_eq!(ended.id, offer.id);
+        assert_eq!(ended.state(), pb::TaskState::Done);
+        assert_eq!(ended.outcome(), pb::Outcome::Ok);
+        assert!(steps.message().await?.is_none());
+        assert_eq!(
+            abandoned.message().await.err().map(|e| e.code()),
+            Some(Code::DeadlineExceeded)
+        );
         Ok(())
     })
     .await
@@ -1058,6 +1074,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
         let code = |r: Result<tonic::Response<pb::Task>, tonic::Status>| r.err().map(|s| s.code());
         let unknown = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: vec![9; 16],
                 known_types: Vec::new(),
             })
@@ -1065,6 +1082,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
         assert_eq!(code(unknown), Some(Code::NotFound));
         let short = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: vec![9; 3],
                 known_types: Vec::new(),
             })
@@ -1074,9 +1092,9 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
         let mut steps =
             run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
         let task = next_task(&mut steps).await?;
-        let offer = served.offered().await?;
+        let offer = served.offered()?;
         let early = served
-            .update(
+            .report(
                 &offer.id,
                 pb::TaskState::Done,
                 pb::Outcome::Cancelled,
@@ -1090,12 +1108,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
             other => return Err(format!("a cancel nobody asked for: {other:?}").into()),
         }
         let stranger = served
-            .update(
-                &[7; 16],
-                pb::TaskState::Running,
-                pb::Outcome::Unspecified,
-                Vec::new(),
-            )
+            .report(&[7; 16], pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
             .await?;
         match served.next_but_published().await? {
             ServeEvent::Refused(r) if r.request_id == stranger => {
@@ -1104,7 +1117,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
             other => return Err(format!("an update of an unknown task: {other:?}").into()),
         }
         let malformed = served
-            .update(
+            .report(
                 &offer.id,
                 pb::TaskState::Done,
                 pb::Outcome::Unspecified,
@@ -1117,18 +1130,20 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
             }
             other => return Err(format!("a DONE without an outcome: {other:?}").into()),
         }
+
         let done = served
-            .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
+            .report(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
             .await?;
-        served.updated(done).await?;
+        served.acknowledged(done).await?;
         last_task(&mut steps).await?;
         let ended = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: task.id,
                 known_types: Vec::new(),
             })
             .await;
-        assert_eq!(code(ended), Some(Code::FailedPrecondition));
+        assert_eq!(code(ended), Some(Code::NotFound));
 
         Ok(())
     })
@@ -1269,6 +1284,7 @@ async fn mesh_calls(client: &mut Client) -> Vec<(&'static str, Option<Code>)> {
             refused(
                 client
                     .cancel_task(pb::CancelTaskRequest {
+                        owner: 1,
                         task_id: task_id.clone(),
                         known_types: vec![],
                     })
@@ -1276,15 +1292,8 @@ async fn mesh_calls(client: &mut Client) -> Vec<(&'static str, Option<Code>)> {
             ),
         ),
         (
-            "WatchTask",
-            refused(
-                client
-                    .watch_task(pb::WatchTaskRequest {
-                        task_id,
-                        known_types: vec![],
-                    })
-                    .await,
-            ),
+            "Call",
+            refused(client.call(pb::RunTaskRequest::default()).await),
         ),
         ("Serve", refused(client.serve(tokio_stream::empty()).await)),
     ]
@@ -1329,6 +1338,222 @@ async fn each_socket_answers_its_own_service_and_the_other_service_is_unimplemen
             .await?
             .into_inner();
         assert_eq!((node.id, status.id), (1, 1));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rejected_start_does_not_block_a_fresh_unary_call() -> TestResult {
+    with_two_nodes("unary", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let (refused, agent) = tokio::join!(b.call(goto_request(GOTO, 0)), served.admit(false));
+        agent?;
+        assert_eq!(
+            refused.err().map(|e| e.code()),
+            Some(Code::FailedPrecondition)
+        );
+        let previous = served.offered()?;
+        let (result, agent) = tokio::join!(b.call(goto_request(GOTO, 0)), async {
+            served.admit(true).await?;
+            let task = served.offered()?;
+            assert_ne!(task.id, previous.id);
+            let done = served
+                .report(&task.id, pb::TaskState::Done, pb::Outcome::Ok, vec![42])
+                .await?;
+            served.acknowledged(done).await
+        });
+        agent?;
+        let done = result?.into_inner();
+        assert_eq!(done.outcome(), pb::Outcome::Ok);
+        assert_eq!(done.detail, [42]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn serve_matches_reversed_decisions_and_refuses_duplicate_and_foreign_handles() -> TestResult
+{
+    with_two_nodes("reversed", |mesh| async move {
+        let (mut a, mut b, mut c, mut d) = (
+            mesh.a().await?,
+            mesh.b().await?,
+            mesh.b().await?,
+            mesh.b().await?,
+        );
+        let mut served = Served::open(&mut a).await?;
+        let mut other = Served::start(&mut a, open("drone/b", DRONE, &[GOTO])).await?;
+        assert!(matches!(other.next().await?, ServeEvent::Opened(_)));
+        let mut first = goto_request(GOTO, 0);
+        first.task_id = vec![1; 16];
+        let mut second = goto_request(GOTO, 0);
+        second.task_id = vec![2; 16];
+        let mut third = goto_request(GOTO, 0);
+        third.assignee = "drone/b".into();
+        let (one, two, three, decisions) = tokio::join!(
+            b.run_task(first),
+            c.run_task(second),
+            Box::pin(d.run_task(third)),
+            async {
+                let earlier = served.start_offer().await?;
+                let later = served.start_offer().await?;
+                let accepted = later.task.ok_or("empty second offer")?.id;
+                assert_ne!(earlier.request, later.request);
+                let foreign = other.start_offer().await?;
+                other.refused_reply(earlier.request).await?;
+                other.reply(foreign.request, false).await?;
+                served.reply(later.request, true).await?;
+                served.refused_reply(later.request).await?;
+                served.reply(earlier.request, false).await?;
+                Ok::<_, Box<dyn std::error::Error>>(accepted)
+            }
+        );
+        let accepted = decisions?;
+        assert_eq!(
+            three.err().map(|e| e.code()),
+            Some(Code::FailedPrecondition)
+        );
+        let (ok, no) = if accepted == vec![1; 16] {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert_eq!(no.err().map(|e| e.code()), Some(Code::FailedPrecondition));
+        let mut stream = ok?.into_inner();
+        assert_eq!(next_task(&mut stream).await?.id, accepted);
+        let report = served
+            .report(&accepted, pb::TaskState::Done, pb::Outcome::Ok, vec![7])
+            .await?;
+        served.acknowledged(report).await?;
+        assert_eq!(last_task(&mut stream).await?.detail, [7]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn closing_serve_before_a_decision_refuses_the_pending_start() -> TestResult {
+    with_two_nodes("undecided", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let (response, drop_stream) = tokio::join!(b.run_task(goto_request(GOTO, 0)), async move {
+            let offer = served.start_offer().await?;
+            drop(served);
+            Ok::<_, Box<dyn std::error::Error>>(offer)
+        });
+        assert!(drop_stream?.task.is_some());
+        assert_eq!(response.err().map(|e| e.code()), Some(Code::Unavailable));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn expired_serve_offer_cannot_decide_a_fresh_start() -> TestResult {
+    with_two_nodes("expired", |mesh| async move {
+        let (mut a, mut client) = (mesh.a().await?, mesh.a().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut short = goto_request(GOTO, 0);
+        short.lifetime_ms = 250;
+        let (expired, old) = tokio::join!(client.run_task(short), served.start_offer());
+        let old = old?;
+        assert_eq!(
+            expired.err().map(|e| e.code()),
+            Some(Code::DeadlineExceeded)
+        );
+        let (response, decision) = tokio::join!(client.run_task(goto_request(GOTO, 0)), async {
+            let fresh = served.start_offer().await?;
+            assert_ne!(old.request, fresh.request);
+            served.refused_reply(old.request).await?;
+            served.reply(fresh.request, false).await
+        });
+        decision?;
+        assert_eq!(
+            response.err().map(|e| e.code()),
+            Some(Code::FailedPrecondition)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyTask {
+    #[prost(bool, tag = "13")]
+    lost: bool,
+}
+
+#[test]
+fn task_revision_and_legacy_lost_flag_are_independent() {
+    let bytes = pb::Task {
+        revision: 1,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let old = LegacyTask::decode(&bytes[..]).unwrap();
+    assert!(!old.lost, "old clients see lost=true when revision=1");
+    assert_eq!(bytes, [14 << 3, 1]);
+    let legacy = LegacyTask { lost: true }.encode_to_vec();
+    assert_eq!(pb::Task::decode(legacy.as_slice()).unwrap().revision, 0);
+}
+
+#[tokio::test]
+async fn malformed_task_id_is_rejected_before_waiting_for_an_entity() -> TestResult {
+    use api_grpc::mesh::v1::mesh_server::Mesh as _;
+    let seed = [1; 32];
+    let air = Air::new();
+    let issuer = issuer();
+    let members = vec![issuer.issue(MESH, NodeId::from_raw(1), public_key(seed), 1)?];
+    let config = MeshConfig::new(seed, MESH, issuer.public_key(), members);
+    let a = coordination_node::start_on(
+        messaging_node::start(&config, Raw(air.radio(1).0), vec![], no_beacon)?.node,
+    );
+    let service = meshd::MeshService::new(a.handle);
+    let req = pb::RunTaskRequest {
+        task_id: vec![1; 15],
+        assignee: "absent".into(),
+        task_type: "test.Job".into(),
+        wait_ms: 50,
+        lifetime_ms: 500,
+        ..Default::default()
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("stopped {r:?}").into()),
+        r=service.call(tonic::Request::new(req))=>{
+            assert_eq!(r.unwrap_err().code(), Code::InvalidArgument);
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_sent_right_before_the_client_ends_its_serve_stream_arrives() -> TestResult {
+    with_two_nodes("halfclose", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut missing = 0;
+        for _ in 0..20 {
+            let mut served = Served::open(&mut a).await?;
+            let mut request = goto_request(GOTO, 0);
+            request.timeout_ms = 1_500;
+            let mut steps = run_task_while_publishing(&mut b, &mut served, request).await?;
+            let task = served.offered()?;
+            served
+                .report(&task.id, pb::TaskState::Done, pb::Outcome::Ok, vec![42])
+                .await?;
+            let Served {
+                requests,
+                mut events,
+                ..
+            } = served;
+            drop(requests);
+            while let Ok(Some(_)) = events.message().await {}
+            if last_task(&mut steps).await.is_err() {
+                missing += 1;
+            }
+        }
+        assert_eq!(missing, 0, "results lost of 20");
         Ok(())
     })
     .await

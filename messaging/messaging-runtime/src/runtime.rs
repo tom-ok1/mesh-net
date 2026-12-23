@@ -14,9 +14,7 @@ use messaging_proto::{
     Core, CoreOutput, Dial, DialFailure, DialTarget, LANES, LaneIndex, LinkId, LinkKind, Refused,
     Sending, StaticId, Timeout,
 };
-use messaging_wire::{
-    AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
-};
+use messaging_wire::{AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, Topic};
 use model::{
     LinkInfo, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
     RuntimeError, Status,
@@ -237,14 +235,41 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         result
     }
 
-    fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError> {
-        let _node = self.span.clone().entered();
-        let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
-        let len = payload.as_bytes().len();
+    fn close_reply_scope(
+        &mut self,
+        scope: model::ResponseScope,
+        payload: Vec<u8>,
+    ) -> Result<(), model::ReplyError> {
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
         let result = self
             .core
-            .respond(self.clock.now(), token, payload)
-            .map_err(RequestError::from);
+            .close_reply_scope(self.clock.now(), scope, &payload);
+        self.flush();
+        result
+    }
+
+    fn set_reply_reservation(&mut self, bytes: usize) {
+        self.core.set_reply_reservation(bytes);
+    }
+
+    fn assign_reply(
+        &mut self,
+        handle: &model::ReplyHandle,
+        scope: model::ResponseScope,
+    ) -> Result<(), model::ReplyError> {
+        self.core.assign_reply(self.clock.now(), handle, scope)
+    }
+
+    fn respond(
+        &mut self,
+        handle: model::ReplyHandle,
+        payload: Vec<u8>,
+    ) -> Result<(), model::ReplyError> {
+        let token = handle.token();
+        let _node = self.span.clone().entered();
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
+        let len = payload.as_bytes().len();
+        let result = self.core.respond(self.clock.now(), handle, payload);
         if result.is_ok() {
             debug!(
                 target: TARGET,
@@ -432,12 +457,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         (runtime, Notices { inner: notices_rx })
     }
 
-    async fn drive(&mut self) -> Result<Event, RuntimeError> {
+    async fn drive(&mut self) -> Result<model::IncomingEvent, RuntimeError> {
         if matches!(self.phase, Phase::Idle) {
             self.start();
         }
         loop {
-            if let Some(event) = self.core.poll_event() {
+            if let Some(event) = self.core.poll_event(self.clock.now()) {
                 self.returning(&event);
                 return Ok(event);
             }
@@ -471,7 +496,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    fn returning(&mut self, event: &Event) {
+    fn returning(&mut self, event: &model::IncomingEvent) {
         match event {
             Event::Answered { request, payload } => {
                 let span = self.requests.remove(request).unwrap_or_else(Span::current);
@@ -501,7 +526,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             } => debug!(
                 target: TARGET,
                 src = %claimed,
-                request = token.request().as_raw(),
+                request = token.token().request().as_raw(),
                 channel = channel.map(display),
                 len = payload.len(),
                 "request received"

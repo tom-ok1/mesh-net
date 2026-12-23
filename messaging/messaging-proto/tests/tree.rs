@@ -134,7 +134,8 @@ impl Net {
             while self.node(i)?.poll_output().is_some() {
                 any = true;
             }
-            while let Some(event) = self.node(i)?.poll_event() {
+            let now = self.now;
+            while let Some(event) = self.node(i)?.poll_event(now) {
                 any = true;
                 if let Event::Published {
                     origin,

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::task::Poll;
 use std::time::Duration;
 
-use model::{Event, Messaging, NextEvent, NodeId, RuntimeError, Status, Topic};
+use model::{IncomingEvent as Event, Messaging, NextEvent, NodeId, RuntimeError, Status, Topic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {

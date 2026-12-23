@@ -270,6 +270,7 @@ pub(crate) fn sweep_carried(
     for record in &transcript.records {
         let What::Call(Call {
             op: Op::Create,
+            started,
             lifetime,
             result: Ok(Answer {
                 task: Some(task), ..
@@ -279,7 +280,7 @@ pub(crate) fn sweep_carried(
         else {
             continue;
         };
-        let created = record.at;
+        let created = started.unwrap_or(record.at);
         if period == 0 || created % period < up {
             continue;
         }
@@ -1003,12 +1004,12 @@ fn the_sweep_names_the_shortest_contact_every_seed_carried_a_task_in() -> Result
 fn a_sweep_run_counts_tasks_carried_and_missed_within_their_next_contact() -> Result<(), String> {
     let create = |at: Millis, task: &str| {
         format!(
-            "{at} n0 call op=create target=ddil/e1 lifetime=60000 result=ok task={task} author=n0 owner=n1 assignee=ddil/e1 state=pending lost=0 cancel=0 detail=-"
+            "{at} n0 call op=create target=ddil/e1 lifetime=60000 result=ok task={task} author=n0 owner=n1 assignee=ddil/e1 state=pending cancel=0 detail=-"
         )
     };
     let running = |at: Millis, task: &str| {
         format!(
-            "{at} n0 task-changed task={task} author=n0 owner=n1 assignee=ddil/e1 state=running lost=0 cancel=0 detail=00000001"
+            "{at} n0 task-changed task={task} author=n0 owner=n1 assignee=ddil/e1 state=running cancel=0 detail=00000001"
         )
     };
     let lines = [

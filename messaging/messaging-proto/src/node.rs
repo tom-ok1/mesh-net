@@ -25,7 +25,7 @@ use self::links::{Ended, Peers};
 pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
 use self::refresh::Refresh;
-use self::request::Requests;
+use self::request::{IncomingRequests, OutgoingRequests};
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::{Diagnostic, MessageClass, Tally, Unroutable};
 use crate::seq::{MAX_SEQ, OwnSeq};
@@ -74,10 +74,10 @@ pub enum CloseReason {
     Replaced,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Output {
     Close { link: LinkId, reason: CloseReason },
-    Event(Event),
+    Event(model::IncomingEvent),
     Diagnostic(Diagnostic),
 }
 
@@ -106,7 +106,8 @@ pub(crate) struct Node {
     held: BTreeSet<Pattern>,
     seen: BTreeMap<NodeId, SeenWindow>,
     outputs: VecDeque<Output>,
-    requests: Requests,
+    requests: OutgoingRequests,
+    incoming: IncomingRequests,
     channels: BTreeMap<(NodeId, ChannelId), Channel>,
     next_number: u64,
     runs: BTreeMap<NodeId, u64>,
@@ -178,7 +179,8 @@ impl Node {
             held: BTreeSet::new(),
             seen: BTreeMap::new(),
             outputs: VecDeque::new(),
-            requests: Requests::starting_at(run.as_raw()),
+            incoming: IncomingRequests::default(),
+            requests: OutgoingRequests::starting_at(run.as_raw()),
             channels: BTreeMap::new(),
             next_number: 1,
             runs: BTreeMap::new(),
@@ -503,6 +505,7 @@ impl Node {
             .chain(holddown)
             .chain(forget)
             .chain(self.requests.next_timer())
+            .chain(self.incoming.next_timer())
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 

@@ -159,8 +159,8 @@ fn normalizing_takes_out_task_ids_and_wall_clock_versions() -> Result<(), ParseE
 0 n1 mark-start run=0 id=bb
 1 n0 call op=publish target=ddil/e0 lifetime=10 result=ok version={base}
 2 n1 entity-changed id=ddil/e0 owner=n0 version={} live=1
-3 n1 call op=create target=ddil/e0 lifetime=10 result=ok task={task} author=n1 owner=n0 assignee=ddil/e0 state=pending lost=0 cancel=0 detail=-
-4 n0 task-offered task={task} author=n1 owner=n0 assignee=ddil/e0 state=pending lost=0 cancel=0 detail=-
+3 n1 call op=create target=ddil/e0 lifetime=10 result=ok task={task} author=n1 owner=n0 assignee=ddil/e0 state=pending cancel=0 detail=-
+4 n0 task-offered task={task} author=n1 owner=n0 assignee=ddil/e0 state=pending cancel=0 detail=-
 5 n0 mark-start run=1 id=aa
 6 n0 call op=publish target=ddil/e0 lifetime=10 result=ok version={}
 7 n1 entity id=ddil/e0 owner=n0 version={} live=1",

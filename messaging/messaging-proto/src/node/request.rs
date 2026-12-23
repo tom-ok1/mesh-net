@@ -1,3 +1,6 @@
+mod incoming;
+mod reply;
+pub(super) use incoming::{IncomingRequests, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{
@@ -12,19 +15,24 @@ use crate::message::{
 };
 use crate::time::Time;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Pending {
     dst: NodeId,
     stamp: Option<ChannelStamp>,
-    payload: Payload,
     deadline: Time,
     delivery: Delivery,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Delivery {
-    Local,
-    Remote(Attempt),
+    Local {
+        scope: Option<model::ResponseScope>,
+        bytes: usize,
+    },
+    Remote {
+        attempt: Attempt,
+        payload: Payload,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,10 +52,24 @@ enum Attempt {
 }
 
 impl Delivery {
-    fn next_attempt(self) -> Option<Time> {
+    fn next_attempt(&self) -> Option<Time> {
         match self {
-            Self::Local | Self::Remote(Attempt::Unrouted { .. }) => None,
-            Self::Remote(Attempt::Paced { at, .. } | Attempt::Sent { at, .. }) => Some(at),
+            Self::Local { .. }
+            | Self::Remote {
+                attempt: Attempt::Unrouted { .. },
+                ..
+            } => None,
+            Self::Remote {
+                attempt: Attempt::Paced { at, .. } | Attempt::Sent { at, .. },
+                ..
+            } => Some(*at),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Local { bytes, .. } => *bytes,
+            Self::Remote { payload, .. } => payload.as_bytes().len(),
         }
     }
 }
@@ -97,14 +119,14 @@ impl Attempt {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct Requests {
+#[derive(Debug)]
+pub(super) struct OutgoingRequests {
     pending: BTreeMap<RequestId, Pending>,
     bytes: usize,
     next: u64,
 }
 
-impl Requests {
+impl OutgoingRequests {
     pub(super) fn starting_at(run: u64) -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -125,12 +147,12 @@ impl Requests {
 
     fn remove(&mut self, id: RequestId) -> Option<Pending> {
         let p = self.pending.remove(&id)?;
-        self.bytes = self.bytes.saturating_sub(p.payload.as_bytes().len());
+        self.bytes = self.bytes.saturating_sub(p.delivery.bytes());
         Some(p)
     }
 
     fn insert(&mut self, id: RequestId, pending: Pending) {
-        self.bytes = self.bytes.saturating_add(pending.payload.as_bytes().len());
+        self.bytes = self.bytes.saturating_add(pending.delivery.bytes());
         self.pending.insert(id, pending);
     }
 
@@ -153,6 +175,9 @@ impl Requests {
 }
 
 impl Node {
+    pub(crate) fn set_reply_reservation(&mut self, bytes: usize) {
+        self.incoming.set_reply_reservation(bytes);
+    }
     pub(crate) fn request(
         &mut self,
         now: Time,
@@ -167,60 +192,38 @@ impl Node {
         self.burst = 0;
         let id = self.requests.allocate();
         let deadline = now.plus_millis(deadline_ms);
-        if self.make_room(id, dst, deadline, payload.as_bytes().len()) {
-            let delivery = if dst == self.node_id() {
-                Delivery::Local
-            } else {
-                Delivery::Remote(Attempt::Unrouted { sent: false })
-            };
+        let bytes = payload.as_bytes().len();
+        if self.make_room(id, dst, deadline, bytes) {
             let stamp = channel.map(|c| self.next_stamp(c));
+            let delivery = if dst == self.node_id() {
+                let token = ResponseToken::new(dst, id, channel);
+                if deadline > now {
+                    let handle = model::ReplyHandle::new(token, deadline.as_millis());
+                    self.offer_request(handle, stamp, None, payload);
+                }
+                Delivery::Local { scope: None, bytes }
+            } else {
+                Delivery::Remote {
+                    attempt: Attempt::Unrouted { sent: false },
+                    payload,
+                }
+            };
             self.requests.insert(
                 id,
                 Pending {
                     dst,
                     stamp,
-                    payload,
                     deadline,
                     delivery,
                 },
             );
-            match delivery {
-                Delivery::Local => self.hand_over_local(id, now),
-                Delivery::Remote(_) => self.send_copy(id, now),
+            if dst != self.node_id() {
+                self.send_copy(id, now);
             }
         }
         self.expire(now);
         self.settle();
         Ok(id)
-    }
-
-    pub(crate) fn respond(
-        &mut self,
-        token: ResponseToken,
-        payload: Payload,
-    ) -> Result<(), MessageError> {
-        let dst = token.claimed();
-        self.check_trusted(dst)?;
-        let peer = if dst == self.node_id() {
-            None
-        } else {
-            Some(self.next_peer(dst)?)
-        };
-        let stamp = token
-            .channel()
-            .filter(|c| self.is_open(dst, *c))
-            .map(|c| self.next_stamp(c));
-        let data = Data {
-            src: self.node_id(),
-            dst,
-            ttl: self.config.default_ttl,
-            class: Class::Response(token.request()),
-            channel: stamp,
-            payload,
-        };
-        self.dispatch(peer, data);
-        self.settle();
-        Ok(())
     }
 
     pub(crate) fn abandon(&mut self, request: RequestId) -> bool {
@@ -272,27 +275,6 @@ impl Node {
         }
     }
 
-    fn hand_over_local(&mut self, id: RequestId, now: Time) {
-        let Some(p) = self.requests.pending.get(&id) else {
-            return;
-        };
-        if p.deadline <= now {
-            return;
-        }
-        let data = Data {
-            src: p.dst,
-            dst: p.dst,
-            ttl: self.config.default_ttl,
-            class: Class::Request {
-                id,
-                remaining_ms: p.deadline.millis_since(now),
-            },
-            channel: p.stamp,
-            payload: p.payload.clone(),
-        };
-        self.deliver_here(data, None);
-    }
-
     fn send_copy(&mut self, id: RequestId, now: Time) {
         let me = self.node_id();
         let route = self
@@ -306,27 +288,27 @@ impl Node {
         if p.deadline <= now {
             return;
         }
-        let Delivery::Remote(attempt) = p.delivery else {
+        let Delivery::Remote { attempt, payload } = &mut p.delivery else {
             return;
         };
         let Some((peer, link)) = route else {
-            p.delivery = Delivery::Remote(Attempt::Unrouted {
+            *attempt = Attempt::Unrouted {
                 sent: attempt.sent(),
-            });
+            };
             return;
         };
         if self.burst >= RETRY_BURST {
-            p.delivery = Delivery::Remote(attempt.paced(now.plus_millis(RETRY_PACE_MS)));
+            *attempt = attempt.paced(now.plus_millis(RETRY_PACE_MS));
             return;
         }
         self.burst += 1;
         let interval_ms = attempt.next_interval_ms();
-        p.delivery = Delivery::Remote(Attempt::Sent {
+        let again = attempt.sent();
+        *attempt = Attempt::Sent {
             at: now.plus_millis(interval_ms),
             via: peer,
             interval_ms: Some(interval_ms),
-        });
-        let again = attempt.sent();
+        };
         let deadline = p.deadline;
         let dst = p.dst;
         let data = Data {
@@ -338,7 +320,7 @@ impl Node {
                 remaining_ms: deadline.millis_since(now),
             },
             channel: p.stamp,
-            payload: p.payload.clone(),
+            payload: payload.clone(),
         };
         self.queue_message(peer, data, Some(deadline));
         if again {
@@ -351,6 +333,7 @@ impl Node {
     }
 
     pub(super) fn expire(&mut self, now: Time) {
+        self.incoming.expire(now);
         let mut due: Vec<(Time, RequestId, NodeId)> = self
             .requests
             .pending
@@ -426,9 +409,9 @@ impl Node {
             .requests
             .pending
             .iter()
-            .filter(|(_, p)| match p.delivery {
-                Delivery::Local => false,
-                Delivery::Remote(attempt) => {
+            .filter(|(_, p)| match &p.delivery {
+                Delivery::Local { .. } => false,
+                Delivery::Remote { attempt, .. } => {
                     joined.contains(&p.dst)
                         || (matches!(attempt, Attempt::Unrouted { .. })
                             && self.reported.contains(&p.dst))
@@ -439,7 +422,7 @@ impl Node {
             .collect();
         for id in again {
             if let Some(Pending {
-                delivery: Delivery::Remote(attempt),
+                delivery: Delivery::Remote { attempt, .. },
                 ..
             }) = self.requests.pending.get_mut(&id)
             {
