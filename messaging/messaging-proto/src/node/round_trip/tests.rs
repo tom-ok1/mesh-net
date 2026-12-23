@@ -96,6 +96,23 @@ fn the_value_is_the_smallest_of_the_last_30_s() {
 }
 
 #[test]
+fn a_round_trip_of_many_hellos_is_measured() {
+    for (every, rtt) in [(100, 4_000), (100, 20_000), (1_000, 50_000)] {
+        let mut link = RoundTrip::default();
+        assert_eq!(measures(&mut link, 0, 4), 10);
+        for now in (every..100_000).step_by(100).filter(|now| now % every == 0) {
+            link.send(at(now));
+            if let Some(sent) = now.checked_sub(rtt).filter(|sent| *sent >= every) {
+                let sent = stamp(at(sent));
+                link.hear(at(now), 0, Some(Echo { sent, held_ms: 0 }));
+            }
+        }
+        assert_eq!(link.smallest_ms(), Some(rtt), "every {every} ms");
+        assert_eq!(link.cost().as_raw(), 520, "every {every} ms");
+    }
+}
+
+#[test]
 fn a_clock_that_wraps_measures_the_same() {
     let mut link = RoundTrip::default();
     let before_the_wrap = (1 << 16) - 10;
@@ -159,7 +176,7 @@ proptest! {
             let echoed = if back == 0 { sent } else { stamp(at(now.saturating_sub(back - 1))) };
             link.hear(at(now), sent, Some(Echo { sent: echoed, held_ms: held_ms % 8 }));
             prop_assert!(link.smallest_ms().is_none_or(|least| least <= now));
-            prop_assert!(link.sent.len() <= super::KEPT && link.smallest.len() <= super::KEPT);
+            prop_assert!(link.sent.len() <= super::MOST_ECHOED && link.smallest.len() <= super::KEPT);
             let costs = [10, 12, 16, 24, 40, 72, 136, 264, 520];
             prop_assert!(costs.contains(&link.cost().as_raw()));
         }
