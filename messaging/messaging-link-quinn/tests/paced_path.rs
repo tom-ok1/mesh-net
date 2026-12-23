@@ -490,7 +490,7 @@ async fn play_on(
     let toward_a = UdpSocket::bind("127.0.0.1:0").await?;
     let toward_b = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_addr = toward_a.local_addr()?;
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let forward = RefCell::new(Direction::new(shape, 0x9e37_79b9_7f4a_7c15));
     let back = RefCell::new(Direction::new(shape, 0xd1b5_4a32_d192_ed03));
     let clock = Clock::default();

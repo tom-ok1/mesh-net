@@ -126,7 +126,7 @@ async fn open_link(endpoint: &quinn::Endpoint, to: SocketAddr) -> TestResult<Raw
 #[tokio::test]
 async fn dialer_presenting_a_trusted_key_it_does_not_hold_is_refused() {
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let impostor = raw_client(public(2), 9).unwrap();
     let attack = async {
         if let Ok((connection, _send, _recv)) = open_link(&impostor, b_addr).await {
@@ -144,7 +144,7 @@ async fn dialer_presenting_a_trusted_key_it_does_not_hold_is_refused() {
 #[tokio::test]
 async fn length_prefix_above_the_limit_is_refused_without_allocating() {
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let peer = raw_client(public(2), 2).unwrap();
     let (opened, accepted) = tokio::join!(open_link(&peer, b_addr), b.accept());
     let (_connection, mut send, _recv) = opened.unwrap();
@@ -160,7 +160,7 @@ async fn length_prefix_above_the_limit_is_refused_without_allocating() {
 #[tokio::test]
 async fn stalled_handshake_from_a_stranger_does_not_block_trusted_peers() {
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
     let (forwarded, first_packet_through) = oneshot::channel();
@@ -209,7 +209,7 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
     const SLOTS: usize = 64;
     const QUINN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(0u32.into());
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
@@ -293,7 +293,7 @@ async fn raw_dialer_of(
     messaging_link::Link<messaging_link_quinn::QuinnSender, messaging_link_quinn::QuinnReceiver>,
 )> {
     let peer = raw_client(public(2), 2)?;
-    let (opened, accepted) = tokio::join!(open_link(&peer, b.local_addr()?), b.accept());
+    let (opened, accepted) = tokio::join!(open_link(&peer, b.local_addr()), b.accept());
     Ok((opened?, peer, accepted?))
 }
 

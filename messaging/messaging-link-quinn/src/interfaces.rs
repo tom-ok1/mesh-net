@@ -1,15 +1,13 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
-use messaging_link::{AttachmentId, NetworkName};
+use messaging_link::{AttachmentId, ExtraCost};
 use nix::ifaddrs::getifaddrs;
 use nix::net::if_::{InterfaceFlags, if_indextoname, if_nametoindex};
 use nix::sys::socket::SockaddrStorage;
-
-use crate::networks::Network;
 
 const LONGEST_INTERFACE_NAME: usize = 15;
 const MOST_ROUTABLE: usize = 7;
@@ -30,86 +28,20 @@ pub struct InterfaceAddress {
 }
 
 impl InterfaceAddress {
-    pub(crate) fn on_link(self) -> AddressRange {
-        AddressRange::around(self.ip, self.prefix)
+    pub(crate) fn is_on_link_with(self, ip: IpAddr) -> bool {
+        shared_bits(self.ip, ip).is_some_and(|shared| shared >= self.prefix.into())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AddressRange {
-    first: IpAddr,
-    prefix: u8,
-}
-
-impl AddressRange {
-    fn around(ip: IpAddr, prefix: u8) -> Self {
-        let first = match ip {
-            IpAddr::V4(ip) => {
-                let host = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
-                IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() & !host))
-            }
-            IpAddr::V6(ip) => {
-                let host = u128::MAX.checked_shr(prefix.into()).unwrap_or(0);
-                IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & !host))
-            }
-        };
-        Self { first, prefix }
-    }
-
-    #[must_use]
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        self.first.is_ipv4() == ip.is_ipv4() && Self::around(ip, self.prefix).first == self.first
-    }
-
-    pub(crate) fn is_ipv4(&self) -> bool {
-        self.first.is_ipv4()
-    }
-
-    #[must_use]
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.contains(other.first) || other.contains(self.first)
-    }
-}
-
-impl fmt::Display for AddressRange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.first, self.prefix)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddressRangeError {
-    reason: String,
-}
-
-impl fmt::Display for AddressRangeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-impl std::error::Error for AddressRangeError {}
-
-impl FromStr for AddressRange {
-    type Err = AddressRangeError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let malformed = || AddressRangeError {
-            reason: format!("{text:?} is not a range of addresses such as 10.20.0.0/16"),
-        };
-        let (ip, prefix) = text.split_once('/').ok_or_else(malformed)?;
-        let ip: IpAddr = ip.parse().map_err(|_| malformed())?;
-        let prefix: u8 = prefix.parse().map_err(|_| malformed())?;
-        if prefix > longest_prefix(ip) {
-            return Err(malformed());
+pub(crate) fn shared_bits(one: IpAddr, other: IpAddr) -> Option<u32> {
+    match (one, other) {
+        (IpAddr::V4(one), IpAddr::V4(other)) => {
+            Some((one.to_bits() ^ other.to_bits()).leading_zeros())
         }
-        let range = Self::around(ip, prefix);
-        if range.first != ip {
-            return Err(AddressRangeError {
-                reason: format!("{text:?} does not start a range of addresses: write {range}"),
-            });
+        (IpAddr::V6(one), IpAddr::V6(other)) => {
+            Some((one.to_bits() ^ other.to_bits()).leading_zeros())
         }
-        Ok(range)
+        _ => None,
     }
 }
 
@@ -190,43 +122,67 @@ impl FromStr for InterfacePattern {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceRule {
+    pub pattern: InterfacePattern,
+    pub used: bool,
+    pub extra_cost: ExtraCost,
+}
+
+impl InterfaceRule {
+    #[must_use]
+    pub fn new(pattern: InterfacePattern) -> Self {
+        Self {
+            pattern,
+            used: true,
+            extra_cost: ExtraCost::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub interface: Interface,
-    pub network: NetworkName,
     pub link_local: Option<Ipv6Addr>,
     pub routable: Vec<IpAddr>,
+    pub announced: bool,
+    pub extra_cost: ExtraCost,
 }
 
 impl Attachment {
-    fn new(
-        interface: &Interface,
-        network: NetworkName,
-        belongs: impl Fn(IpAddr) -> bool,
-    ) -> Option<Self> {
-        let link_local = interface
-            .addresses
-            .iter()
-            .filter_map(|held| match held.ip {
+    fn new(interface: Interface, rule: Option<&InterfaceRule>, listen: SocketAddr) -> Option<Self> {
+        let held = || {
+            let held = interface.addresses.iter().map(|held| held.ip);
+            held.filter(|ip| is_listened_on(*ip, interface.index, listen))
+        };
+        let link_local = held()
+            .filter_map(|ip| match ip {
                 IpAddr::V6(ip) if ip.is_unicast_link_local() => Some(ip),
                 _ => None,
             })
             .min();
-        let mut routable: Vec<IpAddr> = interface
-            .addresses
-            .iter()
-            .map(|held| held.ip)
-            .filter(|ip| is_routable(*ip, interface.loopback) && belongs(*ip))
+        let mut routable: Vec<IpAddr> = held()
+            .filter(|ip| is_routable(*ip, interface.loopback))
             .collect();
         routable.sort_unstable();
         routable.dedup();
         routable.truncate(MOST_ROUTABLE);
+        let named = rule.is_some_and(|rule| rule.pattern.names(&interface.name));
         (link_local.is_some() || !routable.is_empty()).then(|| Self {
-            interface: interface.clone(),
-            network,
+            announced: named || !interface.loopback,
+            extra_cost: rule.map(|rule| rule.extra_cost).unwrap_or_default(),
+            interface,
             link_local,
             routable,
         })
     }
+}
+
+fn is_listened_on(ip: IpAddr, index: u32, listen: SocketAddr) -> bool {
+    if listen.ip().is_unspecified() {
+        return listen.is_ipv6() || ip.is_ipv4();
+    }
+    let elsewhere = matches!(listen, SocketAddr::V6(v6) if ![0, index].contains(&v6.scope_id()));
+    ip == listen.ip() && !elsewhere
 }
 
 fn is_routable(ip: IpAddr, on_loopback: bool) -> bool {
@@ -237,102 +193,23 @@ fn is_routable(ip: IpAddr, on_loopback: bool) -> bool {
     !link_local && !ip.is_unspecified() && !ip.is_multicast() && (on_loopback || !ip.is_loopback())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Conflict {
-    pub interface: String,
-    pub networks: (NetworkName, NetworkName),
-}
-
-impl fmt::Display for Conflict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (one, other) = self.networks;
-        write!(
-            f,
-            "the interface {} is on two networks, {one} and {other}: an interface belongs to one, \
-             so narrow the interfaces or the addresses of either",
-            self.interface
-        )
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Matched {
-    pub attachments: BTreeMap<AttachmentId, Attachment>,
-    pub conflicts: Vec<Conflict>,
-}
-
 #[must_use]
-pub fn attach(networks: &[Network], interfaces: &[Interface]) -> Matched {
-    let mut matched = Matched::default();
-    for interface in by_index(interfaces.iter().cloned()).values() {
-        let mut on = networks
-            .iter()
-            .filter_map(|network| Some((network, claim(network, interface)?)));
-        let Some((network, claimed)) = on.next() else {
-            continue;
-        };
-        if let Some((other, _)) = on.next() {
-            matched.conflicts.push(Conflict {
-                interface: interface.name.clone(),
-                networks: (network.name, other.name),
-            });
-            continue;
-        }
-        let attachment = Attachment::new(interface, network.name, |ip| match claimed {
-            Claim::Interface => true,
-            Claim::Addresses => in_ranges(network, ip),
-        });
-        if let Some(attachment) = attachment {
-            matched
-                .attachments
-                .insert(AttachmentId::from_raw(interface.index), attachment);
-        }
-    }
-    matched
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Claim {
-    Interface,
-    Addresses,
-}
-
-fn claim(network: &Network, interface: &Interface) -> Option<Claim> {
-    let named = network.interfaces.iter().any(|pattern| {
-        if interface.loopback {
-            pattern.names(&interface.name)
-        } else {
-            pattern.matches(&interface.name)
-        }
-    });
-    let holds = || {
-        !interface.loopback
-            && interface
-                .addresses
-                .iter()
-                .any(|held| in_ranges(network, held.ip))
-    };
-    if named {
-        Some(Claim::Interface)
-    } else if holds() {
-        Some(Claim::Addresses)
-    } else {
-        None
-    }
-}
-
-fn in_ranges(network: &Network, ip: IpAddr) -> bool {
-    network.addresses.iter().any(|range| range.contains(ip))
-}
-
-#[must_use]
-pub(crate) fn attach_any(interfaces: &[Interface]) -> BTreeMap<AttachmentId, Attachment> {
+pub fn attach(
+    rules: &[InterfaceRule],
+    interfaces: &[Interface],
+    listen: SocketAddr,
+) -> BTreeMap<AttachmentId, Attachment> {
     by_index(interfaces.iter().cloned())
-        .values()
-        .filter(|interface| !interface.loopback && interface.multicast)
-        .filter_map(|interface| {
-            let attachment = Attachment::new(interface, NetworkName::DEFAULT, |_| false)?;
-            Some((AttachmentId::from_raw(interface.index), attachment))
+        .into_iter()
+        .filter_map(|(index, interface)| {
+            let rule = rules
+                .iter()
+                .find(|rule| rule.pattern.matches(&interface.name));
+            if rule.is_some_and(|rule| !rule.used) {
+                return None;
+            }
+            let attachment = Attachment::new(interface, rule, listen)?;
+            Some((AttachmentId::from_raw(index), attachment))
         })
         .collect()
 }

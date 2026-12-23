@@ -1,48 +1,36 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use messaging_link::{AttachmentId, NetworkName};
+use messaging_link::{AttachmentId, LinkError, LinkErrorKind};
 use quinn::{Endpoint, VarInt};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
-use crate::Links;
-use crate::interfaces::{self, Attachment, Interface, InterfaceAddress};
-use crate::problems::{About, Problem};
+use crate::interfaces::{
+    self, Attachment, Interface, InterfaceAddress, InterfaceRule, attach, shared_bits,
+};
+use crate::problems::{About, Problem, said_as_one};
+use crate::{Links, SetupError};
 
-pub(crate) const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
+const MAX_PENDING_HANDSHAKES_OF_AN_ATTACHMENT: usize = 64;
+const PORTS_TRIED: usize = 16;
+const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
 const NOT_ALLOWED: &str =
     "; to bind a socket to an interface Linux needs 5.7 or later, or the capability CAP_NET_RAW";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Over {
-    Attachment(AttachmentId),
-    Network(NetworkName),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuicAddr {
-    pub over: Over,
+    pub over: Option<AttachmentId>,
     pub addr: SocketAddr,
-}
-
-impl QuicAddr {
-    #[must_use]
-    pub fn on(network: NetworkName, addr: SocketAddr) -> Self {
-        Self {
-            over: Over::Network(network),
-            addr,
-        }
-    }
 }
 
 impl From<SocketAddr> for QuicAddr {
     fn from(addr: SocketAddr) -> Self {
-        Self::on(NetworkName::DEFAULT, addr)
+        Self { over: None, addr }
     }
 }
 
@@ -81,16 +69,17 @@ impl Host for ThisHost {
 
 #[must_use]
 pub fn addresses(on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr> {
-    on.link_local
-        .map(IpAddr::V6)
-        .into_iter()
-        .chain(on.routable.iter().copied())
-        .filter(|ip| listen.is_ipv6() || ip.is_ipv4())
+    held(on)
         .map(|ip| scoped(SocketAddr::new(ip, listen.port()), on.interface.index))
         .collect()
 }
 
-pub(crate) fn udp_socket(addr: SocketAddr, device: Option<NonZeroU32>) -> io::Result<UdpSocket> {
+fn held(on: &Attachment) -> impl Iterator<Item = IpAddr> {
+    let link_local = on.link_local.map(IpAddr::V6).into_iter();
+    link_local.chain(on.routable.iter().copied())
+}
+
+fn udp_socket(addr: SocketAddr, device: Option<NonZeroU32>) -> io::Result<UdpSocket> {
     let domain = socket2::Domain::for_address(addr);
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     if addr.is_ipv6() {
@@ -118,104 +107,137 @@ fn scoped(addr: SocketAddr, index: u32) -> SocketAddr {
     }
 }
 
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
+        IpAddr::V6(_) => addr,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Listener {
     pub(crate) endpoint: Endpoint,
-    pub(crate) on: Option<(AttachmentId, NetworkName)>,
+    pub(crate) attachment: AttachmentId,
+    pub(crate) room: Arc<Semaphore>,
 }
 
 pub(crate) struct Route {
-    pub(crate) from: Listener,
+    pub(crate) from: Endpoint,
+    pub(crate) attachment: AttachmentId,
     pub(crate) to: SocketAddr,
 }
 
+pub(crate) struct Followed {
+    pub(crate) on: Attachment,
+    pub(crate) addrs: Vec<SocketAddr>,
+}
+
 pub(crate) struct Endpoints {
-    listen: SocketAddr,
     links: Links,
+    rules: Vec<InterfaceRule>,
     host: Box<dyn Host>,
-    only: Option<Endpoint>,
     state: Mutex<State>,
     opened: Notify,
 }
 
-#[derive(Default)]
 struct State {
+    listen: SocketAddr,
+    interfaces: BTreeMap<AttachmentId, Vec<InterfaceAddress>>,
     on: BTreeMap<AttachmentId, Opened>,
     fresh: Vec<Listener>,
 }
 
+impl State {
+    fn is_on_link(&self, id: AttachmentId, ip: IpAddr) -> bool {
+        let held = self.interfaces.get(&id);
+        held.is_some_and(|held| held.iter().any(|own| own.is_on_link_with(ip)))
+    }
+
+    fn is_on_link_of_another(&self, id: AttachmentId, to: SocketAddr) -> bool {
+        let named = match to {
+            SocketAddr::V6(v6) if is_link_local(to.ip()) => v6.scope_id(),
+            _ => 0,
+        };
+        let on_link = |id| self.is_on_link(id, to.ip());
+        ![0, id.as_raw()].contains(&named)
+            || (!on_link(id) && self.interfaces.keys().copied().any(on_link))
+    }
+}
+
 struct Opened {
-    network: NetworkName,
-    held: Vec<InterfaceAddress>,
-    bound: BTreeMap<SocketAddr, (SocketAddr, Endpoint)>,
+    on: Attachment,
+    room: Arc<Semaphore>,
+    bound: BTreeMap<IpAddr, (u16, Endpoint)>,
 }
 
 impl Opened {
-    fn from(&self, ip: IpAddr) -> Option<&(SocketAddr, Endpoint)> {
-        let of = |suits: &dyn Fn(IpAddr) -> bool| {
-            self.bound
-                .values()
-                .find(|(local, _)| (local.is_ipv6() || ip.is_ipv4()) && suits(local.ip()))
-        };
-        of(&|local| local == ip)
-            .or_else(|| of(&|local| local.is_unspecified()))
-            .or_else(|| {
-                of(&|local| {
-                    local.is_ipv4() == ip.is_ipv4() && is_link_local(local) == is_link_local(ip)
-                })
-            })
+    fn new(on: &Attachment) -> Self {
+        Self {
+            on: on.clone(),
+            room: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_OF_AN_ATTACHMENT)),
+            bound: BTreeMap::new(),
+        }
     }
 
-    fn is_on_link(&self, ip: IpAddr) -> bool {
-        self.held.iter().any(|held| held.on_link().contains(ip))
+    fn listening_at(&self, ip: IpAddr) -> Option<&(u16, Endpoint)> {
+        let any = || self.bound.iter().find(|(bound, _)| bound.is_unspecified());
+        let of_any = || any().map(|(_, socket)| socket);
+        self.bound.get(&ip).or_else(of_any)
+    }
+
+    fn from(&self, to: IpAddr) -> Option<&Endpoint> {
+        let (_, (_, endpoint)) = held(&self.on)
+            .filter(|own| is_link_local(*own) == is_link_local(to))
+            .filter_map(|own| Some((shared_bits(own, to)?, self.listening_at(own)?)))
+            .max_by_key(|(shared, _)| *shared)?;
+        Some(endpoint)
+    }
+
+    fn close(&self) {
+        self.bound
+            .values()
+            .for_each(|(_, endpoint)| close(endpoint));
     }
 }
 
 impl fmt::Debug for Endpoints {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Endpoints")
-            .field("listen", &self.listen)
+            .field("listen", &self.local_addr())
             .finish_non_exhaustive()
     }
 }
 
 impl Endpoints {
-    pub(crate) fn one(
+    pub(crate) fn listening(
         listen: SocketAddr,
         links: Links,
+        rules: Vec<InterfaceRule>,
         host: Box<dyn Host>,
-        socket: UdpSocket,
-    ) -> io::Result<Self> {
-        let endpoint = endpoint(&links, socket)?;
-        let fresh = vec![Listener {
-            endpoint: endpoint.clone(),
-            on: None,
-        }];
-        Ok(Self {
-            listen,
+    ) -> Result<Self, SetupError> {
+        let listen = with_one_port(canonical(listen))?;
+        let endpoints = Self {
             links,
+            rules,
             host,
-            only: Some(endpoint),
             state: Mutex::new(State {
-                fresh,
-                ..State::default()
+                listen,
+                interfaces: BTreeMap::new(),
+                on: BTreeMap::new(),
+                fresh: Vec::new(),
             }),
             opened: Notify::new(),
-        })
-    }
-
-    pub(crate) fn for_each_attachment(
-        listen: SocketAddr,
-        links: Links,
-        host: Box<dyn Host>,
-    ) -> Self {
-        Self {
-            listen,
-            links,
-            host,
-            only: None,
-            state: Mutex::new(State::default()),
-            opened: Notify::new(),
+        };
+        let (open, problems) = endpoints.follow().map_err(SetupError::new)?;
+        match said_as_one(&problems) {
+            Some(refused) if open.is_empty() => Err(SetupError::new(refused)),
+            None if open.is_empty() && !listen.ip().is_unspecified() => {
+                Err(SetupError::new(format_args!(
+                    "no interface this node uses holds the address {}",
+                    listen.ip()
+                )))
+            }
+            _ => Ok(endpoints),
         }
     }
 
@@ -223,11 +245,8 @@ impl Endpoints {
         &self.links
     }
 
-    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        match &self.only {
-            Some(endpoint) => endpoint.local_addr(),
-            None => Ok(self.listen),
-        }
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.state().listen
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -242,118 +261,164 @@ impl Endpoints {
         self.opened.notified().await;
     }
 
-    pub(crate) fn interfaces(&self) -> io::Result<Vec<Interface>> {
-        self.host.interfaces()
+    pub(crate) fn follow(&self) -> io::Result<(BTreeMap<AttachmentId, Followed>, Vec<Problem>)> {
+        let interfaces = self.host.interfaces()?;
+        let mut state = self.state();
+        let present = attach(&self.rules, &interfaces, state.listen);
+        state.interfaces.clear();
+        for Interface {
+            index, addresses, ..
+        } in interfaces
+        {
+            let held = state.interfaces.entry(AttachmentId::from_raw(index));
+            held.or_default().extend(addresses);
+        }
+        let is_same = |id: &AttachmentId, opened: &Opened| {
+            let here = present.get(id);
+            here.is_some_and(|on| on.interface.name == opened.on.interface.name)
+        };
+        let left: BTreeMap<_, _> = state
+            .on
+            .extract_if(.., |id, opened| !is_same(id, opened))
+            .collect();
+        left.values().for_each(Opened::close);
+        let mut problems = Vec::new();
+        let open = present
+            .into_iter()
+            .filter(|(id, _)| !left.contains_key(id))
+            .filter_map(|(id, on)| {
+                let addrs = self.open(&mut state, id, &on, &mut problems);
+                (!addrs.is_empty()).then_some((id, Followed { on, addrs }))
+            })
+            .collect();
+        drop(state);
+        self.opened.notify_one();
+        Ok((open, problems))
     }
 
-    pub(crate) fn open(
+    fn open(
         &self,
+        state: &mut State,
         id: AttachmentId,
         on: &Attachment,
         problems: &mut Vec<Problem>,
     ) -> Vec<SocketAddr> {
-        if let Some(endpoint) = &self.only {
-            let listening = endpoint.local_addr().unwrap_or(self.listen);
-            return addresses(on, listening);
-        }
-        let mut state = self.state();
-        let State { on: opened, fresh } = &mut *state;
-        let opened = opened.entry(id).or_insert_with(|| Opened {
-            network: on.network,
-            held: Vec::new(),
-            bound: BTreeMap::new(),
-        });
-        opened.held.clone_from(&on.interface.addresses);
-        let wanted = self.host.binds(on, self.listen);
-        opened.bound.retain(|bind, (_, endpoint)| {
-            let kept = wanted.contains(bind);
+        let State {
+            listen,
+            on: opened,
+            fresh,
+            ..
+        } = state;
+        let opened = opened.entry(id).or_insert_with(|| Opened::new(on));
+        opened.on.clone_from(on);
+        let wanted = self.host.binds(on, *listen);
+        opened.bound.retain(|ip, (_, endpoint)| {
+            let kept = wanted.iter().any(|bind| bind.ip() == *ip);
             if !kept {
                 close(endpoint);
             }
             kept
         });
         for bind in wanted {
-            if opened.bound.contains_key(&bind) {
+            if opened.bound.contains_key(&bind.ip()) {
                 continue;
             }
             let listening = self
                 .host
                 .bind(on, bind)
                 .and_then(|socket| endpoint(&self.links, socket))
-                .and_then(|endpoint| Ok((endpoint.local_addr()?, endpoint)));
+                .and_then(|endpoint| Ok((endpoint.local_addr()?.port(), endpoint)));
             match listening {
-                Ok((local, endpoint)) => {
+                Ok((port, endpoint)) => {
+                    if listen.port() == 0 {
+                        listen.set_port(port);
+                    }
                     fresh.push(Listener {
                         endpoint: endpoint.clone(),
-                        on: Some((id, on.network)),
+                        attachment: id,
+                        room: Arc::clone(&opened.room),
                     });
-                    opened.bound.insert(bind, (local, endpoint));
+                    opened.bound.insert(bind.ip(), (port, endpoint));
                 }
                 Err(error) => problems.push(Problem::new(
-                    About::Socket(on.network, id, bind),
+                    About::Socket(id, bind),
                     refusal(on, bind, &error),
                 )),
             }
         }
-        let dialable = addresses(on, self.listen)
+        addresses(on, *listen)
             .into_iter()
             .filter_map(|mut addr| {
-                let (local, _) = opened.from(addr.ip())?;
-                addr.set_port(local.port());
+                let (port, _) = opened.listening_at(addr.ip())?;
+                addr.set_port(*port);
                 Some(addr)
-            })
-            .collect();
-        drop(state);
-        self.opened.notify_one();
-        dialable
-    }
-
-    pub(crate) fn close(&self, id: AttachmentId) {
-        let gone = self.state().on.remove(&id);
-        for (_, endpoint) in gone.iter().flat_map(|opened| opened.bound.values()) {
-            close(endpoint);
-        }
-    }
-
-    pub(crate) fn routes(&self, addr: &QuicAddr) -> Vec<Route> {
-        let QuicAddr { over, addr } = *addr;
-        if let Some(endpoint) = &self.only {
-            let to = match over {
-                Over::Attachment(EVERY_INTERFACE) | Over::Network(NetworkName::DEFAULT) => addr,
-                Over::Attachment(id) => scoped(addr, id.as_raw()),
-                Over::Network(_) => return Vec::new(),
-            };
-            return vec![Route {
-                from: Listener {
-                    endpoint: endpoint.clone(),
-                    on: None,
-                },
-                to,
-            }];
-        }
-        let state = self.state();
-        let mut by: Vec<(&AttachmentId, &Opened)> = state
-            .on
-            .iter()
-            .filter(|(id, opened)| match over {
-                Over::Attachment(wanted) => **id == wanted,
-                Over::Network(wanted) => opened.network == wanted,
-            })
-            .collect();
-        by.sort_by_key(|(_, opened)| !opened.is_on_link(addr.ip()));
-        by.into_iter()
-            .filter_map(|(id, opened)| {
-                let (_, endpoint) = opened.from(addr.ip())?;
-                Some(Route {
-                    from: Listener {
-                        endpoint: endpoint.clone(),
-                        on: Some((*id, opened.network)),
-                    },
-                    to: scoped(addr, id.as_raw()),
-                })
             })
             .collect()
     }
+
+    pub(crate) fn route(&self, addr: &QuicAddr) -> Result<Route, LinkError> {
+        let to = canonical(addr.addr);
+        let nowhere = |why: fmt::Arguments<'_>| {
+            let said = format!("{} is not dialed: {why}", addr.addr);
+            LinkError::with_source(LinkErrorKind::Transport, said)
+        };
+        let state = self.state();
+        let only = || {
+            let one_address = !state.listen.ip().is_unspecified();
+            let first = state.on.first_key_value().filter(|_| one_address);
+            first.map(|(id, _)| *id)
+        };
+        let id = addr
+            .over
+            .or_else(only)
+            .ok_or_else(|| nowhere(format_args!("it names no interface to dial from")))?;
+        let opened = state
+            .on
+            .get(&id)
+            .ok_or_else(|| nowhere(format_args!("the node uses no interface {}", id.as_raw())))?;
+        let name = &opened.on.interface.name;
+        if state.is_on_link_of_another(id, to) {
+            return Err(nowhere(format_args!(
+                "it is on the link of another interface than {name}"
+            )));
+        }
+        let from = opened
+            .from(to.ip())
+            .ok_or_else(|| nowhere(format_args!("{name} has no address to dial it from")))?;
+        Ok(Route {
+            from: from.clone(),
+            attachment: id,
+            to: scoped(to, id.as_raw()),
+        })
+    }
+}
+
+fn with_one_port(mut listen: SocketAddr) -> Result<SocketAddr, SetupError> {
+    if listen.ip().is_unspecified() {
+        let free = free_port(listen.ip())
+            .map_err(|error| SetupError::ipv6_socket(&error, LISTEN_WITHOUT_IPV6))?;
+        if listen.port() == 0 {
+            listen.set_port(free);
+        }
+    }
+    Ok(listen)
+}
+
+fn free_port(ip: IpAddr) -> io::Result<u16> {
+    let any = || -> io::Result<_> {
+        Ok(udp_socket(SocketAddr::new(ip, 0), None)?
+            .local_addr()?
+            .port())
+    };
+    let is_free = |port: u16| udp_socket((Ipv4Addr::UNSPECIFIED, port).into(), None).is_ok();
+    let mut port = any()?;
+    for _ in 1..PORTS_TRIED {
+        if is_free(port) {
+            break;
+        }
+        port = any()?;
+    }
+    Ok(port)
 }
 
 fn endpoint(links: &Links, socket: UdpSocket) -> io::Result<Endpoint> {
@@ -376,7 +441,7 @@ fn refusal(on: &Attachment, bind: SocketAddr, error: &io::Error) -> String {
         ""
     };
     format!(
-        "no QUIC socket at {bind} on the interface {} of the network {}: {error}{hint}",
-        on.interface.name, on.network
+        "no QUIC socket at {bind} on the interface {}: {error}{hint}",
+        on.interface.name
     )
 }

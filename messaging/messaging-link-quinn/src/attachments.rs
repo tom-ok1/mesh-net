@@ -6,20 +6,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use futures_util::StreamExt;
 use futures_util::future::AbortHandle;
 use futures_util::stream::{Abortable, BoxStream, SelectAll, select_all, unfold};
-use messaging_link::{
-    AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NetworkName, NodeId,
-};
+use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NodeId};
 use tokio::sync::{Notify, watch};
 
 use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
-use crate::endpoints::{EVERY_INTERFACE, Endpoints, Over, QuicAddr};
-use crate::interfaces::{Attachment, attach, attach_any};
-use crate::networks::{AnyBeacon, Attached, Coverage, Discovery, Unheard};
-use crate::problems::{About, Duty, Problem, Problems, Reported, said_as_one};
+use crate::discovery::{AnyBeacon, Attached, BoxError, Discovery, Unheard};
+use crate::endpoints::{Endpoints, Followed, QuicAddr};
+use crate::problems::{About, Duty, Problem, Reported, said_as_one};
 use crate::{SetupError, TARGET};
 
 const UNREADABLE: u8 = 0;
-const SCOPED: u8 = 1;
 const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
@@ -27,8 +23,7 @@ type Working = Abortable<SelectAll<BoxStream<'static, Done>>>;
 
 pub struct Attachments {
     endpoints: Arc<Endpoints>,
-    coverage: Coverage,
-    discovery: BTreeMap<NetworkName, Discovery>,
+    discovery: Discovery,
     state: Mutex<State>,
     working: tokio::sync::Mutex<SelectAll<Working>>,
     wake: Notify,
@@ -63,7 +58,6 @@ impl Drop for Running {
 impl fmt::Debug for Attachments {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Attachments")
-            .field("coverage", &self.coverage)
             .field("discovery", &self.discovery)
             .finish_non_exhaustive()
     }
@@ -71,66 +65,58 @@ impl fmt::Debug for Attachments {
 
 pub struct Listening {
     endpoints: Weak<Endpoints>,
-    coverage: Coverage,
 }
 
 impl fmt::Debug for Listening {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Listening")
-            .field("coverage", &self.coverage)
-            .finish_non_exhaustive()
+        f.write_str("Listening")
     }
 }
 
 impl Listening {
-    pub(crate) fn new(endpoints: &Arc<Endpoints>, coverage: Coverage) -> Self {
+    pub(crate) fn new(endpoints: &Arc<Endpoints>) -> Self {
         Self {
             endpoints: Arc::downgrade(endpoints),
-            coverage,
         }
     }
 
-    pub fn discovered(
-        &self,
-        by: impl Fn(NetworkName) -> Discovery,
-    ) -> Result<Attachments, SetupError> {
+    pub fn discovered(&self, by: Discovery) -> Result<Attachments, SetupError> {
         let endpoints = self.endpoints.upgrade();
         let endpoints = endpoints.ok_or_else(|| SetupError::new("the transport is gone"))?;
-        let mut discovery = self.coverage.discovered(by);
-        let listen = endpoints.local_addr().map_err(SetupError::new)?;
-        if let Some(unheard) = Unheard::among(listen, &discovery) {
-            tracing::warn!(target: TARGET, "{unheard}");
-            for network in unheard.networks() {
-                discovery.insert(*network, Discovery::None);
+        let discovery = match Unheard::on(endpoints.local_addr(), &by) {
+            Some(unheard) => {
+                tracing::warn!(target: TARGET, "{unheard}");
+                Discovery::None
             }
+            None => by,
+        };
+        if let Discovery::LinkLocal { port } = discovery {
+            needs_ipv6(port)?;
         }
-        if let (Coverage::AnyInterface, Some(Discovery::LinkLocal { port })) =
-            (&self.coverage, discovery.get(&NetworkName::DEFAULT))
-        {
-            needs_ipv6(*port)?;
-        }
-        Attachments::new(endpoints, self.coverage.clone(), discovery)
+        Attachments::new(endpoints, discovery)
     }
 }
 
 impl Attachments {
-    fn new(
-        endpoints: Arc<Endpoints>,
-        coverage: Coverage,
-        discovery: BTreeMap<NetworkName, Discovery>,
-    ) -> Result<Self, SetupError> {
+    fn new(endpoints: Arc<Endpoints>, discovery: Discovery) -> Result<Self, SetupError> {
         let attachments = Self {
             endpoints,
-            coverage,
             discovery,
             state: Mutex::new(State::default()),
             working: tokio::sync::Mutex::new(SelectAll::new()),
             wake: Notify::new(),
         };
-        let problems = attachments.follow().map_err(SetupError::new)?;
-        match said_as_one(&problems.fatal_at_start) {
-            None => Ok(attachments),
-            Some(fatal) => Err(SetupError::new(fatal)),
+        let mut problems = attachments.follow().map_err(SetupError::new)?;
+        problems.retain(Problem::is_of_discovery);
+        let is_custom = matches!(attachments.discovery, Discovery::Custom(_));
+        let is_discovered = attachments
+            .state()
+            .up
+            .values()
+            .any(|up| up.beacon.is_some());
+        match said_as_one(&problems) {
+            Some(refused) if is_custom && !is_discovered => Err(SetupError::new(refused)),
+            _ => Ok(attachments),
         }
     }
 
@@ -138,104 +124,54 @@ impl Attachments {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn discovery_of(&self, network: NetworkName) -> &Discovery {
-        self.discovery.get(&network).unwrap_or(&Discovery::None)
-    }
-
-    fn follow(&self) -> std::io::Result<Problems> {
-        let mut problems = Problems::default();
-        let present = match &self.coverage {
-            Coverage::AnyInterface => match self.discovery_of(NetworkName::DEFAULT) {
-                Discovery::LinkLocal { .. } => attach_any(&self.endpoints.interfaces()?),
-                Discovery::None | Discovery::Custom(_) => BTreeMap::new(),
-            },
-            Coverage::Networks(networks) => {
-                let matched = attach(networks, &self.endpoints.interfaces()?);
-                let conflicts = matched.conflicts.iter().map(|conflict| {
-                    let about = About::Conflict(conflict.interface.clone(), conflict.networks);
-                    Problem::new(about, conflict)
-                });
-                problems.fatal_at_start.extend(conflicts);
-                matched.attachments
-            }
-        };
+    fn follow(&self) -> std::io::Result<Vec<Problem>> {
+        let (present, mut problems) = self.endpoints.follow()?;
         let mut state = self.state();
-        if self.coverage == Coverage::AnyInterface {
-            let everywhere = Attached {
-                attachment: EVERY_INTERFACE,
-                interface: String::new(),
-                network: NetworkName::DEFAULT,
-                addrs: self.endpoints.local_addr().into_iter().collect(),
-            };
-            state.up(
-                everywhere,
-                (Vec::new(), Vec::new()),
-                self.discovery_of(NetworkName::DEFAULT),
-                &mut problems,
-            );
-        }
         let left: Vec<AttachmentId> = state
             .up
-            .iter()
-            .filter(|(id, up)| {
-                **id != EVERY_INTERFACE
-                    && present
-                        .get(id)
-                        .is_none_or(|on| on.network != up.attached.network)
-            })
-            .map(|(id, _)| *id)
+            .keys()
+            .filter(|id| !present.contains_key(id))
+            .copied()
             .collect();
-        for id in &left {
-            self.endpoints.close(*id);
-            state.down(*id);
+        for id in left {
+            state.down(id);
         }
-        for (id, on) in present.iter().filter(|(id, _)| !left.contains(id)) {
-            let addrs = self.endpoints.open(*id, on, &mut problems.fatal_at_start);
-            if addrs.is_empty() {
-                self.endpoints.close(*id);
-                state.down(*id);
-                continue;
-            }
-            self.bring_up(&mut state, *id, on, addrs, &mut problems);
+        for (id, here) in present {
+            state.up(id, here, &self.discovery, &mut problems);
         }
         drop(state);
         self.wake.notify_one();
         Ok(problems)
     }
+}
 
-    fn bring_up(
-        &self,
-        state: &mut State,
+impl State {
+    fn up(
+        &mut self,
         id: AttachmentId,
-        on: &Attachment,
-        addrs: Vec<SocketAddr>,
-        problems: &mut Problems,
+        Followed { on, addrs }: Followed,
+        discovery: &Discovery,
+        problems: &mut Vec<Problem>,
     ) {
-        let discovery = self.discovery_of(on.network);
-        let is_link_local = |addr: &&SocketAddr| on.link_local.map(IpAddr::V6) == Some(addr.ip());
-        let routable = addrs
-            .iter()
-            .filter(|addr| !is_link_local(addr))
-            .map(|addr| encode_addr(*addr))
-            .collect();
-        let announced = addrs
-            .iter()
-            .filter(|addr| matches!(discovery, Discovery::Custom(_)) || is_link_local(addr))
-            .map(|addr| encode_addr(*addr))
-            .collect();
+        let interface = on.interface.name;
         let attached = Attached {
             attachment: id,
-            interface: on.interface.name.clone(),
-            network: on.network,
+            interface,
             addrs,
         };
+        let held = self.up.get(&id).filter(|up| up.attached == attached);
+        if held.is_some_and(|up| up.beacon.is_some()) {
+            return;
+        }
+        let is_news = held.is_none();
+        let without_multicast = on.link_local.is_none() || !on.interface.multicast;
         let discovery = match discovery {
-            Discovery::LinkLocal { .. } if on.link_local.is_none() || !on.interface.multicast => {
-                if !state.up.contains_key(&id) {
-                    tracing::warn!(
+            _ if !on.announced => &Discovery::None,
+            Discovery::LinkLocal { .. } if without_multicast => {
+                if is_news {
+                    tracing::info!(
                         target: TARGET,
                         interface = %attached.interface,
-                        network = %attached.network,
                         "no IPv6 link-local multicast on the interface: no peer is discovered on it"
                     );
                 }
@@ -243,30 +179,24 @@ impl Attachments {
             }
             discovery => discovery,
         };
-        state.up(attached, (announced, routable), discovery, problems);
-    }
-}
-
-impl State {
-    fn up(
-        &mut self,
-        attached: Attached,
-        (addrs, routable): (Vec<Vec<u8>>, Vec<Vec<u8>>),
-        discovery: &Discovery,
-        problems: &mut Problems,
-    ) {
-        let id = attached.attachment;
-        let held = self.up.get(&id).filter(|up| up.attached == attached);
-        if held.is_some_and(|up| up.beacon.is_some()) {
-            return;
-        }
-        if held.is_none() {
+        if is_news {
             self.up.remove(&id);
+            let is_link_local =
+                |addr: &SocketAddr| on.link_local.map(IpAddr::V6) == Some(addr.ip());
+            let encoded = |told: &dyn Fn(&SocketAddr) -> bool| {
+                let told = attached
+                    .addrs
+                    .iter()
+                    .filter(|addr| on.announced && told(addr));
+                told.map(|addr| encode_addr(*addr)).collect()
+            };
             self.events.push_back(BeaconEvent::AttachmentUp {
                 attachment: id,
-                network: attached.network,
-                addrs,
-                routable,
+                addrs: encoded(&|addr| {
+                    matches!(discovery, Discovery::Custom(_)) || is_link_local(addr)
+                }),
+                routable: encoded(&|addr| !is_link_local(addr)),
+                extra_cost: on.extra_cost,
             });
         }
         let beacon = self.discover(discovery, &attached, problems);
@@ -284,26 +214,26 @@ impl State {
         &mut self,
         discovery: &Discovery,
         on: &Attached,
-        problems: &mut Problems,
+        problems: &mut Vec<Problem>,
     ) -> Option<Running> {
         let id = on.attachment;
-        let beacon: Arc<dyn AnyBeacon> = match discovery {
+        let made: Result<Arc<dyn AnyBeacon>, BoxError> = match discovery {
             Discovery::None => return None,
-            Discovery::LinkLocal { .. } if id == EVERY_INTERFACE => return None,
             Discovery::LinkLocal { port } => match LinkLocalBeacon::bind(id, *port) {
-                Ok(beacon) => Arc::new(beacon),
-                Err(error) => {
-                    problems.passing.push(not_discovered(on, &error));
-                    return None;
-                }
+                Ok(beacon) => Ok(Arc::new(beacon)),
+                Err(error) => Err(error.into()),
             },
-            Discovery::Custom(make) => match make.make(on) {
-                Ok(beacon) => beacon,
-                Err(error) => {
-                    problems.fatal_at_start.push(not_discovered(on, &error));
-                    return None;
-                }
-            },
+            Discovery::Custom(make) => make.make(on),
+        };
+        let beacon = match made {
+            Ok(beacon) => beacon,
+            Err(error) => {
+                problems.push(Problem::new(
+                    About::Discovery(id),
+                    format_args!("no discovery on the interface {}: {error}", on.interface),
+                ));
+                return None;
+            }
         };
         let (rescans, _) = watch::channel(());
         let (announcement, _) = watch::channel(Vec::new());
@@ -341,34 +271,20 @@ impl State {
             let Some(running) = &up.beacon else {
                 continue;
             };
-            let place = place(&up.attached);
+            let Attached {
+                attachment,
+                interface,
+                ..
+            } = &up.attached;
             problems.extend(running.failing.iter().map(|(duty, error)| {
                 Problem::new(
-                    About::Beacon(up.attached.network, up.attached.attachment, *duty),
-                    format_args!("discovery {place} cannot {duty}: {error}"),
+                    About::Beacon(*attachment, *duty),
+                    format_args!("discovery on the interface {interface} cannot {duty}: {error}"),
                 )
             }));
             running.rescans.send_replace(());
         }
     }
-}
-
-fn place(on: &Attached) -> String {
-    let Attached {
-        interface, network, ..
-    } = on;
-    if interface.is_empty() {
-        format!("on the network {network}")
-    } else {
-        format!("on the interface {interface} of the network {network}")
-    }
-}
-
-fn not_discovered(on: &Attached, error: &dyn fmt::Display) -> Problem {
-    Problem::new(
-        About::Discovery(on.network, on.attachment),
-        format_args!("no discovery {}: {error}", place(on)),
-    )
 }
 
 fn look(
@@ -445,7 +361,7 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     let mut readable = Vec::new();
     for bytes in addrs {
         match beacon.addr(id, bytes) {
-            Some(addr) => readable.push(encode_found(id, addr)),
+            Some(addr) => readable.push(encode_addr(addr)),
             None => unreadable.push([&[UNREADABLE], bytes.as_slice()].concat()),
         }
     }
@@ -457,34 +373,13 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     }
 }
 
-fn encode_found(id: AttachmentId, addr: SocketAddr) -> Vec<u8> {
-    let encoded = encode_addr(addr);
-    match addr {
-        SocketAddr::V6(v6) if id == EVERY_INTERFACE && v6.scope_id() != 0 => {
-            let scope = v6.scope_id().to_be_bytes();
-            [&[SCOPED][..], &scope, &encoded].concat()
-        }
-        _ => encoded,
-    }
-}
-
-fn decode_scoped(bytes: &[u8]) -> Option<SocketAddr> {
-    let (scope, addr) = bytes.strip_prefix(&[SCOPED])?.split_first_chunk::<4>()?;
-    let mut addr = decode_addr(addr)?;
-    if let SocketAddr::V6(v6) = &mut addr {
-        v6.set_scope_id(u32::from_be_bytes(*scope));
-    }
-    Some(addr)
-}
-
 impl Beacon for Attachments {
     type Addr = QuicAddr;
 
     fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<QuicAddr> {
-        let scoped = || decode_scoped(bytes).filter(|_| attachment == EVERY_INTERFACE);
         Some(QuicAddr {
-            over: Over::Attachment(attachment),
-            addr: decode_addr(bytes).or_else(scoped)?,
+            over: Some(attachment),
+            addr: decode_addr(bytes)?,
         })
     }
 
@@ -499,13 +394,7 @@ impl Beacon for Attachments {
 
     async fn rescan(&self) -> Result<(), LinkError> {
         let mut problems = match self.follow() {
-            Ok(Problems {
-                mut fatal_at_start,
-                passing,
-            }) => {
-                fatal_at_start.extend(passing);
-                fatal_at_start
-            }
+            Ok(problems) => problems,
             Err(error) => vec![Problem::new(
                 About::Interfaces,
                 format_args!("cannot list the interfaces: {error}"),

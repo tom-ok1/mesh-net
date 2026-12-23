@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
 
-use messaging_link::{AttachmentId, NetworkName};
+use messaging_link::AttachmentId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Duty {
@@ -24,10 +24,9 @@ impl fmt::Display for Duty {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum About {
     Interfaces,
-    Conflict(String, (NetworkName, NetworkName)),
-    Socket(NetworkName, AttachmentId, SocketAddr),
-    Discovery(NetworkName, AttachmentId),
-    Beacon(NetworkName, AttachmentId, Duty),
+    Socket(AttachmentId, SocketAddr),
+    Discovery(AttachmentId),
+    Beacon(AttachmentId, Duty),
 }
 
 #[derive(Debug)]
@@ -43,12 +42,10 @@ impl Problem {
             detail: detail.to_string(),
         }
     }
-}
 
-#[derive(Default)]
-pub(crate) struct Problems {
-    pub(crate) fatal_at_start: Vec<Problem>,
-    pub(crate) passing: Vec<Problem>,
+    pub(crate) fn is_of_discovery(&self) -> bool {
+        matches!(self.about, About::Discovery(_))
+    }
 }
 
 pub(crate) fn said_as_one(problems: &[Problem]) -> Option<String> {
