@@ -12,8 +12,8 @@ pub(crate) fn dialable(seeds: &[SocketAddr], listen: SocketAddr) -> Result<(), U
 }
 
 fn undialable(seed: &SocketAddr, listen: SocketAddr) -> Option<&'static str> {
-    let ip = seed.ip();
-    let many_or_none = match ip.to_canonical() {
+    let (ip, listen) = (seed.ip().to_canonical(), listen.ip().to_canonical());
+    let many_or_none = match ip {
         IpAddr::V4(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast(),
         IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast(),
     };
@@ -23,6 +23,8 @@ fn undialable(seed: &SocketAddr, listen: SocketAddr) -> Option<&'static str> {
         Some("is no address of a node")
     } else if ip.is_ipv6() && listen.is_ipv4() {
         Some("is an IPv6 address, and the node listens on IPv4 alone")
+    } else if ip.is_ipv4() && listen.is_ipv6() && !listen.is_unspecified() {
+        Some("is an IPv4 address, and the node listens on one IPv6 address alone")
     } else {
         None
     }

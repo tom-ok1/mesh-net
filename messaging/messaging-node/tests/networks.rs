@@ -550,6 +550,7 @@ async fn a_faulty_discovery_on_one_interface_changes_nothing_on_another() -> Tes
 /// A seed may name an interface of this machine by its number.
 #[tokio::test]
 async fn a_seed_no_node_has_is_refused_with_the_reason() -> TestResult {
+    const ONE_IPV6: &str = "listens on one IPv6 address alone";
     let every_address = "[::]:7300";
     for (listen, at, needle) in [
         (every_address, "10.0.0.1:0", "has no port"),
@@ -581,9 +582,22 @@ async fn a_seed_no_node_has_is_refused_with_the_reason() -> TestResult {
             "[2001:db8::1]:7300",
             "listens on IPv4 alone",
         ),
+        (
+            "[::ffff:0.0.0.0]:7300",
+            "[2001:db8::1]:7300",
+            "listens on IPv4 alone",
+        ),
+        ("[::1]:7300", "10.0.0.2:7300", ONE_IPV6),
+        ("[2001:db8::7]:7300", "10.0.0.2:7300", ONE_IPV6),
+        ("[::1]:7300", "[::ffff:10.0.0.2]:7300", ONE_IPV6),
     ] {
         let quic = QuicConfig::new(listen.parse()?);
-        let seeds = vec!["10.0.0.1:7300".parse()?, at.parse()?];
+        let fine = if needle == ONE_IPV6 {
+            "[2001:db8::2]:7300"
+        } else {
+            "10.0.0.1:7300"
+        };
+        let seeds = vec![fine.parse()?, at.parse()?];
         let said = quic.validate(&seeds).err().ok_or("valid")?.to_string();
         assert!(said.contains(&format!("the seed {at} ")), "{at}: {said}");
         assert!(said.contains(needle), "{at}: {said}");
@@ -591,12 +605,44 @@ async fn a_seed_no_node_has_is_refused_with_the_reason() -> TestResult {
         let refused = refused.err().ok_or("started")?.to_string();
         assert!(refused.contains(&said), "{refused}");
     }
-    let seeds: Vec<SocketAddr> = ["10.0.0.1:7300", "[fe80::1]:7300", "[fe80::1%3]:7300"]
-        .into_iter()
-        .map(str::parse)
-        .collect::<Result<_, _>>()?;
-    QuicConfig::new(every_address.parse()?).validate(&seeds)?;
+    let mapped = "[::ffff:10.0.0.1]:7300";
+    for (listen, seeds) in [
+        (
+            every_address,
+            &[
+                "10.0.0.1:7300",
+                mapped,
+                "[fe80::1]:7300",
+                "[fe80::1%3]:7300",
+            ][..],
+        ),
+        ("0.0.0.0:7300", &["10.0.0.1:7300", mapped]),
+        ("10.0.0.7:7300", &["10.0.0.1:7300", mapped]),
+        ("[::ffff:0.0.0.0]:7300", &["10.0.0.1:7300", mapped]),
+        ("[::1]:7300", &["[2001:db8::1]:7300"]),
+    ] {
+        let seeds: Vec<SocketAddr> = seeds
+            .iter()
+            .map(|seed| seed.parse())
+            .collect::<Result<_, _>>()?;
+        QuicConfig::new(listen.parse()?).validate(&seeds)?;
+    }
     Ok(())
+}
+
+/// An IPv4 address that is written as an IPv6 one is that address.
+#[tokio::test]
+async fn a_node_on_ipv4_links_to_a_seed_whose_ipv4_address_is_written_as_ipv6() -> TestResult {
+    let mut running = Running::default();
+    let on_ipv4 = || -> TestResult<_> {
+        Ok(QuicConfig::new("0.0.0.0:0".parse()?).on(TwoInterfaces::default()))
+    };
+    let there = start(&config(1), on_ipv4()?, Vec::new(), no_beacon)?;
+    let port = there.bound.local_addr.port();
+    running.start(there.node);
+    let seed = format!("[::ffff:127.0.0.1]:{port}").parse()?;
+    running.start(start(&config(0), on_ipv4()?, vec![seed], no_beacon)?.node);
+    linked_on(&mut running, [&[WLAN]; 2]).await
 }
 
 /// Two nodes given nothing but an address to listen on find each other by multicast on

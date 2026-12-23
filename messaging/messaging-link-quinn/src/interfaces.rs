@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -89,15 +89,57 @@ impl fmt::Display for InterfacePattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfacePatternError {
     text: String,
+    why: Unnameable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unnameable {
+    Empty,
+    TooLong(usize),
+    Has(BTreeSet<char>),
+}
+
+impl Unnameable {
+    fn of(text: &str) -> Option<Self> {
+        let no_name = |c: &char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | ':' | '?' | '[' | ']' | ',')
+        };
+        let refused: BTreeSet<char> = text.chars().filter(no_name).collect();
+        let fixed = text.bytes().filter(|byte| *byte != b'*').count();
+        if text.is_empty() {
+            Some(Self::Empty)
+        } else if !refused.is_empty() {
+            Some(Self::Has(refused))
+        } else if fixed > LONGEST_INTERFACE_NAME {
+            Some(Self::TooLong(fixed))
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for Unnameable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("it is empty"),
+            Self::TooLong(bytes) => write!(
+                f,
+                "it has {bytes} bytes beside *, and a name has {LONGEST_INTERFACE_NAME} at most"
+            ),
+            Self::Has(refused) => {
+                let refused: Vec<_> = refused.iter().map(|c| format!("{c:?}")).collect();
+                write!(f, "no name has {} in it", refused.join(" or "))
+            }
+        }
+    }
 }
 
 impl fmt::Display for InterfacePatternError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:?} cannot name an interface: a name has 1 to {LONGEST_INTERFACE_NAME} bytes, no \
-             space, / or :, and * stands for any part of it",
-            self.text
+            "{:?} cannot name an interface: {}; * stands for any part of a name",
+            self.text, self.why
         )
     }
 }
@@ -108,16 +150,11 @@ impl FromStr for InterfacePattern {
     type Err = InterfacePatternError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let fixed = text.bytes().filter(|byte| *byte != b'*').count();
-        let no_name = |c: char| {
-            c.is_whitespace() || c.is_control() || matches!(c, '/' | ':' | '?' | '[' | ']' | ',')
-        };
-        if text.is_empty() || fixed > LONGEST_INTERFACE_NAME || text.contains(no_name) {
-            return Err(InterfacePatternError {
-                text: text.to_owned(),
-            });
+        let text = text.to_owned();
+        match Unnameable::of(&text) {
+            Some(why) => Err(InterfacePatternError { text, why }),
+            None => Ok(Self(text)),
         }
-        Ok(Self(text.to_owned()))
     }
 }
 
@@ -149,7 +186,12 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    fn new(interface: Interface, rule: Option<&InterfaceRule>, listen: SocketAddr) -> Option<Self> {
+    fn new(
+        interface: Interface,
+        rule: Option<&InterfaceRule>,
+        listen: SocketAddr,
+        in_use: &[IpAddr],
+    ) -> Option<Self> {
         let held = || {
             let held = interface.addresses.iter().map(|held| held.ip);
             held.filter(|ip| is_listened_on(*ip, interface.index, listen))
@@ -159,13 +201,15 @@ impl Attachment {
                 IpAddr::V6(ip) if ip.is_unicast_link_local() => Some(ip),
                 _ => None,
             })
-            .min();
+            .min_by_key(|ip| (!in_use.contains(&IpAddr::V6(*ip)), *ip));
         let mut routable: Vec<IpAddr> = held()
             .filter(|ip| is_routable(*ip, interface.loopback))
             .collect();
         routable.sort_unstable();
         routable.dedup();
+        routable.sort_by_key(|ip| !in_use.contains(ip));
         routable.truncate(MOST_ROUTABLE);
+        routable.sort_unstable();
         let named = rule.is_some_and(|rule| rule.pattern.names(&interface.name));
         (link_local.is_some() || !routable.is_empty()).then(|| Self {
             announced: named || !interface.loopback,
@@ -193,12 +237,50 @@ fn is_routable(ip: IpAddr, on_loopback: bool) -> bool {
     !link_local && !ip.is_unspecified() && !ip.is_multicast() && (on_loopback || !ip.is_loopback())
 }
 
+pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
+        IpAddr::V6(_) => addr,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unheld(IpAddr);
+
+impl Unheld {
+    #[must_use]
+    pub fn on(listen: SocketAddr, attached: usize) -> Option<Self> {
+        let ip = canonical(listen).ip();
+        (attached == 0 && !ip.is_unspecified()).then_some(Self(ip))
+    }
+}
+
+impl fmt::Display for Unheld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "no interface this node uses holds the address {}",
+            self.0
+        )
+    }
+}
+
 #[must_use]
 pub fn attach(
     rules: &[InterfaceRule],
     interfaces: &[Interface],
     listen: SocketAddr,
 ) -> BTreeMap<AttachmentId, Attachment> {
+    attach_keeping(&BTreeMap::new(), rules, interfaces, listen)
+}
+
+pub(crate) fn attach_keeping(
+    in_use: &BTreeMap<AttachmentId, Vec<IpAddr>>,
+    rules: &[InterfaceRule],
+    interfaces: &[Interface],
+    listen: SocketAddr,
+) -> BTreeMap<AttachmentId, Attachment> {
+    let listen = canonical(listen);
     by_index(interfaces.iter().cloned())
         .into_iter()
         .filter_map(|(index, interface)| {
@@ -208,8 +290,9 @@ pub fn attach(
             if rule.is_some_and(|rule| !rule.used) {
                 return None;
             }
-            let attachment = Attachment::new(interface, rule, listen)?;
-            Some((AttachmentId::from_raw(index), attachment))
+            let id = AttachmentId::from_raw(index);
+            let in_use = in_use.get(&id).map_or(&[][..], Vec::as_slice);
+            Some((id, Attachment::new(interface, rule, listen, in_use)?))
         })
         .collect()
 }

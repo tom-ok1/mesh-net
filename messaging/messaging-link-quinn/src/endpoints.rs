@@ -6,11 +6,13 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use messaging_link::{AttachmentId, LinkError, LinkErrorKind};
-use quinn::{Endpoint, VarInt};
+use quinn::{Endpoint, Runtime as _, VarInt};
 use tokio::sync::{Notify, Semaphore};
 
+use crate::closing::{self, Closes, Closing, QuicSocket};
 use crate::interfaces::{
-    self, Attachment, Interface, InterfaceAddress, InterfaceRule, attach, shared_bits,
+    self, Attachment, Interface, InterfaceAddress, InterfaceRule, Unheld, attach_keeping,
+    canonical, shared_bits,
 };
 use crate::problems::{About, Problem, said_as_one};
 use crate::{Links, SetupError};
@@ -40,6 +42,14 @@ pub trait Host: Send + Sync + 'static {
     fn binds(&self, on: &Attachment, listen: SocketAddr) -> Vec<SocketAddr>;
 
     fn bind(&self, on: &Attachment, addr: SocketAddr) -> io::Result<UdpSocket>;
+
+    fn end(&self, socket: &UdpSocket) -> Closes {
+        closing::end(socket)
+    }
+
+    fn close(&self, socket: UdpSocket) {
+        drop(socket);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -107,13 +117,6 @@ fn scoped(addr: SocketAddr, index: u32) -> SocketAddr {
     }
 }
 
-fn canonical(addr: SocketAddr) -> SocketAddr {
-    match addr.ip().to_canonical() {
-        IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
-        IpAddr::V6(_) => addr,
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Listener {
     pub(crate) endpoint: Endpoint,
@@ -135,7 +138,8 @@ pub(crate) struct Followed {
 pub(crate) struct Endpoints {
     links: Links,
     rules: Vec<InterfaceRule>,
-    host: Box<dyn Host>,
+    host: Arc<dyn Host>,
+    closing: Arc<Closing>,
     state: Mutex<State>,
     opened: Notify,
 }
@@ -213,12 +217,13 @@ impl Endpoints {
         listen: SocketAddr,
         links: Links,
         rules: Vec<InterfaceRule>,
-        host: Box<dyn Host>,
+        host: Arc<dyn Host>,
     ) -> Result<Self, SetupError> {
         let listen = with_one_port(canonical(listen))?;
         let endpoints = Self {
             links,
             rules,
+            closing: Closing::on(Arc::clone(&host)),
             host,
             state: Mutex::new(State {
                 listen,
@@ -231,18 +236,20 @@ impl Endpoints {
         let (open, problems) = endpoints.follow().map_err(SetupError::new)?;
         match said_as_one(&problems) {
             Some(refused) if open.is_empty() => Err(SetupError::new(refused)),
-            None if open.is_empty() && !listen.ip().is_unspecified() => {
-                Err(SetupError::new(format_args!(
-                    "no interface this node uses holds the address {}",
-                    listen.ip()
-                )))
-            }
-            _ => Ok(endpoints),
+            None => match Unheld::on(listen, open.len()) {
+                Some(unheld) => Err(SetupError::new(unheld)),
+                None => Ok(endpoints),
+            },
+            Some(_) => Ok(endpoints),
         }
     }
 
     pub(crate) fn links(&self) -> &Links {
         &self.links
+    }
+
+    pub(crate) fn closing(&self) -> &Arc<Closing> {
+        &self.closing
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -264,7 +271,9 @@ impl Endpoints {
     pub(crate) fn follow(&self) -> io::Result<(BTreeMap<AttachmentId, Followed>, Vec<Problem>)> {
         let interfaces = self.host.interfaces()?;
         let mut state = self.state();
-        let present = attach(&self.rules, &interfaces, state.listen);
+        let in_use = state.on.iter();
+        let in_use = in_use.map(|(id, opened)| (*id, held(&opened.on).collect()));
+        let present = attach_keeping(&in_use.collect(), &self.rules, &interfaces, state.listen);
         state.interfaces.clear();
         for Interface {
             index, addresses, ..
@@ -326,7 +335,7 @@ impl Endpoints {
             let listening = self
                 .host
                 .bind(on, bind)
-                .and_then(|socket| endpoint(&self.links, socket))
+                .and_then(|socket| self.endpoint(socket))
                 .and_then(|endpoint| Ok((endpoint.local_addr()?.port(), endpoint)));
             match listening {
                 Ok((port, endpoint)) => {
@@ -354,6 +363,18 @@ impl Endpoints {
                 Some(addr)
             })
             .collect()
+    }
+
+    fn endpoint(&self, socket: UdpSocket) -> io::Result<Endpoint> {
+        let runtime = quinn::TokioRuntime;
+        let outlived = self.closing.outlive(&socket)?;
+        let socket = QuicSocket::new(runtime.wrap_udp_socket(socket)?, outlived);
+        Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(self.links.server().1),
+            Arc::new(socket),
+            Arc::new(runtime),
+        )
     }
 
     pub(crate) fn route(&self, addr: &QuicAddr) -> Result<Route, LinkError> {
@@ -419,15 +440,6 @@ fn free_port(ip: IpAddr) -> io::Result<u16> {
         port = any()?;
     }
     Ok(port)
-}
-
-fn endpoint(links: &Links, socket: UdpSocket) -> io::Result<Endpoint> {
-    Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(links.server().1),
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
 }
 
 fn close(endpoint: &Endpoint) {

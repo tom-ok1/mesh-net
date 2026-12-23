@@ -443,6 +443,42 @@ async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> Tes
     Ok(())
 }
 
+/// Which interfaces a machine has only the machine itself can tell, and the file may be
+/// for another one: `check-config` takes the file, and says that `run` would refuse here
+/// and why, in the words of `run`.
+#[tokio::test]
+async fn check_config_says_that_run_would_refuse_an_address_nothing_here_holds() -> TestResult {
+    let dir = Scratch::new("check-unheld")?;
+    dir.admit("a", 7).await?;
+    let nowhere = "203.0.113.9:0";
+    let unused = [FAST, &loopback("use = false")].concat();
+    for (what, listen, rest) in [
+        ("an address of another machine", nowhere, FAST),
+        (
+            "an interface the file leaves out",
+            "127.0.0.1:0",
+            unused.as_str(),
+        ),
+        ("both", nowhere, unused.as_str()),
+    ] {
+        let config = dir.config("a", "", rest)?;
+        let given = ["--config", &config, "--listen", listen];
+        let checked = meshd(&[&["check-config"][..], &given].concat()).await?;
+        assert!(checked.status.success(), "{what}: {checked:?}");
+        let said = text(&checked.stdout);
+        let (_, refusal) = said
+            .split_once("; but on this machine, as it is now, run would refuse: ")
+            .ok_or_else(|| format!("{what}: {said}"))?;
+        let run = meshd(&[&["run"][..], &given].concat()).await?;
+        assert!(!run.status.success(), "{what}: {run:?}");
+        assert!(
+            text(&run.stderr).contains(refusal.trim_end()),
+            "{what}: {said}{run:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The node listens on 127.0.0.1 and leaves discovery at its default.
 #[tokio::test]
 async fn a_node_that_can_find_no_one_starts_and_check_config_and_the_log_say_so_once() -> TestResult
@@ -1464,6 +1500,23 @@ async fn a_meshd_whose_peer_stops_loses_its_route_and_waits_to_dial_it_again() -
         .as_u64()
         .ok_or_else(|| format!("waiting without retry_in_ms: {candidate}"))?;
     assert!(retry_in_ms <= 8_000, "{candidate}");
+    Ok(())
+}
+
+/// A is told to stop and lets go of its sockets before it exits, so B hears that the link
+/// is closed: it does not wait for A until the dead interval has passed.
+#[tokio::test]
+async fn a_meshd_that_is_stopped_closes_its_links_before_it_exits() -> TestResult {
+    let dir = Scratch::new("stopped")?;
+    let ([mut a, mut b], _) = seeded(&dir, "").await?;
+    b.line_with(&["INFO", "node reachable", "origin=1"]).await?;
+    let pid = a.child.id().ok_or("A is gone")?.to_string();
+    let told = Command::new("kill").args(["-TERM", &pid]).status().await?;
+    assert!(told.success(), "{told:?}");
+    let stopped = tokio::time::timeout(DEADLINE, a.child.wait()).await??;
+    assert!(stopped.success(), "{stopped:?}");
+    let (down, _) = b.line_with(&["link down"]).await?;
+    assert!(!down.contains("reason=\"dead\""), "{down}");
     Ok(())
 }
 

@@ -38,6 +38,7 @@ use crate::sys::{Clock, Supervisor};
 const EVENT_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
 const NOTICE_QUEUE: usize = 64;
+const MOST_REASONS_SAID: usize = 16;
 
 const fn link_lane(lane: LaneIndex) -> Option<Lane> {
     Lane::new(lane.index())
@@ -106,7 +107,9 @@ enum Input<S, R> {
     DialEnded {
         target: DialTarget,
         ended: DialEnd,
-        said: String,
+        dial: Span,
+        reason: LinkErrorKind,
+        error: String,
     },
     Beacon(BeaconEvent),
     Received {
@@ -193,7 +196,7 @@ pub struct LinkRuntime<T: Transport, B> {
     timed_out: BTreeMap<RequestId, Timeout>,
     ending: BTreeMap<LinkId, Span>,
     left_out_said: BTreeSet<(AttachmentId, Reported)>,
-    dials_said: BTreeMap<DialTarget, String>,
+    dials_said: BTreeMap<DialTarget, BTreeSet<String>>,
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
@@ -649,9 +652,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Input::DialEnded {
                 target,
                 ended,
-                said,
+                dial,
+                reason,
+                error,
             } => {
-                self.dials_said.insert(target, said);
+                self.dial_failed(target, &dial, Reason::Link(reason), Some(&error));
+                drop(dial);
                 match ended {
                     DialEnd::Failed(why) => self.core.dial_failed(now, target, why),
                     DialEnd::Closed(by) => self.core.dial_closed(now, target, by.as_bytes()),
@@ -794,6 +800,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
     fn dial(&mut self, dial: Dial) {
         let target = dial.target();
+        self.dials_said.entry(target).or_default();
         let decoded = match dial {
             Dial::Static { id, attachment } => self
                 .seeds
@@ -805,9 +812,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         };
         let Some(addr) = decoded else {
             let reason = Reason::NoAddress;
-            let said = self.dials_said.insert(target, reason.as_str().to_owned());
-            let again = said.is_some_and(|said| said == reason.as_str());
-            say_dial_failed(&dial_span(target), reason, None, again);
+            self.dial_failed(target, &dial_span(target), reason, None);
             self.core
                 .dial_failed(self.clock.now(), target, DialFailure::Unreachable);
             return;
@@ -816,10 +821,18 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Arc::clone(&self.transport),
             target,
             addr,
-            self.dials_said.get(&target).cloned(),
             self.core.membership().clone(),
             self.events.clone(),
         ));
+    }
+
+    fn dial_failed(&mut self, target: DialTarget, dial: &Span, why: Reason, error: Option<&str>) {
+        let reason = error.unwrap_or(why.as_str());
+        let is_news = self
+            .dials_said
+            .get_mut(&target)
+            .is_none_or(|said| said.len() < MOST_REASONS_SAID && said.insert(reason.to_owned()));
+        say_dial_failed(dial, why, error, !is_news);
     }
 
     fn feed_links(&mut self) -> bool {

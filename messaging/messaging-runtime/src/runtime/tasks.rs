@@ -86,7 +86,6 @@ pub(super) async fn dial_target<T: Transport>(
     transport: Arc<T>,
     target: DialTarget,
     addr: T::Addr,
-    said: Option<String>,
     members: Membership,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
@@ -115,14 +114,14 @@ pub(super) async fn dial_target<T: Transport>(
         dial.record("peer", display(reached));
     }
     let input = match connected {
-        Ok(link) => Input::Up {
-            link,
-            kind: LinkKind::Dialed(target),
-        },
+        Ok(link) => {
+            drop(dial);
+            Input::Up {
+                link,
+                kind: LinkKind::Dialed(target),
+            }
+        }
         Err(error) => {
-            let say = error.to_string();
-            let again = said.as_ref() == Some(&say);
-            say_dial_failed(&dial, Reason::Link(error.kind()), Some(&say), again);
             let ended = match (error.kind(), reached) {
                 (LinkErrorKind::Untrusted, _) => DialEnd::Failed(DialFailure::Untrusted),
                 (_, Some(by)) => DialEnd::Closed(by),
@@ -131,11 +130,12 @@ pub(super) async fn dial_target<T: Transport>(
             Input::DialEnded {
                 target,
                 ended,
-                said: say,
+                dial,
+                reason: error.kind(),
+                error: error.to_string(),
             }
         }
     };
-    drop(dial);
     drop(events.send(input).await);
 }
 

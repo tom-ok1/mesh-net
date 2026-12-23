@@ -10,6 +10,7 @@ use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind
 use tokio::sync::{Notify, watch};
 
 use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
+use crate::closing::{Closing, Sockets};
 use crate::discovery::{AnyBeacon, Attached, BoxError, Discovery, Unheard};
 use crate::endpoints::{Endpoints, Followed, QuicAddr};
 use crate::problems::{About, Duty, Problem, Reported, said_as_one};
@@ -65,6 +66,7 @@ impl fmt::Debug for Attachments {
 
 pub struct Listening {
     endpoints: Weak<Endpoints>,
+    closing: Arc<Closing>,
 }
 
 impl fmt::Debug for Listening {
@@ -77,7 +79,13 @@ impl Listening {
     pub(crate) fn new(endpoints: &Arc<Endpoints>) -> Self {
         Self {
             endpoints: Arc::downgrade(endpoints),
+            closing: Arc::clone(endpoints.closing()),
         }
+    }
+
+    #[must_use]
+    pub fn sockets(&self) -> Sockets {
+        Sockets::new(&self.closing)
     }
 
     pub fn discovered(&self, by: Discovery) -> Result<Attachments, SetupError> {
@@ -137,7 +145,13 @@ impl Attachments {
             state.down(id);
         }
         for (id, here) in present {
-            state.up(id, here, &self.discovery, &mut problems);
+            state.up(
+                id,
+                here,
+                &self.discovery,
+                self.endpoints.closing(),
+                &mut problems,
+            );
         }
         drop(state);
         self.wake.notify_one();
@@ -151,6 +165,7 @@ impl State {
         id: AttachmentId,
         Followed { on, addrs }: Followed,
         discovery: &Discovery,
+        closing: &Arc<Closing>,
         problems: &mut Vec<Problem>,
     ) {
         let interface = on.interface.name;
@@ -179,8 +194,10 @@ impl State {
             }
             discovery => discovery,
         };
+        let mut kept = None;
         if is_news {
-            self.up.remove(&id);
+            let before = self.up.remove(&id).and_then(|up| up.beacon);
+            kept = before.filter(|_| matches!(discovery, Discovery::LinkLocal { .. }));
             let is_link_local =
                 |addr: &SocketAddr| on.link_local.map(IpAddr::V6) == Some(addr.ip());
             let encoded = |told: &dyn Fn(&SocketAddr) -> bool| {
@@ -199,7 +216,7 @@ impl State {
                 extra_cost: on.extra_cost,
             });
         }
-        let beacon = self.discover(discovery, &attached, problems);
+        let beacon = kept.or_else(|| self.discover(discovery, closing, &attached, problems));
         self.up.insert(id, Up { attached, beacon });
     }
 
@@ -213,16 +230,20 @@ impl State {
     fn discover(
         &mut self,
         discovery: &Discovery,
+        closing: &Arc<Closing>,
         on: &Attached,
         problems: &mut Vec<Problem>,
     ) -> Option<Running> {
         let id = on.attachment;
         let made: Result<Arc<dyn AnyBeacon>, BoxError> = match discovery {
             Discovery::None => return None,
-            Discovery::LinkLocal { port } => match LinkLocalBeacon::bind(id, *port) {
-                Ok(beacon) => Ok(Arc::new(beacon)),
-                Err(error) => Err(error.into()),
-            },
+            Discovery::LinkLocal { port } => {
+                let bound = LinkLocalBeacon::bind(id, *port);
+                match bound.and_then(|beacon| beacon.outlived_by(closing)) {
+                    Ok(beacon) => Ok(Arc::new(beacon)),
+                    Err(error) => Err(error.into()),
+                }
+            }
             Discovery::Custom(make) => make.make(on),
         };
         let beacon = match made {
