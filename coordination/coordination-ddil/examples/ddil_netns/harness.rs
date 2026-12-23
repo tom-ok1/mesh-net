@@ -63,7 +63,7 @@ pub(crate) fn list() -> Exit {
     }
 }
 
-fn not_linux() -> Exit {
+pub(crate) fn not_linux() -> Exit {
     say(
         "the netns run needs Linux network namespaces: run it in a Linux container \
          (the command is in .claude/skills/verify-mesh/SKILL.md) or use --local for \
@@ -104,8 +104,15 @@ fn check_environment(names: &Names, entries: &[Entry]) -> Result<(), String> {
         netem: entries.iter().any(|e| netns::shapes(&e.profile)),
         nft: entries.iter().any(|e| netns::loses_beacons(&e.profile)),
     };
+    probe(names, netns::probe(names, needs))
+}
+
+pub(crate) fn probe(
+    names: &Names,
+    steps: Vec<(netns::Invocation, &'static str)>,
+) -> Result<(), String> {
     let mut result = Ok(());
-    for (call, hint) in netns::probe(names, needs) {
+    for (call, hint) in steps {
         if let Err(failed) = netns::execute(&call) {
             result = Err(format!("{hint}\n  ({failed})"));
             break;
@@ -218,7 +225,7 @@ pub(crate) fn main(options: &Options) -> Exit {
     exit
 }
 
-fn worse(a: Exit, b: Exit) -> Exit {
+pub(crate) fn worse(a: Exit, b: Exit) -> Exit {
     let rank = |e: Exit| match e {
         Exit::Ok => 0,
         Exit::Differs => 1,
@@ -473,19 +480,21 @@ fn stem(scenario: &Scenario) -> String {
     format!("{}-{}", file_name(&scenario.name), scenario.seed)
 }
 
-struct Testbed {
+pub(crate) struct Testbed {
     namespaces: Vec<String>,
 }
 
 impl Testbed {
+    pub(crate) fn of(namespaces: Vec<String>) -> Self {
+        Self { namespaces }
+    }
+
     async fn make(
         names: &Names,
         scenario: &Scenario,
         profile: &Profile,
     ) -> Result<Self, PlayError> {
-        let testbed = Testbed {
-            namespaces: (0..scenario.nodes).map(|n| names.namespace(n)).collect(),
-        };
+        let testbed = Testbed::of((0..scenario.nodes).map(|n| names.namespace(n)).collect());
         let fail = |failed: netns::Failed| PlayError::Unsupported(format!("the testbed: {failed}"));
         for call in netns::setup(names, scenario.nodes, &scenario.links) {
             netns::execute(&call).map_err(fail)?;
