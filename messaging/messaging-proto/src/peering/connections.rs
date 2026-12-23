@@ -523,9 +523,9 @@ impl Connections {
         let Address {
             attachment,
             addr,
-            finding,
+            findings,
         } = address;
-        self.tried.extend(finding);
+        self.tried.extend(findings);
         PeeringOutput::Dial(Dial::Peer {
             peer: on.peer,
             network: on.network,

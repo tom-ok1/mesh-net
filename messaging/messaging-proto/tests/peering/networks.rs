@@ -587,6 +587,36 @@ fn an_address_both_announced_and_stated_is_dialed_once_a_round() -> TestResult {
     Ok(())
 }
 
+/// Node 3 cannot be reached at an address it states and that a beacon found, or that it
+/// announced, on the same network. That is one address, so its dials back off.
+#[test]
+fn an_address_known_from_two_sources_backs_off_as_one() -> TestResult {
+    for announced in [true, false] {
+        let mut d = linked_beside_a_routed_network(1, 2, &[1, 2, 3], CONFIG)?;
+        for (seq, addr) in [(1, "gone"), (2, "same")] {
+            let networks = table(&[(other_network(), &[addr], &[])])?;
+            d.states(at(10), link(1), (3, seq, LIFETIME_MS), networks)?;
+        }
+        if announced {
+            d.receive(at(20), ATTACHMENT2, &announcement(3, 1, "same")?);
+        } else {
+            d.found(at(20), ATTACHMENT2, id(3), addrs("same")?);
+        }
+        let mut dialed = Vec::new();
+        for ms in (20..CONFIG.expiry_ms).step_by(10) {
+            d.handle_timeout(at(ms));
+            for _ in dialed_at(&drain(&mut d), id(3)) {
+                dialed.push(ms);
+                d.dial_failed(at(ms), DialTarget::Peer(elsewhere(id(3))));
+            }
+        }
+        let settled = dialed.iter().filter(|ms| **ms >= 10_000).count();
+        let backoffs = usize::try_from(CONFIG.expiry_ms / (CONFIG.backoff_max_ms / 2))?;
+        assert!((1..=backoffs).contains(&settled), "{announced}: {dialed:?}");
+    }
+    Ok(())
+}
+
 /// A link to a neighbour on each network, two-way at this end for good; the one on the
 /// default network costs less. What waits for the neighbour goes over the edge the routes
 /// count: on a network where the neighbour lists this node no more, it is not one.

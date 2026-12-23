@@ -187,7 +187,7 @@ struct Attachment {
 pub(super) struct Address {
     pub(super) attachment: AttachmentId,
     pub(super) addr: Vec<u8>,
-    pub(super) finding: Option<FindingId>,
+    pub(super) findings: Vec<FindingId>,
 }
 
 #[derive(Debug, Default)]
@@ -265,18 +265,25 @@ impl Known {
             )
             .collect();
         heard.sort_by_key(|(attachment, heard, _)| (Reverse(heard.last), *attachment));
-        let mut named = BTreeSet::new();
-        heard
-            .into_iter()
-            .flat_map(|(attachment, heard, ids)| {
-                heard.addrs.as_slice().iter().map(move |addr| Address {
-                    attachment,
-                    addr: addr.clone(),
-                    finding: ids.and_then(|ids| ids.get(addr)).copied(),
-                })
-            })
-            .filter(|address| named.insert((address.attachment, address.addr.clone())))
-            .collect()
+        let mut addresses: VecDeque<Address> = VecDeque::new();
+        for (attachment, heard, ids) in heard {
+            for addr in heard.addrs.as_slice() {
+                let finding = ids.and_then(|ids| ids.get(addr)).copied();
+                let named = addresses
+                    .iter_mut()
+                    .find(|named| named.attachment == attachment && named.addr == *addr);
+                if let Some(named) = named {
+                    named.findings.extend(finding);
+                } else {
+                    addresses.push_back(Address {
+                        attachment,
+                        addr: addr.clone(),
+                        findings: finding.into_iter().collect(),
+                    });
+                }
+            }
+        }
+        addresses
     }
 
     fn found(&self, peer: PeerOn) -> impl Iterator<Item = (AttachmentId, &Finding)> {
