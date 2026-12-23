@@ -1129,6 +1129,78 @@ fn a_short_lived_static_link_backs_off() -> TestResult {
     Ok(())
 }
 
+/// A peer linked on wlan0 that never answers on eth0 is dialed there ever more
+/// rarely, however often it is heard on both.
+
+#[test]
+fn a_failed_dial_of_another_attachment_backs_off_through_announcements() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = two_attachments(low, &[1, 2], CONFIG)?;
+    assert!(d.link_up(Time::ZERO, link(1), peer, ATTACHMENT2, LinkKind::Accepted));
+    d.link_adjacent(Time::ZERO, link(1));
+    drain(&mut d);
+    let mut now = Time::from_millis(100);
+    d.receive(now, ATTACHMENT, &announcement(high, 2, "eth0")?);
+    assert_eq!(dialed_at(&drain(&mut d), peer).len(), 1);
+    let mut waits = Vec::new();
+    let mut seq = 3;
+    for _ in 0..8 {
+        d.dial_failed(now, DialTarget::Peer(on(peer)));
+        assert_eq!(dialed_at(&drain(&mut d), peer), []);
+        let failed_at = now;
+        loop {
+            now = wakes_at(&d).min(now.plus_millis(CONFIG.startup_interval_ms));
+            d.receive(now, ATTACHMENT, &announcement(high, seq, "eth0")?);
+            d.receive(now, ATTACHMENT2, &announcement(high, seq, "wlan0")?);
+            seq += 1;
+            d.handle_timeout(now);
+            if !dialed_at(&drain(&mut d), peer).is_empty() {
+                break;
+            }
+            assert!(now.millis_since(failed_at) < 60_000, "never again");
+        }
+        waits.push(now.millis_since(failed_at));
+    }
+    let mut base = CONFIG.backoff_min_ms;
+    for wait in &waits {
+        assert!((base / 2..=base).contains(wait), "waited {waits:?} ms");
+        base = (base * 2).min(CONFIG.backoff_max_ms);
+    }
+    Ok(())
+}
+
+/// A node with no room for a neighbour on one attachment still dials that neighbour
+/// again on the other, no later than its backoff allows.
+#[test]
+fn a_node_full_on_one_attachment_dials_the_other_again_when_its_backoff_ends() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let mut d = two_attachments(low, &[1, 2], config)?;
+    assert!(d.link_up(Time::ZERO, link(1), peer, ATTACHMENT2, LinkKind::Accepted));
+    let failed = Time::from_millis(100);
+    d.receive(failed, ATTACHMENT, &announcement(high, 2, "eth0")?);
+    assert_eq!(dialed_at(&drain(&mut d), peer).len(), 1);
+    d.dial_failed(failed, DialTarget::Peer(on(peer)));
+    drain(&mut d);
+    let redialed = loop {
+        let now = wakes_at(&d);
+        if now.millis_since(failed) >= CONFIG.backoff_min_ms {
+            return Err(format!("not dialed again {now:?}, past the backoff").into());
+        }
+        d.handle_timeout(now);
+        if !dialed_at(&drain(&mut d), peer).is_empty() {
+            break now;
+        }
+    };
+    assert!(redialed.millis_since(failed) >= CONFIG.backoff_min_ms / 2);
+    Ok(())
+}
+
 /// D: static targets are dialed whatever the neighbour limit, as their links are
 /// admitted whatever it.
 #[test]

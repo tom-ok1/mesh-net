@@ -521,7 +521,7 @@ impl Connections {
                 if waiting
                     && self.dials_what_it_hears(peer, known)
                     && known.announced_an_address(peer)
-                    && !is_linked(links, peer)
+                    && !links.iter().any(|(_, link)| link.peer == peer.peer)
                 {
                     self.due_now(now, DialTarget::Peer(peer));
                 }
