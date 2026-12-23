@@ -1172,6 +1172,35 @@ fn a_stated_address_is_dialed_as_the_last_link_to_the_peer_ends() -> TestResult 
     Ok(())
 }
 
+/// A seed that is the node itself is dialed less and less from its other attachments. Once
+/// the address of the seed has gone to another node, it is dialed from them again at once.
+#[test]
+fn a_seed_that_was_the_node_itself_is_dialed_soon_from_its_other_attachments() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, addrs("other")?);
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    d.dial_failed(Time::ZERO, seed_there(seed));
+    let own = public_key([1; 32]);
+    for kind in [LinkKind::Accepted, LinkKind::Dialed(at_seed(seed))] {
+        let up = d.core.link_up(Time::ZERO, &own, ATTACHMENT, kind);
+        assert_eq!(up, Err(Refused::Itself));
+    }
+    let moved = 2 * 60 * 60 * 1_000;
+    let often = CONFIG.probe_max_ms + 100;
+    let itself = fails_seeds(&mut d, 0, moved, ATTACHMENT2);
+    assert!(longest_gap(&itself) > Some(often), "{itself:?}");
+
+    d.attachment_up(at(moved), ATTACHMENT, addrs("another")?);
+    let after = fails_seeds(&mut d, moved, moved + 600_000, ATTACHMENT2);
+    assert!(
+        after.first().is_some_and(|first| *first <= moved + 100),
+        "{after:?}"
+    );
+    assert!(longest_gap(&after) <= Some(often), "{after:?}");
+    Ok(())
+}
+
 /// Where a seed answered before, it is dialed as often as ever, though it still answers from
 /// the other attachment: this is how the second link comes back after an outage.
 #[test]

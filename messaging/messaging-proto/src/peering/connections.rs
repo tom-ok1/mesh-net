@@ -452,9 +452,11 @@ impl Connections {
         self.place_seeds(now, known);
         self.forget_dials(now, known);
         let fresh = self.fresh(now);
+        let mut was_itself = BTreeSet::new();
         for (on, seed) in &mut self.seeds {
             let itself = seed.reached == Some(self.me);
             if itself {
+                was_itself.insert(on.0);
                 seed.reached = None;
                 seed.has_path = false;
             }
@@ -465,6 +467,11 @@ impl Connections {
                         && schedule.failed == Some(DialFailure::Unreachable)))
             {
                 schedule.start_over(fresh);
+            }
+        }
+        for id in was_itself {
+            if !self.answers(id) {
+                self.retry_seed(now, id);
             }
         }
         self.retry_unproven(now, known, |on| on.attachment == attachment);
