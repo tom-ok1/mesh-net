@@ -1185,8 +1185,9 @@ fn a_second_link_to_a_peer_on_the_same_attachment_replaces_the_first() -> TestRe
 
 /// F: of two links to a peer with the same ends that each end dialed, both ends keep
 /// the one the node with the lower id dialed and let go of the other, whichever arrived
-/// first, so they never close different links. The other closes at its first Hello when it
-/// is the later one, and after a handover when it is the earlier. Either end's own dial may be a static
+/// first, so they never close different links. When the other is the later one the lower id
+/// closes it at its first Hello, and the higher sends nothing on it and leaves it to the
+/// lower. When it is the earlier it goes after a handover. Either end's own dial may be a static
 /// address or a discovered peer, as the higher id dials one whose address it found.
 #[test]
 fn links_dialed_from_both_ends_on_one_attachment_leave_the_one_the_lower_id_dialed() -> TestResult {
@@ -1217,15 +1218,20 @@ fn links_dialed_from_both_ends_on_one_attachment_leave_the_one_the_lower_id_dial
                 }
                 let closed = vec![PeeringOutput::Close { link: by_high }];
                 let is_later = (me == high) != own_first;
-                if is_later {
+                if is_later && me == low {
                     assert_eq!(drain(&mut d), closed, "{case}");
                 } else {
+                    assert_eq!(drain(&mut d), vec![], "{case}");
                     d.link_adjacent(Time::ZERO, by_high);
                     d.link_adjacent(Time::ZERO, by_low);
                     let to_me = linked_on(ATTACHMENT, [id(me)])?;
                     d.states(Time::ZERO, by_low, (peer, 1, u32::MAX), to_me)?;
                     assert_eq!(d.sends_on(id(peer)), Some(by_low), "{case}");
-                    d.hand_over(Time::ZERO, id(peer), by_high, by_low)?;
+                    if is_later {
+                        d.link_down(Time::ZERO, by_high);
+                    } else {
+                        d.hand_over(Time::ZERO, id(peer), by_high, by_low)?;
+                    }
                     let by_me = if me == low { closed } else { vec![] };
                     assert_eq!(drain(&mut d), by_me, "{case}");
                 }
@@ -1261,13 +1267,13 @@ fn a_link_given_up_for_the_one_the_peer_dialed_leaves_the_target_served_and_back
             d.link_met(Time::ZERO, link);
         }
         let closed = Time::from_millis(1);
+        assert_eq!(drain(&mut d), vec![], "own first {own_first}");
         if own_first {
             d.hand_over(closed, id(low), mine, theirs)?;
-            assert_eq!(drain(&mut d), vec![], "the higher id closed");
         } else {
-            assert_eq!(drain(&mut d), vec![PeeringOutput::Close { link: mine }]);
             d.link_down(closed, mine);
         }
+        assert_eq!(drain(&mut d), vec![], "own first {own_first}");
         assert_eq!(d.left(closed), [theirs], "own first {own_first}");
         d.link_adjacent(closed, theirs);
         let lost = closed.plus_millis(CONFIG.stable_link_ms - 1);
@@ -1475,6 +1481,8 @@ fn of_two_links_dialed_at_once_with_the_same_ends_the_one_of_the_higher_id_goes(
                 }
                 if arrivals[0].0 == goes {
                     d.hand_over(Time::ZERO, peer, goes, stays)?;
+                } else if me == high {
+                    d.link_down(Time::ZERO, goes);
                 }
                 let (_, after) = closing(&mut d, Time::ZERO, Time::from_millis(2_500));
                 let case = format!("at {me}, static {by_static}, own first {own_first}");

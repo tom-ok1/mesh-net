@@ -173,8 +173,9 @@ fn the_old_link_carries_on_when_the_new_one_ends_first() -> TestResult {
     Ok(())
 }
 
-/// Two links with the same ends are the most. The first may have messages on it and the
-/// second may too, so a third is the one to go at its first Hello: it has carried nothing.
+/// Two links with the same ends are the most at the lower id. The first may have messages on it
+/// and the second may too, so a third is the one to go at its first Hello: it has carried
+/// nothing.
 #[test]
 fn a_third_link_is_closed_and_the_two_before_it_go_on() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -199,6 +200,47 @@ fn a_third_link_is_closed_and_the_two_before_it_go_on() -> TestResult {
             assert_eq!(d.core.links(at(30)).len(), 2);
         }
     }
+    Ok(())
+}
+
+/// The two ends may meet several rivals in another order, so an end that closes one the other
+/// keeps could leave none. Only the lower id closes: the higher keeps what it has until then,
+/// goes on with whichever the lower leaves, and has one after the time of a handover though the
+/// lower never closes any.
+#[test]
+fn the_higher_id_closes_no_rival_and_goes_on_with_the_one_the_lower_left() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let all = [1, 2, 3, 4];
+    let with_four = || -> TestResult<PeeringSide> {
+        let mut d = peering_side(high, &[1, 2])?;
+        for raw in all {
+            let kind = if raw % 2 == 0 {
+                LinkKind::Dialed(DialTarget::Peer(on(id(low))))
+            } else {
+                LinkKind::Accepted
+            };
+            assert!(d.link_up(at(raw), link(raw), id(low), ATTACHMENT, kind));
+            d.link_met(at(raw), link(raw));
+        }
+        assert_eq!(drain(&mut d), [], "the higher id closed");
+        Ok(d)
+    };
+    for left in all {
+        let mut d = with_four()?;
+        for raw in all.into_iter().filter(|raw| *raw != left) {
+            d.link_down(at(10), link(raw));
+        }
+        d.link_adjacent(at(20), link(left));
+        let to_me = linked_on(ATTACHMENT, [id(high)])?;
+        d.states(at(20), link(left), (low, 1, u32::MAX), to_me)?;
+        assert_eq!(d.sends_on(id(low)), Some(link(left)));
+        assert_eq!(offer(&d.says(at(20), link(left))?), None, "offers {left}");
+        d.handle_timeout(at(300_000));
+        assert_eq!(d.left(at(300_000)), [link(left)]);
+    }
+    let mut d = with_four()?;
+    d.handle_timeout(at(240_010));
+    assert_eq!(d.left(at(240_010)).len(), 1);
     Ok(())
 }
 
