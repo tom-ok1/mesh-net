@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use coordination_node::{
-    MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig, public_key,
+    Discovery, MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig,
+    public_key,
 };
 
 use crate::{Failure, Group, keys, members};
@@ -86,6 +87,8 @@ pub struct Run {
     pub log_format: LogFormat,
     pub metrics: Option<SocketAddr>,
     pub quic: QuicConfig,
+    pub dial: Vec<SocketAddr>,
+    pub discovery: Discovery,
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
     pub runtime: RuntimeConfig,
@@ -199,7 +202,7 @@ impl Loaded {
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::{Discovery, Issuer, NodeId};
+    use coordination_node::{Issuer, NodeId};
     use messaging_testkit::MESH;
 
     use super::*;
@@ -215,8 +218,6 @@ mod tests {
     }
 
     fn run(dir: &std::path::Path, mesh: MeshId, issuer: &Issuer) -> Run {
-        let mut quic = QuicConfig::new("127.0.0.1:0".parse().unwrap());
-        quic.discovery = Discovery::Off;
         Run {
             seed_file: dir.join("seed"),
             socket: SocketConfig {
@@ -237,7 +238,9 @@ mod tests {
             },
             log_format: LogFormat::Text,
             metrics: None,
-            quic,
+            quic: QuicConfig::new("127.0.0.1:0".parse().unwrap()),
+            dial: Vec::new(),
+            discovery: Discovery::Off,
             neighbours: PeeringConfig::default(),
             protocol: ProtocolConfig::default(),
             runtime: RuntimeConfig::default(),

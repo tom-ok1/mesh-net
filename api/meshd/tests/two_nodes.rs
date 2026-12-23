@@ -20,7 +20,7 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{Config, MeshConfig, NodeId, public_key, start_with_static};
+use messaging_node::{Config, MeshConfig, NodeId, Raw, no_beacon, public_key};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -152,9 +152,9 @@ where
     fast(&mut a_config);
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
-    let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
+    let a = messaging_node::start(&a_config, Raw(air.radio(1).0), Vec::new(), no_beacon)?;
     let a = coordination_node::start_on(a.node)?;
-    let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
+    let b = messaging_node::start(&b_config, Raw(air.radio(2).0), vec![1], no_beacon)?;
     let b = coordination_node::start_on(b.node)?;
     let a_sockets = meshd::Sockets {
         mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,

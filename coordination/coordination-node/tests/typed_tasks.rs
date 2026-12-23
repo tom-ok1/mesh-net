@@ -20,7 +20,7 @@ use coordination_node::{
     TASK_LOST_GRACE_MS, TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
-use messaging_node::{MeshConfig, start_with_static};
+use messaging_node::{MeshConfig, Raw, no_beacon};
 use timing::fast;
 use tokio::sync::Notify;
 
@@ -107,7 +107,9 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
+    let node = coordination_node::start_on(
+        messaging_node::start(config, Raw(transport), dial, no_beacon)?.node,
+    )?;
     Ok((node, station))
 }
 

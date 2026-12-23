@@ -364,10 +364,11 @@ pub fn resolve(
             .listen
             .ok_or_else(|| missing("listen address", "--listen", "listen under [node]"))?,
     );
-    quic.dial = layer.dial;
-    if !layer.discover.unwrap_or(true) {
-        quic.discovery = Discovery::Off;
-    }
+    let discovery = if layer.discover.unwrap_or(true) {
+        Discovery::default()
+    } else {
+        Discovery::Off
+    };
     set(&mut quic.send_window, send_window);
     set(&mut quic.interface_preference, interface_preference);
     let socket = SocketConfig {
@@ -414,6 +415,8 @@ pub fn resolve(
         log_format: layer.log_format.unwrap_or_default(),
         metrics: layer.metrics.and_then(MetricsListen::address),
         quic,
+        dial: layer.dial,
+        discovery,
         neighbours,
         protocol,
         runtime,
@@ -532,6 +535,8 @@ mod tests {
                 log_format: LogFormat::Text,
                 metrics: None,
                 quic: QuicConfig::new("[::]:7300".parse().unwrap()),
+                dial: Vec::new(),
+                discovery: Discovery::default(),
                 neighbours: PeeringConfig::default(),
                 protocol: ProtocolConfig::default(),
                 runtime: RuntimeConfig::default(),
@@ -589,8 +594,8 @@ mod tests {
         assert_eq!(run.issuer, issuer_key());
         assert_eq!(run.members, vec![a]);
         assert_eq!(run.members_files, vec![PathBuf::from("/members")]);
-        assert_eq!(run.quic.dial, vec!["10.0.0.1:7300".parse().unwrap()]);
-        assert_eq!(run.quic.discovery, Discovery::Off);
+        assert_eq!(run.dial, vec!["10.0.0.1:7300".parse().unwrap()]);
+        assert_eq!(run.discovery, Discovery::Off);
         assert_eq!(
             run.log_filter,
             LogFilter {
@@ -761,13 +766,13 @@ mod tests {
             vec![PathBuf::from("/members"), PathBuf::from("/more")]
         );
         assert_eq!(
-            run.quic.dial,
+            run.dial,
             vec![
                 "10.0.0.1:7300".parse().unwrap(),
                 "10.0.0.2:7300".parse().unwrap()
             ]
         );
-        assert_ne!(run.quic.discovery, Discovery::Off);
+        assert_ne!(run.discovery, Discovery::Off);
         assert_eq!(
             run.log_filter,
             LogFilter {
@@ -859,6 +864,8 @@ mod tests {
     fn a_key_absent_from_the_file_keeps_its_default() {
         let run = resolved(Layer::default(), NODE).unwrap();
         assert_eq!(run.quic, QuicConfig::new("[::]:7300".parse().unwrap()));
+        assert!(run.dial.is_empty());
+        assert_eq!(run.discovery, Discovery::default());
         assert!(run.members.is_empty());
         assert!(run.members_files.is_empty());
         assert_eq!(
@@ -1031,6 +1038,8 @@ mod tests {
                 log_format: LogFormat::Text,
                 metrics: None,
                 quic: QuicConfig::new("[::]:7300".parse().unwrap()),
+                dial: Vec::new(),
+                discovery: Discovery::default(),
                 neighbours: PeeringConfig::default(),
                 protocol: ProtocolConfig::default(),
                 runtime: RuntimeConfig::default(),

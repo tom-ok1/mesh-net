@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
     AttachmentId, BeaconEvent, LinkBeacon, LinkError, LinkErrorKind, MeshConfig, NodeId,
-    Preference, QuicConfig, StartError, start_quic_with,
+    Preference, QuicConfig, StartError, start,
 };
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
@@ -111,8 +111,9 @@ fn listed_as([told_a, told_b]: [bool; 2], name: NodeId) -> TestResult<(Running, 
         let mut config = MeshConfig::new(seed, MESH, issuer(), members.clone());
         config.neighbours.announce_interval_ms = 1_000;
         config.neighbours.select_hold_ms = 100;
-        let quic = QuicConfig::new("127.0.0.1:0".parse()?).with_beacon(|_| Lister::new(own));
-        let (started, addr) = start_quic_with(&config, quic)?;
+        let quic = QuicConfig::new("127.0.0.1:0".parse()?);
+        let started = start(&config, quic, Vec::new(), |_| Lister::new(own))?;
+        let addr = started.bound.local_addr;
         if other_told {
             other.lock().map_err(|_| "poisoned")?.push((listed, addr));
         }
@@ -171,11 +172,11 @@ async fn a_beacon_is_made_once_the_address_quic_listens_on_is_known_and_its_erro
     let (id, seed) = (NodeId::from_raw(1), [21; 32]);
     let config = MeshConfig::new(seed, MESH, issuer(), records(&[(id, seed)]));
     let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    let quic =
-        quic.with_beacon(|local| Err::<Lister, _>(format!("no beacon for port {}", local.port())));
-    let refused: StartError = start_quic_with(&config, quic)
-        .err()
-        .ok_or("started without its beacon")?;
+    let refused: StartError = start(&config, quic, Vec::new(), |bound| {
+        Err::<Lister, _>(format!("no beacon for port {}", bound.local_addr.port()))
+    })
+    .err()
+    .ok_or("started without its beacon")?;
     let refused = refused.to_string();
     assert!(refused.contains("no beacon for port "), "{refused}");
     assert!(!refused.ends_with("port 0"), "{refused}");

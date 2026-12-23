@@ -1,7 +1,7 @@
 use messaging_link_memory::{RadioBeacon, RadioTransport};
 use messaging_node::{
-    Issuer, LinkBeacon, MeshConfig, MeshId, NodeId, QuicConfig, RawTransport, StartError, Topic,
-    public_key, start_with, start_with_static,
+    DEFAULT_BEACON_PORT, InterfaceSelection, Issuer, LinkBeacon, MeshConfig, MeshId, NodeId,
+    QuicConfig, Raw, RawTransport, StartError, Topic, link_local, no_beacon, public_key, start,
 };
 
 async fn start_a_quic_node_that_subscribes_publishes_and_awaits_an_event()
@@ -15,7 +15,8 @@ async fn start_a_quic_node_that_subscribes_publishes_and_awaits_an_event()
     ];
     let config = MeshConfig::new(seed, mesh, issuer.public_key(), members);
     let quic = QuicConfig::new("[::]:7300".parse()?);
-    let (started, _local_addr) = messaging_node::start(&config, quic)?;
+    let beacon = link_local(InterfaceSelection::All, DEFAULT_BEACON_PORT);
+    let started = start(&config, quic, Vec::new(), beacon)?;
     let mut node = started.node;
     node.subscribe("drone**".parse()?)?;
     node.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec())?;
@@ -29,7 +30,10 @@ fn start_a_node_over_raw_channels_and_a_beacon<R: RawTransport, B: LinkBeacon<Ad
     beacon: B,
     config: &MeshConfig,
 ) -> Result<(), StartError> {
-    let mut node = start_with(config, Vec::new(), raw, beacon)?.node;
+    let mut node = start(config, Raw(raw), Vec::new(), |()| {
+        Ok::<_, StartError>(beacon)
+    })?
+    .node;
     let running = node.next();
     drop(running);
     Ok(())
@@ -40,7 +44,7 @@ fn start_a_node_over_raw_channels_that_dials_an_address<R: RawTransport>(
     config: &MeshConfig,
     addr: R::Addr,
 ) -> Result<(), StartError> {
-    let node = start_with_static(config, vec![addr], raw)?;
+    let node = start(config, Raw(raw), vec![addr], no_beacon)?;
     drop(node);
     Ok(())
 }
@@ -60,9 +64,14 @@ fn a_node_over_raw_channels_that_dials_an_address_compiles() {
     let _ = start_a_node_over_raw_channels_that_dials_an_address::<RadioTransport>;
 }
 
-#[test]
-fn a_new_quic_config_dials_no_one() -> Result<(), Box<dyn std::error::Error>> {
-    let config = QuicConfig::new("[::]:7300".parse()?);
-    assert!(config.dial.is_empty());
+#[tokio::test]
+async fn a_new_quic_config_dials_no_one() -> Result<(), Box<dyn std::error::Error>> {
+    let issuer = Issuer::from_seed([9; 32]);
+    let mesh = MeshId::from_bytes([1; 16]);
+    let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
+    let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
+    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    let started = start(&config, quic, Vec::new(), no_beacon)?;
+    assert!(started.node.peering().is_empty());
     Ok(())
 }

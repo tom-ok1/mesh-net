@@ -105,13 +105,14 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
     let seed = bytes32(&args.seed)?;
     let me = args.members.get(args.index).map(|record| record.node);
     let config = MeshConfig::new(seed, MESH, issuer(), args.members.clone());
-    let mut quic = QuicConfig::new(args.listen);
-    quic.dial.clone_from(&args.dial);
-    if !args.discover {
-        quic.discovery = Discovery::Off;
-    }
-    let started =
-        coordination_node::start(&config, quic).map_err(|e| format!("did not start: {e}"))?;
+    let quic = QuicConfig::new(args.listen);
+    let discovery = if args.discover {
+        Discovery::default()
+    } else {
+        Discovery::Off
+    };
+    let started = coordination_node::start(&config, quic, args.dial.clone(), discovery)
+        .map_err(|e| format!("did not start: {e}"))?;
     if me != Some(started.node_id) {
         return Err(format!(
             "the seed is the key of {}, and `--members` says n{} is {me:?}",

@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
-use messaging_node::{Discovery, Issuer, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
+use messaging_node::{Issuer, MeshConfig, NodeId, Pattern, QuicConfig, Topic, no_beacon};
 use model_testkit::running::{Delivery, Running, Source};
 
 const PROBE_MS: u64 = 200;
@@ -37,17 +37,21 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
     let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
 
-    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_b.discovery = Discovery::Off;
-    let (b, b_addr) = messaging_node::start(
+    let quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
+    let b = messaging_node::start(
         &MeshConfig::new(seed_b, MESH, issuer(), members.clone()),
         quic_b,
+        Vec::new(),
+        no_beacon,
     )?;
 
-    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_a.discovery = Discovery::Off;
-    quic_a.dial = vec![b_addr];
-    let (a, _) = messaging_node::start(&MeshConfig::new(seed_a, MESH, issuer(), members), quic_a)?;
+    let quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
+    let a = messaging_node::start(
+        &MeshConfig::new(seed_a, MESH, issuer(), members),
+        quic_a,
+        vec![b.bound.local_addr],
+        no_beacon,
+    )?;
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
     assert_eq!((a.node.node_id(), b.node.node_id()), (id_a, id_b));
 
@@ -105,16 +109,20 @@ async fn nodes_over_quic_list_their_link_with_what_quic_measures_on_it() -> Test
     let (seed_a, seed_b) = ([13; 32], [14; 32]);
     let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
     let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
-    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_b.discovery = Discovery::Off;
-    let (b, b_addr) = messaging_node::start(
+    let quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
+    let b = messaging_node::start(
         &MeshConfig::new(seed_b, MESH, issuer(), members.clone()),
         quic_b,
+        Vec::new(),
+        no_beacon,
     )?;
-    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic_a.discovery = Discovery::Off;
-    quic_a.dial = vec![b_addr];
-    let (a, _) = messaging_node::start(&MeshConfig::new(seed_a, MESH, issuer(), members), quic_a)?;
+    let quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
+    let a = messaging_node::start(
+        &MeshConfig::new(seed_a, MESH, issuer(), members),
+        quic_a,
+        vec![b.bound.local_addr],
+        no_beacon,
+    )?;
     let mut running = Running::default();
     running.start(a.node);
     running.start(b.node);
@@ -149,7 +157,7 @@ async fn a_node_whose_key_no_record_holds_is_not_started() {
     let others = records(&[(NodeId::from_raw(2), [2; 32])]);
     let config = MeshConfig::new([1; 32], MESH, issuer(), others);
     let quic = QuicConfig::new("127.0.0.1:0".parse().unwrap());
-    let err = messaging_node::start(&config, quic).unwrap_err();
+    let err = messaging_node::start(&config, quic, Vec::new(), no_beacon).unwrap_err();
     assert!(err.to_string().contains("could not start"), "{err}");
     assert!(err.to_string().contains("no member record"), "{err}");
 }
@@ -170,6 +178,6 @@ async fn a_record_another_issuer_signed_is_refused_and_named() {
     );
     let config = MeshConfig::new([1; 32], MESH, issuer(), members);
     let quic = QuicConfig::new("127.0.0.1:0".parse().unwrap());
-    let err = messaging_node::start(&config, quic).unwrap_err();
+    let err = messaging_node::start(&config, quic, Vec::new(), no_beacon).unwrap_err();
     assert!(err.to_string().contains("node 2 revision 1"), "{err}");
 }
