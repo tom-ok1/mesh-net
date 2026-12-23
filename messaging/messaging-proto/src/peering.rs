@@ -365,14 +365,14 @@ impl Peering {
         let taken = self
             .connections
             .link_up(now, id, peer, attachment, kind, links);
-        let (link, rivals) = match taken {
+        let (link, rival) = match taken {
             Ok(taken) => taken,
             Err(refused) => {
                 self.dial_due(now, links);
                 return Err(refused);
             }
         };
-        self.outputs.extend(rivals);
+        self.outputs.extend(rival);
         let full = self.connections.is_full_with(links, peer);
         self.announcements.capacity_changed(now, peer.network, full);
         Ok(link)

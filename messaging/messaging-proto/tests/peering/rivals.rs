@@ -2,10 +2,10 @@
 //! it carried already it goes on until the other does, and closes empty.
 
 use crate::{
-    ATTACHMENT, PeeringOutput, PeeringSide, TestResult, drain, id, link, on, peering_side,
+    ATTACHMENT, PeeringOutput, PeeringSide, TestResult, drain, id, link, on, peering_side, run,
     two_seeds_low_first,
 };
-use messaging_proto::{DialTarget, LinkKind, NetworkName, Time};
+use messaging_proto::{Dial, DialTarget, LinkKind, NetworkName, Time};
 use messaging_testkit::on_default;
 use messaging_wire::{Frame, Hello, Offer, Round};
 
@@ -129,20 +129,60 @@ fn the_old_link_carries_on_when_the_new_one_ends_first() -> TestResult {
     Ok(())
 }
 
-/// Two links to a neighbour on a network are the most: when a third comes, the one that
-/// gave way to the second closes.
+/// Two links to a neighbour on a network are the most. The first may have messages on it
+/// and the second may too, so a third is the one to go: it has carried nothing.
 #[test]
-fn a_third_link_closes_the_first() -> TestResult {
+fn a_third_link_is_closed_and_the_two_before_it_go_on() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for new_is_heard in [false, true] {
+        for dialed_here in [false, true] {
+            let mut d = with_two_links(low, high)?;
+            if new_is_heard {
+                d.hears(at(20), link(NEW), &hello(None));
+            }
+            let carries = d.sends_on(id(high));
+            let kind = if dialed_here {
+                LinkKind::Dialed(DialTarget::Peer(on(id(high))))
+            } else {
+                LinkKind::Accepted
+            };
+            assert!(d.link_up(at(30), link(3), id(high), Some(ATTACHMENT), kind));
+            let closed = PeeringOutput::Close { link: link(3) };
+            assert_eq!(drain(&mut d), [closed]);
+            assert_eq!(d.sends_on(id(high)), carries);
+            assert_eq!(d.core.links(at(30)).len(), 2);
+        }
+    }
+    Ok(())
+}
+
+/// A seed whose link is closed as the third has reached a neighbour, and waits until it is
+/// one no more.
+#[test]
+fn a_seed_that_brought_a_third_link_is_not_dialed_while_the_pair_is_linked() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = with_two_links(low, high)?;
-    d.hears(at(20), link(NEW), &hello(None));
-    drain(&mut d);
-    let there = Some(ATTACHMENT);
-    let again = LinkKind::Dialed(DialTarget::Peer(on(id(high))));
-    assert!(d.link_up(at(30), link(3), id(high), there, again));
-    let closed = PeeringOutput::Close { link: link(OLD) };
-    assert_eq!(drain(&mut d), [closed]);
-    assert_eq!(d.sends_on(id(high)), Some(link(NEW)));
+    let seed = d.add_static(at(20));
+    assert_eq!(
+        drain(&mut d),
+        [PeeringOutput::Dial(Dial::Static(seed))],
+        "the seed is not known to reach a neighbour yet"
+    );
+    let dialed = LinkKind::Dialed(DialTarget::Static(seed));
+    assert!(d.link_up(at(30), link(3), id(high), Some(ATTACHMENT), dialed));
+    assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(3) }]);
+    d.link_down(at(40), link(NEW));
+    let dialed = run(&mut d, at(50), at(60_000), 50);
+    let dialed = dialed
+        .into_iter()
+        .filter(|output| matches!(output, PeeringOutput::Dial(_)));
+    assert_eq!(dialed.collect::<Vec<_>>(), []);
+    d.link_down(at(60_010), link(OLD));
+    let dials = run(&mut d, at(60_020), at(60_100), 10);
+    assert!(
+        dials.contains(&PeeringOutput::Dial(Dial::Static(seed))),
+        "{dials:?}"
+    );
     Ok(())
 }
 

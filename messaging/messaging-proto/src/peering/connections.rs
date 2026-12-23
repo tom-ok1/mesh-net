@@ -243,7 +243,7 @@ impl Connections {
         attachment: Option<AttachmentId>,
         kind: LinkKind,
         links: &Links,
-    ) -> Result<(Link, Vec<PeeringOutput>), Refused> {
+    ) -> Result<(Link, Option<PeeringOutput>), Refused> {
         let (own_target, dialed_by) = match kind {
             LinkKind::Dialed(target) => (Some(target), self.me),
             LinkKind::Accepted => (None, peer.peer),
@@ -283,23 +283,17 @@ impl Connections {
             link,
             reason: CloseReason::Replaced,
         };
+        let is_third = links_to(links, peer).count() > 1;
         let rival = linked(links).find(|(_, link)| link.peer_on() == peer);
-        let (kept, rivals) = match rival {
-            None => (id, Vec::new()),
-            Some((old, link)) if link.dialed_by(self.me) < dialed_by => (old, vec![close(id)]),
-            Some((old, link)) => {
-                let yielding = links.iter().filter(|(_, link)| link.gives_way());
-                let mut rivals: Vec<PeeringOutput> = yielding
-                    .filter(|(_, link)| link.peer_on() == peer)
-                    .map(|(older, _)| close(older))
-                    .collect();
-                rivals.push(if link.is_heard() {
-                    PeeringOutput::GiveWay { link: old }
-                } else {
-                    close(old)
-                });
-                (id, rivals)
+        let (kept, rival) = match rival {
+            None => (id, None),
+            Some((old, link)) if is_third || link.dialed_by(self.me) < dialed_by => {
+                (old, Some(close(id)))
             }
+            Some((old, link)) if link.is_heard() => {
+                (id, Some(PeeringOutput::GiveWay { link: old }))
+            }
+            Some((old, _)) => (id, Some(close(old))),
         };
         if !serves.is_empty() {
             self.serves.entry(kept).or_default().append(&mut serves);
@@ -308,7 +302,7 @@ impl Connections {
             schedule.not_before = now;
         }
         self.due_now(now, DialTarget::Peer(peer));
-        Ok((Link::new(self.me, peer, attachment, kind, now), rivals))
+        Ok((Link::new(self.me, peer, attachment, kind, now), rival))
     }
 
     #[must_use]
@@ -782,8 +776,12 @@ pub(super) fn is_linked(links: &Links, peer: PeerOn) -> bool {
 }
 
 fn link_to(links: &Links, peer: PeerOn) -> Option<LinkId> {
-    let mut both = links.iter().filter(|(_, link)| link.peer_on() == peer);
-    both.next().map(|(id, _)| id)
+    links_to(links, peer).next()
+}
+
+fn links_to(links: &Links, peer: PeerOn) -> impl Iterator<Item = LinkId> {
+    let both = links.iter().filter(move |(_, link)| link.peer_on() == peer);
+    both.map(|(id, _)| id)
 }
 
 pub(super) fn links_on(links: &Links, attachment: AttachmentId) -> Vec<LinkId> {
