@@ -586,6 +586,7 @@ enum Command {
     AgentReport {
         session: AgentSessionId,
         report: Report,
+        taken: Reply<()>,
         reply: Reply<Result<(), Fault>>,
     },
 }
@@ -827,10 +828,12 @@ impl Driver {
             Command::AgentReport {
                 session,
                 report,
+                taken,
                 reply,
             } => {
                 let call = self.tasks.update(reply);
                 self.engine.agent_report(now, call, &session, report);
+                let _ = taken.send(());
             }
         }
     }

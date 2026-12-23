@@ -11,8 +11,8 @@ use common::{
     sent, stamp,
 };
 use messaging_proto::{
-    Diagnostic, LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
-    Timeout, Unroutable,
+    Diagnostic, LATE_COPY_MS, LinkId, MAX_KEPT_REQUESTS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
+    MessageError, RETRY_BURST, Time, Timeout, Unroutable,
 };
 use messaging_wire::{Class, Data, Event, Frame, Hello, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
@@ -1024,6 +1024,8 @@ fn an_answer_cached_while_unrouted_survives_healing_and_expires_at_the_first_dea
     assert_eq!(data[0].1.payload, payload(b"reply"));
     assert_eq!(data[0].1.class, Class::Response(token.request()));
     h.advance(300);
+    assert!(h.deliver(3, copy.clone()).is_empty());
+    h.advance(LATE_COPY_MS);
     assert_eq!(events(&h.deliver(3, copy)).len(), 1);
     Ok(())
 }
@@ -1066,7 +1068,7 @@ fn a_full_incoming_reply_budget_blocks_new_work_but_never_forgets_live_requests(
     assert_eq!(replay.len(), 1);
     assert_eq!(replay[0].1.payload, payload(b"r"));
     h.advance(500);
-    for n in 0..capacity {
+    for n in 1_000..1_000 + capacity {
         let frame = incoming(&h, 1, n, 500, b"new");
         assert_eq!(events(&h.deliver(1, frame)).len(), 1);
     }
@@ -1159,7 +1161,7 @@ fn one_shot_reply_rejects_expiry_and_id_reuse() -> TestResult {
             .respond(h.now.plus_millis(500), expired, payload(b"late")),
         Err(model::ReplyError::Expired)
     );
-    h.now = h.now.plus_millis(500);
+    h.now = h.now.plus_millis(500 + LATE_COPY_MS);
     let token = offer(&mut h, 2)?;
     let new = h.node.take_reply(token)?;
     let scope = model::ResponseScope::from_raw(1);
@@ -1274,7 +1276,7 @@ fn protocol_reservations_preserve_prior_grants_and_expire_at_original_cost() -> 
     h.advance(500);
     h.node.core.set_reply_reservation(MAX_PAYLOAD_LEN);
     for i in 0..u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN / 2)? {
-        offer(&mut h, i)?;
+        offer(&mut h, 1_000 + i)?;
     }
     Ok(())
 }
@@ -1316,7 +1318,7 @@ fn a_queued_offer_cannot_answer_a_new_request_with_the_same_id() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
     h.receive(1, &Frame::Data(incoming(&h, 1, 7, 500, b"old")));
-    h.now = h.now.plus_millis(500);
+    h.now = h.now.plus_millis(500 + LATE_COPY_MS);
     h.receive(1, &Frame::Data(incoming(&h, 1, 7, 500, b"new")));
     let now = h.now.plus_millis(50);
     let Some(Event::Request {
@@ -1365,7 +1367,7 @@ fn only_pending_bodies_consume_the_incoming_byte_budget() -> TestResult {
     assert!(events(&replay).is_empty());
     assert_eq!(sent(&replay)[0].1.payload, payload(b"done"));
     assert_eq!(h.node.counters().incoming_requests_full, 1);
-    h.advance(500);
+    h.advance(500 + LATE_COPY_MS);
     let reuse = incoming(&h, 1, 0, 500, &body);
     assert_eq!(events(&h.deliver(1, reuse)).len(), 1);
     Ok(())
@@ -1379,7 +1381,7 @@ fn requests_of_one_peer_leave_room_for_another() -> TestResult {
         h.connect(2, 2);
         h.node.core.set_reply_reservation(8);
         let mut admitted = 0;
-        for id in 0..1_024 {
+        for id in 0..u64::try_from(MAX_KEPT_REQUESTS)? {
             let frame = incoming(&h, 1, id, 3_600_000, &body);
             if events(&h.deliver(1, frame)).is_empty() {
                 continue;
@@ -1392,7 +1394,7 @@ fn requests_of_one_peer_leave_room_for_another() -> TestResult {
             }
         }
         let capacity = if answered {
-            1_024
+            MAX_KEPT_REQUESTS
         } else {
             MAX_PENDING_BYTES / MAX_PAYLOAD_LEN
         };
@@ -1461,5 +1463,197 @@ fn an_answer_within_its_reservation_is_taken_however_many_peers_came_later() -> 
         h.node.respond(h.now, token, large)?;
         h.drain();
     }
+    Ok(())
+}
+
+#[test]
+fn a_copy_after_the_deadline_is_dropped_until_it_can_no_longer_be_on_its_way() -> TestResult {
+    for answered in [true, false] {
+        let mut h = Harness::new(2)?;
+        h.connect(1, 1);
+        let token = offer(&mut h, 9)?;
+        if answered {
+            h.node.respond(h.now, token, payload(b"yes"))?;
+            h.drain();
+        }
+        h.now = h.now.plus_millis(500);
+        let copy = incoming(&h, 1, 9, 500, b"q");
+        assert!(events(&h.deliver(1, copy.clone())).is_empty());
+        h.now = h.now.plus_millis(LATE_COPY_MS - 1);
+        assert!(events(&h.deliver(1, copy.clone())).is_empty());
+        h.now = h.now.plus_millis(1);
+        assert_eq!(events(&h.deliver(1, copy)).len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_answered_request_frees_its_place_among_those_waiting() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    h.node.core.set_reply_reservation(8);
+    let half = u64::try_from(MAX_PENDING_REQUESTS / 2)?;
+    let first = offer(&mut h, 0)?;
+    for n in 1..half {
+        offer(&mut h, n)?;
+    }
+    assert!(offer(&mut h, half).is_err());
+    h.node.respond(h.now, first, payload(b"ok"))?;
+    h.drain();
+    offer(&mut h, half)?;
+    assert!(offer(&mut h, half + 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn ended_requests_of_one_peer_block_no_new_one_and_push_out_no_key_of_another() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    h.node.core.set_reply_reservation(8);
+    let other = incoming(&h, 2, 0, 1, b"q");
+    assert_eq!(events(&h.deliver(2, other.clone())).len(), 1);
+    let half = u64::try_from(MAX_KEPT_REQUESTS / 2)?;
+    let batch = u64::try_from(MAX_PENDING_REQUESTS / 4)?;
+    for n in 0..half + batch {
+        if n % batch == 0 {
+            h.now = h.now.plus_millis(1);
+        }
+        let frame = incoming(&h, 1, n, 1, b"q");
+        assert_eq!(events(&h.deliver(1, frame)).len(), 1, "request {n}");
+    }
+    h.now = h.now.plus_millis(1);
+    assert!(events(&h.deliver(2, other)).is_empty());
+    let newest = incoming(&h, 1, half, 1, b"q");
+    assert!(events(&h.deliver(1, newest)).is_empty());
+    Ok(())
+}
+
+fn answered_at_once(h: &mut Harness, peer: usize, n: u64, remaining_ms: u64) -> TestResult<bool> {
+    let frame = incoming(h, peer, n, remaining_ms, b"q");
+    if events(&h.deliver(u64::try_from(peer)?, frame)).is_empty() {
+        return Ok(false);
+    }
+    let token = ResponseToken::new(h.id(peer), RequestId::from_raw(n), None);
+    h.node.respond(h.now, token, payload(b"ok"))?;
+    h.drain();
+    Ok(true)
+}
+
+#[test]
+fn a_refused_request_makes_the_node_forget_no_ended_one() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    h.node.core.set_reply_reservation(8);
+    let half = u64::try_from(MAX_KEPT_REQUESTS / 2)?;
+    assert!(answered_at_once(&mut h, 1, half, 1)?);
+    for n in 0..half - 1 {
+        assert!(answered_at_once(&mut h, 1, n, 3_600_000)?, "request {n}");
+    }
+    assert!(answered_at_once(&mut h, 2, 7, 1)?);
+    h.now = h.now.plus_millis(1);
+    assert!(answered_at_once(&mut h, 1, half - 1, 3_600_000)?);
+    assert!(!answered_at_once(&mut h, 1, half + 1, 3_600_000)?);
+    let late = incoming(&h, 2, 7, 1, b"q");
+    assert!(events(&h.deliver(2, late)).is_empty());
+    Ok(())
+}
+
+#[test]
+fn ended_requests_of_one_peer_give_way_to_live_ones_of_another() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    h.node.core.set_reply_reservation(8);
+    let half = u64::try_from(MAX_KEPT_REQUESTS / 2)?;
+    for (peer, remaining_ms) in [(1, 1), (2, 3_600_000)] {
+        for n in 0..half {
+            let taken = answered_at_once(&mut h, peer, n, remaining_ms)?;
+            assert!(taken, "peer {peer}, request {n}");
+        }
+        h.now = h.now.plus_millis(1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_refused_for_those_waiting_makes_the_node_forget_no_ended_one() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    h.node.core.set_reply_reservation(8);
+    let half = u64::try_from(MAX_KEPT_REQUESTS / 2)?;
+    let waiting = u64::try_from(MAX_PENDING_REQUESTS / 2)?;
+    for n in 0..half {
+        assert!(answered_at_once(&mut h, 1, n, 1)?, "request {n}");
+    }
+    h.now = h.now.plus_millis(1);
+    for n in half..half + waiting {
+        let live = incoming(&h, 1, n, 3_600_000, b"q");
+        assert_eq!(events(&h.deliver(1, live)).len(), 1, "request {n}");
+    }
+    let refused = incoming(&h, 1, half + waiting, 3_600_000, b"q");
+    assert!(events(&h.deliver(1, refused)).is_empty());
+    assert_eq!(h.node.core.counters().incoming_requests_full, 1);
+    let late = incoming(&h, 1, waiting, 1, b"q");
+    assert!(events(&h.deliver(1, late)).is_empty());
+    assert_eq!(h.node.core.counters().incoming_requests_full, 1);
+    Ok(())
+}
+
+#[test]
+fn ended_requests_of_a_peer_do_not_count_against_its_next_one() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    h.node.core.set_reply_reservation(8);
+    for n in 0..2_000 {
+        assert!(answered_at_once(&mut h, 1, n, 1)?, "ended {n}");
+    }
+    for n in 2_000..7_000 {
+        assert!(answered_at_once(&mut h, 1, n, 3_600_000)?, "live {n}");
+    }
+    h.now = h.now.plus_millis(1);
+    for n in 0..4_692 {
+        assert!(answered_at_once(&mut h, 2, n, 3_600_000)?, "other {n}");
+    }
+    assert!(answered_at_once(&mut h, 1, 7_000, 3_600_000)?);
+    Ok(())
+}
+
+#[test]
+fn a_peer_gives_up_its_oldest_ended_request_first() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    h.node.core.set_reply_reservation(8);
+    let half = u64::try_from(MAX_KEPT_REQUESTS / 2)?;
+    for n in 0..half {
+        if n == half / 2 {
+            h.now = h.now.plus_millis(1);
+        }
+        assert!(answered_at_once(&mut h, 1, n, 1)?, "request {n}");
+    }
+    h.now = h.now.plus_millis(1);
+    assert!(answered_at_once(&mut h, 1, half, 3_600_000)?);
+    let newest = incoming(&h, 1, half - 1, 1, b"q");
+    assert!(events(&h.deliver(1, newest)).is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_oldest_ended_request_of_all_gives_way_first() -> TestResult {
+    let mut h = Harness::new(4)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    h.connect(3, 3);
+    h.node.core.set_reply_reservation(8);
+    assert!(answered_at_once(&mut h, 1, 0, 1)?);
+    assert!(answered_at_once(&mut h, 3, 0, 2)?);
+    h.now = h.now.plus_millis(2);
+    for n in 0..u64::try_from(MAX_KEPT_REQUESTS / 2)? {
+        assert!(answered_at_once(&mut h, 2, n, 3_600_000)?, "request {n}");
+    }
+    let newer = incoming(&h, 3, 0, 1, b"q");
+    assert!(events(&h.deliver(3, newer)).is_empty());
     Ok(())
 }

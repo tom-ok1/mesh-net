@@ -63,6 +63,18 @@ impl Link {
         answer.await.map_err(|_| Error::Stopped)
     }
 
+    async fn submit(&self, report: Report) -> Result<oneshot::Receiver<Result<(), Fault>>, Error> {
+        let (reply, delivered) = oneshot::channel();
+        self.ask(|taken| Command::AgentReport {
+            session: self.session.clone(),
+            report,
+            taken,
+            reply,
+        })
+        .await?;
+        Ok(delivered)
+    }
+
     pub(crate) async fn report(
         &self,
         author: NodeId,
@@ -70,18 +82,13 @@ impl Link {
         state: TaskState,
         detail: Vec<u8>,
     ) -> Result<(), Error> {
-        self.ask(|reply| Command::AgentReport {
-            session: self.session.clone(),
-            report: Report {
-                author,
-                id,
-                state,
-                detail,
-            },
-            reply,
-        })
-        .await?
-        .map_err(Error::Task)
+        let report = Report {
+            author,
+            id,
+            state,
+            detail,
+        };
+        delivery(self.submit(report).await?).await
     }
 
     pub(crate) async fn finish(&self, report: &Report) -> Result<(), Error> {
@@ -109,6 +116,13 @@ impl Link {
         .await?
         .map_err(Error::Publish)
     }
+}
+
+async fn delivery(delivered: oneshot::Receiver<Result<(), Fault>>) -> Result<(), Error> {
+    delivered
+        .await
+        .map_err(|_| Error::Stopped)?
+        .map_err(Error::Task)
 }
 
 pub struct RawServer {
@@ -152,6 +166,22 @@ impl RawServer {
     ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
         let link = self.link.clone();
         async move { link.report(author, id, state, detail).await }
+    }
+
+    pub async fn submit(
+        &self,
+        author: NodeId,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+    ) -> Result<impl Future<Output = Result<(), Error>> + Send + 'static + use<>, Error> {
+        let report = Report {
+            author,
+            id,
+            state,
+            detail,
+        };
+        self.link.submit(report).await.map(delivery)
     }
 
     pub async fn publish(

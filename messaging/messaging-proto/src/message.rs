@@ -8,6 +8,8 @@ pub(crate) const RETRY_MAX_MS: u64 = 30_000;
 pub const RETRY_BURST: usize = 64;
 pub(crate) const RETRY_PACE_MS: u64 = 100;
 pub const MAX_PENDING_REQUESTS: usize = 1_024;
+pub const MAX_KEPT_REQUESTS: usize = 16_384;
+pub const LATE_COPY_MS: u64 = 60_000;
 pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OPEN_CHANNELS: usize = 4_096;
 

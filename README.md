@@ -106,11 +106,15 @@ in-memory window. Coordination reserves the maximum encoded decision size
 per incoming request. Request bytes, response bytes and entry counts remain
 bounded across the node. Committing a response frees the request body budget.
 Until the original deadline, the node recognizes a retry by its source and
-request ID and replays the cached response. A node holds at most 1,024 requests,
-answered ones included, until their deadlines: a Start with a lifetime of one
-hour holds its place for that hour. One author never takes more than the room
-left free, so alone it gets half. A request refused at these limits is retried
-until its own deadline. The admin counter `incoming_requests_full` counts the
+request ID and replays the cached response. For 60 seconds after it, the node
+drops a retry that was still on its way. A node holds at most 1,024 requests
+that wait for an answer. It remembers at most 16,384 requests, answered ones
+included, until their deadlines: a Start with a lifetime of one hour is
+remembered for that hour, and a completion for its 90 seconds. One node never
+takes more than the room left free, so alone it gets half: one owner can
+complete about 90 calls per second at one author. When the room is short, the
+node first forgets requests past their deadlines. A request refused at these
+limits is retried until its own deadline. The admin counter `incoming_requests_full` counts the
 refused copies.
 
 Serve sessions are local. Reopening Serve for the same entity on the same
@@ -118,7 +122,9 @@ owner lets the application report on a live call using the original author
 and task ID. Cancel goes to the current agent for that entity and task kind.
 The application must recover its own work, reject unknown cancellations
 and prevent conflicting reports. Closing Serve revokes outstanding offers
-and local handles. Reports already sent may still arrive. No work is replayed.
+and local handles. Reports sent before the client ends its
+Serve stream still go to their authors, though their acknowledgements may not
+come back. No work is replayed.
 
 Upgrade peers together for Task RPC v2. Report revisions increase across
 Serve replacements, and across a daemon restart as long as the wall clock does

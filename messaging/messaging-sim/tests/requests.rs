@@ -1329,3 +1329,32 @@ fn closing_a_scope_answers_its_requests_and_revokes_their_handles() -> TestResul
     assert!(sim.poll_event(0).is_none());
     Ok(())
 }
+
+#[test]
+fn a_retry_that_lands_after_the_deadline_is_not_offered_again() -> TestResult {
+    let (mut sim, _) = line(5, 2)?;
+    let mut copies = 0;
+    sim.set_data_fault(move |arrival| match arrival.class {
+        DataClass::Response => DataFault::Drop,
+        DataClass::Request => {
+            copies += 1;
+            if copies == 3 {
+                DataFault::Delay(900)
+            } else {
+                DataFault::Deliver
+            }
+        }
+        _ => DataFault::Deliver,
+    });
+    let start = sim.now();
+    sim.request(0, 1, None, b"q", 3_500)?;
+    run_answering(&mut sim, 8_000)?;
+    let offers: Vec<_> = sim
+        .events(1)
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Request { .. }))
+        .map(|(at, _)| at.millis_since(start))
+        .collect();
+    assert_eq!(offers.len(), 1, "one request was offered at {offers:?}");
+    Ok(())
+}

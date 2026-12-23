@@ -370,7 +370,11 @@ fn served(
 }
 
 type Reports = FuturesUnordered<BoxFuture<'static, Answer>>;
-fn submit(server: &RawServer, reports: &mut Reports, report: pb::Report) -> Result<(), Status> {
+async fn submit(
+    server: &RawServer,
+    reports: &mut Reports,
+    report: pb::Report,
+) -> Result<(), Status> {
     if reports.len() >= 64 {
         return Err(Status::resource_exhausted(
             "too many unacknowledged reports",
@@ -380,13 +384,12 @@ fn submit(server: &RawServer, reports: &mut Reports, report: pb::Report) -> Resu
     let author = u16::try_from(report.author)
         .map(NodeId::from_raw)
         .map_err(|_| Status::invalid_argument("invalid author"))?;
-    let result = server.report(
-        author,
-        task_id(&report.task_id)?,
-        requested_state(&report)?,
-        report.detail,
-    );
-    reports.push(Box::pin(async move { ack(request_id, result.await) }));
+    let (task, state) = (task_id(&report.task_id)?, requested_state(&report)?);
+    let delivered = server
+        .submit(author, task, state, report.detail)
+        .await
+        .map_err(|e| status(&e))?;
+    reports.push(Box::pin(async move { ack(request_id, delivered.await) }));
     Ok(())
 }
 fn ack(request_id: u64, result: Result<(), Error>) -> Answer {
@@ -426,6 +429,7 @@ async fn answer(
         Some(ServeRequest::Report(report)) => {
             let id = report.request_id;
             return submit(server, reports, report)
+                .await
                 .err()
                 .map(|status| (Ok(refused(id, &status)), false));
         }

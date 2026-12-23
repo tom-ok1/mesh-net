@@ -1525,3 +1525,34 @@ async fn malformed_task_id_is_rejected_before_waiting_for_an_entity() -> TestRes
         }
     }
 }
+
+#[tokio::test]
+async fn a_result_sent_right_before_the_client_ends_its_serve_stream_arrives() -> TestResult {
+    with_two_nodes("halfclose", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut missing = 0;
+        for _ in 0..20 {
+            let mut served = Served::open(&mut a).await?;
+            let mut request = goto_request(GOTO, 0);
+            request.timeout_ms = 1_500;
+            let mut steps = run_task_while_publishing(&mut b, &mut served, request).await?;
+            let task = served.offered()?;
+            served
+                .report(&task.id, pb::TaskState::Done, pb::Outcome::Ok, vec![42])
+                .await?;
+            let Served {
+                requests,
+                mut events,
+                ..
+            } = served;
+            drop(requests);
+            while let Ok(Some(_)) = events.message().await {}
+            if last_task(&mut steps).await.is_err() {
+                missing += 1;
+            }
+        }
+        assert_eq!(missing, 0, "results lost of 20");
+        Ok(())
+    })
+    .await
+}
