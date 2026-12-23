@@ -3,7 +3,7 @@
 //! change, as `cargo xtask link-local` gives each test binary, and the command `ip`:
 //! Linux only.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::process::Command;
 use std::time::Duration;
@@ -178,5 +178,34 @@ async fn a_dial_on_a_network_leaves_by_it_while_the_default_route_points_to_anot
             by[1]
         );
     }
+    Ok(())
+}
+
+/// The system lists the second address under the label, which has the number of `d0`.
+#[tokio::test]
+#[ignore = "needs a Linux network namespace it may change: cargo xtask link-local"]
+async fn an_address_under_a_label_is_one_more_of_its_interface() -> TestResult {
+    ip("link add d0 type veth peer name d1")?;
+    ip("link set d0 addrgenmode none")?;
+    ip("-6 addr add fe80::7/64 dev d0 nodad")?;
+    ip("addr add 10.8.0.1/24 dev d0")?;
+    ip("addr add 10.9.0.1/24 dev d0 label d0:1")?;
+    ip("link set d0 up")?;
+    ip("link set d1 up")?;
+    let listed = nix::ifaddrs::getifaddrs()?.any(|entry| entry.interface_name == "d0:1");
+    assert!(listed, "the system lists no label, so this shows nothing");
+
+    let mut network = Network::new(NetworkName::new("wire")?);
+    network.interfaces = vec!["d0".parse()?];
+    let matched = attach(&[network], &ThisHost.interfaces()?);
+    let [on] = matched.attachments.values().collect::<Vec<_>>()[..] else {
+        return Err(format!("{matched:?}").into());
+    };
+    assert_eq!(on.interface.name, "d0");
+    assert_eq!(on.link_local, Some("fe80::7".parse()?));
+    assert_eq!(
+        on.routable,
+        ["10.8.0.1".parse::<IpAddr>()?, "10.9.0.1".parse()?]
+    );
     Ok(())
 }

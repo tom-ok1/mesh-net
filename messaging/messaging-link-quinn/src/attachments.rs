@@ -12,29 +12,15 @@ use messaging_link::{
 use tokio::sync::{Notify, watch};
 
 use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
-use crate::endpoints::{Endpoints, Over, QuicAddr};
+use crate::endpoints::{EVERY_INTERFACE, Endpoints, Over, QuicAddr};
 use crate::interfaces::{Attachment, attach, attach_any};
-use crate::networks::{AnyBeacon, Attached, Coverage, Discovery};
+use crate::networks::{AnyBeacon, Attached, Coverage, Discovery, Unheard};
+use crate::problems::{About, Duty, Problem, Problems, Reported, said_as_one};
 use crate::{SetupError, TARGET};
 
-const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Duty {
-    Look,
-    Announce,
-    Hear,
-}
-
-impl fmt::Display for Duty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Look => "look again",
-            Self::Announce => "announce this node",
-            Self::Hear => "hear of peers",
-        })
-    }
-}
+const UNREADABLE: u8 = 0;
+const SCOPED: u8 = 1;
+const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
 type Working = Abortable<SelectAll<BoxStream<'static, Done>>>;
@@ -53,7 +39,7 @@ struct State {
     up: BTreeMap<AttachmentId, Up>,
     events: VecDeque<BeaconEvent>,
     started: Vec<Working>,
-    reported: Vec<String>,
+    reported: Reported,
 }
 
 struct Up {
@@ -72,12 +58,6 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.working.abort();
     }
-}
-
-#[derive(Default)]
-struct Problems {
-    fatal_at_start: Vec<String>,
-    passing: Vec<String>,
 }
 
 impl fmt::Debug for Attachments {
@@ -116,7 +96,14 @@ impl Listening {
     ) -> Result<Attachments, SetupError> {
         let endpoints = self.endpoints.upgrade();
         let endpoints = endpoints.ok_or_else(|| SetupError::new("the transport is gone"))?;
-        let discovery = self.coverage.discovered(by);
+        let mut discovery = self.coverage.discovered(by);
+        let listen = endpoints.local_addr().map_err(SetupError::new)?;
+        if let Some(unheard) = Unheard::among(listen, &discovery) {
+            tracing::warn!(target: TARGET, "{unheard}");
+            for network in unheard.networks() {
+                discovery.insert(*network, Discovery::None);
+            }
+        }
         if let (Coverage::AnyInterface, Some(Discovery::LinkLocal { port })) =
             (&self.coverage, discovery.get(&NetworkName::DEFAULT))
         {
@@ -141,10 +128,9 @@ impl Attachments {
             wake: Notify::new(),
         };
         let problems = attachments.follow().map_err(SetupError::new)?;
-        if problems.fatal_at_start.is_empty() {
-            Ok(attachments)
-        } else {
-            Err(SetupError::new(problems.fatal_at_start.join("; ")))
+        match said_as_one(&problems.fatal_at_start) {
+            None => Ok(attachments),
+            Some(fatal) => Err(SetupError::new(fatal)),
         }
     }
 
@@ -165,9 +151,11 @@ impl Attachments {
             },
             Coverage::Networks(networks) => {
                 let matched = attach(networks, &self.endpoints.interfaces()?);
-                problems
-                    .fatal_at_start
-                    .extend(matched.conflicts.iter().map(ToString::to_string));
+                let conflicts = matched.conflicts.iter().map(|conflict| {
+                    let about = About::Conflict(conflict.interface.clone(), conflict.networks);
+                    Problem::new(about, conflict)
+                });
+                problems.fatal_at_start.extend(conflicts);
                 matched.attachments
             }
         };
@@ -348,18 +336,18 @@ impl State {
         }
     }
 
-    fn look_again(&self, problems: &mut Vec<String>) {
+    fn look_again(&self, problems: &mut Vec<Problem>) {
         for up in self.up.values() {
             let Some(running) = &up.beacon else {
                 continue;
             };
             let place = place(&up.attached);
-            problems.extend(
-                running
-                    .failing
-                    .iter()
-                    .map(|(duty, error)| format!("discovery {place} cannot {duty}: {error}")),
-            );
+            problems.extend(running.failing.iter().map(|(duty, error)| {
+                Problem::new(
+                    About::Beacon(up.attached.network, up.attached.attachment, *duty),
+                    format_args!("discovery {place} cannot {duty}: {error}"),
+                )
+            }));
             running.rescans.send_replace(());
         }
     }
@@ -376,8 +364,11 @@ fn place(on: &Attached) -> String {
     }
 }
 
-fn not_discovered(on: &Attached, error: &dyn fmt::Display) -> String {
-    format!("no discovery {}: {error}", place(on))
+fn not_discovered(on: &Attached, error: &dyn fmt::Display) -> Problem {
+    Problem::new(
+        About::Discovery(on.network, on.attachment),
+        format_args!("no discovery {}: {error}", place(on)),
+    )
 }
 
 fn look(
@@ -412,19 +403,24 @@ fn hear(
     beacon: Arc<dyn AnyBeacon>,
     rescans: watch::Receiver<()>,
 ) -> BoxStream<'static, Done> {
-    let start = (beacon, rescans, false);
-    unfold(start, move |(beacon, mut rescans, failed)| async move {
-        if failed {
+    let start = (beacon, rescans, MOST_HEARD_BETWEEN_RESCANS);
+    unfold(start, move |(beacon, mut rescans, mut left)| async move {
+        tokio::task::yield_now().await;
+        if left == 0 || rescans.has_changed().ok()? {
             rescans.changed().await.ok()?;
+            left = MOST_HEARD_BETWEEN_RESCANS;
         }
         let heard = match beacon.hear().await {
             Ok(event) => Ok(on_attachment(id, beacon.as_ref(), event)),
             Err(error) if error.kind() == LinkErrorKind::Closed => return None,
             Err(error) => Err(error),
         };
-        rescans.mark_unchanged();
-        let failed = heard.is_err();
-        Some(((id, Duty::Hear, heard), (beacon, rescans, failed)))
+        left = left.saturating_sub(1);
+        if heard.is_err() {
+            rescans.mark_unchanged();
+            left = 0;
+        }
+        Some(((id, Duty::Hear, heard), (beacon, rescans, left)))
     })
     .boxed()
 }
@@ -449,8 +445,8 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     let mut readable = Vec::new();
     for bytes in addrs {
         match beacon.addr(id, bytes) {
-            Some(addr) => readable.push(encode_addr(addr)),
-            None => unreadable.push(bytes.clone()),
+            Some(addr) => readable.push(encode_found(id, addr)),
+            None => unreadable.push([&[UNREADABLE], bytes.as_slice()].concat()),
         }
     }
     readable.append(&mut unreadable);
@@ -461,13 +457,34 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     }
 }
 
+fn encode_found(id: AttachmentId, addr: SocketAddr) -> Vec<u8> {
+    let encoded = encode_addr(addr);
+    match addr {
+        SocketAddr::V6(v6) if id == EVERY_INTERFACE && v6.scope_id() != 0 => {
+            let scope = v6.scope_id().to_be_bytes();
+            [&[SCOPED][..], &scope, &encoded].concat()
+        }
+        _ => encoded,
+    }
+}
+
+fn decode_scoped(bytes: &[u8]) -> Option<SocketAddr> {
+    let (scope, addr) = bytes.strip_prefix(&[SCOPED])?.split_first_chunk::<4>()?;
+    let mut addr = decode_addr(addr)?;
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_scope_id(u32::from_be_bytes(*scope));
+    }
+    Some(addr)
+}
+
 impl Beacon for Attachments {
     type Addr = QuicAddr;
 
     fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<QuicAddr> {
+        let scoped = || decode_scoped(bytes).filter(|_| attachment == EVERY_INTERFACE);
         Some(QuicAddr {
             over: Over::Attachment(attachment),
-            addr: decode_addr(bytes)?,
+            addr: decode_addr(bytes).or_else(scoped)?,
         })
     }
 
@@ -489,21 +506,17 @@ impl Beacon for Attachments {
                 fatal_at_start.extend(passing);
                 fatal_at_start
             }
-            Err(error) => vec![format!("cannot list the interfaces: {error}")],
+            Err(error) => vec![Problem::new(
+                About::Interfaces,
+                format_args!("cannot list the interfaces: {error}"),
+            )],
         };
         let mut state = self.state();
         state.look_again(&mut problems);
-        if state.reported == problems {
-            return Ok(());
-        }
-        state.reported.clone_from(&problems);
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(LinkError::with_source(
-                LinkErrorKind::Transport,
-                problems.join("; "),
-            ))
+        let news = state.reported.news(problems);
+        match said_as_one(&news) {
+            None => Ok(()),
+            Some(news) => Err(LinkError::with_source(LinkErrorKind::Transport, news)),
         }
     }
 

@@ -319,9 +319,7 @@ fn text(question: Question, answer: &DynamicMessage) -> Result<String, Failure> 
             Some(Field::List(values)) => {
                 let _ = writeln!(text, "{} {}", field.name(), values.len());
                 for value in values {
-                    said.clear();
-                    pairs("", value, &kind, &mut said)?;
-                    let _ = writeln!(text, "  {}", said.join(" "));
+                    entry(&mut text, "  ", "", value, &kind)?;
                 }
             }
             Some(value) => {
@@ -332,6 +330,42 @@ fn text(question: Question, answer: &DynamicMessage) -> Result<String, Failure> 
         }
     }
     Ok(text)
+}
+
+fn entry(
+    text: &mut String,
+    indent: &str,
+    name: &str,
+    value: &Field,
+    kind: &Kind,
+) -> Result<(), Failure> {
+    let mut said = Vec::new();
+    if !name.is_empty() {
+        said.push(name.to_owned());
+    }
+    let mut below = Vec::new();
+    match value {
+        Field::Message(message) => {
+            for (field, value) in fields(message) {
+                match value.as_deref() {
+                    Some(Field::List(entries)) if field.kind().as_message().is_some() => {
+                        below.push((field, entries.clone()));
+                    }
+                    Some(value) => pairs(field.name(), value, &field.kind(), &mut said)?,
+                    None => {}
+                }
+            }
+        }
+        value => pairs("", value, kind, &mut said)?,
+    }
+    let _ = writeln!(text, "{indent}{}", said.join(" "));
+    let indent = format!("{indent}  ");
+    for (field, entries) in below {
+        for value in &entries {
+            entry(text, &indent, field.name(), value, &field.kind())?;
+        }
+    }
+    Ok(())
 }
 
 fn pairs(name: &str, value: &Field, kind: &Kind, said: &mut Vec<String>) -> Result<(), Failure> {
@@ -565,7 +599,12 @@ mod tests {
                 origin: 1,
                 sequence: 9,
                 run: 1_700_000_000_000,
-                neighbors: vec![2, 3],
+                networks: vec![admin::StatedNetwork {
+                    name: "radio".to_owned(),
+                    cost: 10,
+                    neighbors: vec![2, 3],
+                    degraded: vec![3],
+                }],
                 subscriptions: vec!["drone/**".to_owned()],
                 age_ms: 120,
             }],
@@ -576,7 +615,9 @@ mod tests {
                 "origin": 1,
                 "sequence": 9,
                 "run": 1_700_000_000_000_u64,
-                "neighbors": [2, 3],
+                "networks": [
+                    {"name": "radio", "cost": 10, "neighbors": [2, 3], "degraded": [3]}
+                ],
                 "subscriptions": ["drone/**"],
                 "age_ms": 120
             }]})
@@ -760,6 +801,43 @@ mod tests {
         let status = text(Question::Status, &decoded(Question::Status, &status)).unwrap();
         assert!(status.starts_with("node 2\n"), "{status}");
         assert!(status.contains("link state digest 99\n"), "{status}");
+    }
+
+    #[test]
+    fn text_puts_each_network_of_a_record_on_a_line_of_its_own_below_it() {
+        let network = |name: &str, cost, neighbors, degraded| admin::StatedNetwork {
+            name: name.to_owned(),
+            cost,
+            neighbors,
+            degraded,
+        };
+        let answer = admin::LinkState {
+            records: vec![
+                admin::LinkStateRecord {
+                    origin: 1,
+                    sequence: 9,
+                    run: 17,
+                    networks: vec![
+                        network("radio", 10, vec![2, 3], vec![3]),
+                        network("wan-a", 50, vec![], vec![]),
+                    ],
+                    subscriptions: vec!["drone/**".to_owned()],
+                    age_ms: 120,
+                },
+                admin::LinkStateRecord {
+                    origin: 2,
+                    ..admin::LinkStateRecord::default()
+                },
+            ],
+        };
+        assert_eq!(
+            text(Question::LinkState, &decoded(Question::LinkState, &answer)).unwrap(),
+            "records 2\n  \
+               origin=1 sequence=9 run=17 subscriptions=[\"drone/**\"] age_ms=120\n    \
+                 networks name=radio cost=10 neighbors=[2,3] degraded=[3]\n    \
+                 networks name=wan-a cost=50 neighbors=[] degraded=[]\n  \
+               origin=2 sequence=0 run=0 subscriptions=[] age_ms=0\n"
+        );
     }
 
     #[test]

@@ -11,6 +11,9 @@ use tokio::sync::Notify;
 
 use crate::Links;
 use crate::interfaces::{self, Attachment, Interface, InterfaceAddress};
+use crate::problems::{About, Problem};
+
+pub(crate) const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
 
 const NOT_ALLOWED: &str =
     "; to bind a socket to an interface Linux needs 5.7 or later, or the capability CAP_NET_RAW";
@@ -247,7 +250,7 @@ impl Endpoints {
         &self,
         id: AttachmentId,
         on: &Attachment,
-        problems: &mut Vec<String>,
+        problems: &mut Vec<Problem>,
     ) -> Vec<SocketAddr> {
         if let Some(endpoint) = &self.only {
             let listening = endpoint.local_addr().unwrap_or(self.listen);
@@ -286,7 +289,10 @@ impl Endpoints {
                     });
                     opened.bound.insert(bind, (local, endpoint));
                 }
-                Err(error) => problems.push(refusal(on, bind, &error)),
+                Err(error) => problems.push(Problem::new(
+                    About::Socket(on.network, id, bind),
+                    refusal(on, bind, &error),
+                )),
             }
         }
         let dialable = addresses(on, self.listen)
@@ -313,8 +319,8 @@ impl Endpoints {
         let QuicAddr { over, addr } = *addr;
         if let Some(endpoint) = &self.only {
             let to = match over {
+                Over::Attachment(EVERY_INTERFACE) | Over::Network(NetworkName::DEFAULT) => addr,
                 Over::Attachment(id) => scoped(addr, id.as_raw()),
-                Over::Network(NetworkName::DEFAULT) => addr,
                 Over::Network(_) => return Vec::new(),
             };
             return vec![Route {

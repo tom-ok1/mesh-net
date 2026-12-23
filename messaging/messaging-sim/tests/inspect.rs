@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use messaging_proto::{
-    CandidateSource, CandidateState, Config, Core, DialFailure, LinkId, LinkInfo, LinkOrigin,
-    PeerCandidate, PeeringConfig, Route, Topology,
+    CandidateSource, CandidateState, Config, Core, Cost, DialFailure, LinkId, LinkInfo, LinkOrigin,
+    PeerCandidate, PeeringConfig, Route, StatedNetwork, Topology,
 };
 use messaging_sim::{NetworkName, Sim, Violation};
 use messaging_wire::NodeId;
@@ -151,12 +151,18 @@ fn every_node_of_a_line_lists_each_origin_with_its_neighbours() -> Result<(), St
                     .iter()
                     .find(|r| r.origin == ids[1])
                     .ok_or("no record of the middle")?;
-                assert_eq!(middle.neighbors, neighbours_of_middle);
+                let stated = StatedNetwork {
+                    name: NetworkName::DEFAULT,
+                    cost: Cost::DEFAULT,
+                    neighbors: neighbours_of_middle.clone(),
+                    degraded: Vec::new(),
+                };
+                assert_eq!(middle.networks, [stated]);
                 assert!(middle.subscriptions.is_empty());
                 for (record, seen) in records.iter().zip(&reference) {
                     assert_eq!(
-                        (record.origin, record.seq, record.run, &record.neighbors),
-                        (seen.origin, seen.seq, seen.run, &seen.neighbors),
+                        (record.origin, record.seq, record.run, &record.networks),
+                        (seen.origin, seen.seq, seen.run, &seen.networks),
                         "node {i} holds another version of {}",
                         record.origin
                     );

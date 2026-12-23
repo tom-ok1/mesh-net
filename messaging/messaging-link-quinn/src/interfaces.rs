@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use messaging_link::{AttachmentId, NetworkName};
 use nix::ifaddrs::getifaddrs;
-use nix::net::if_::{InterfaceFlags, if_nametoindex};
+use nix::net::if_::{InterfaceFlags, if_indextoname, if_nametoindex};
 use nix::sys::socket::SockaddrStorage;
 
 use crate::networks::Network;
@@ -58,6 +59,10 @@ impl AddressRange {
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.first.is_ipv4() == ip.is_ipv4() && Self::around(ip, self.prefix).first == self.first
+    }
+
+    pub(crate) fn is_ipv4(&self) -> bool {
+        self.first.is_ipv4()
     }
 
     #[must_use]
@@ -259,7 +264,7 @@ pub struct Matched {
 #[must_use]
 pub fn attach(networks: &[Network], interfaces: &[Interface]) -> Matched {
     let mut matched = Matched::default();
-    for interface in interfaces {
+    for interface in by_index(interfaces.iter().cloned()).values() {
         let mut on = networks
             .iter()
             .filter_map(|network| Some((network, claim(network, interface)?)));
@@ -322,8 +327,8 @@ fn in_ranges(network: &Network, ip: IpAddr) -> bool {
 
 #[must_use]
 pub(crate) fn attach_any(interfaces: &[Interface]) -> BTreeMap<AttachmentId, Attachment> {
-    interfaces
-        .iter()
+    by_index(interfaces.iter().cloned())
+        .values()
         .filter(|interface| !interface.loopback && interface.multicast)
         .filter_map(|interface| {
             let attachment = Attachment::new(interface, NetworkName::DEFAULT, |_| false)?;
@@ -332,36 +337,50 @@ pub(crate) fn attach_any(interfaces: &[Interface]) -> BTreeMap<AttachmentId, Att
         .collect()
 }
 
-pub(crate) fn of_this_host() -> std::io::Result<Vec<Interface>> {
-    let mut found: BTreeMap<String, Interface> = BTreeMap::new();
-    for entry in getifaddrs()? {
-        if !entry.flags.contains(InterfaceFlags::IFF_UP) {
-            continue;
+fn by_index(entries: impl IntoIterator<Item = Interface>) -> BTreeMap<u32, Interface> {
+    let mut interfaces: BTreeMap<u32, Interface> = BTreeMap::new();
+    for entry in entries {
+        match interfaces.entry(entry.index) {
+            Entry::Vacant(free) => {
+                free.insert(entry);
+            }
+            Entry::Occupied(held) => {
+                let interface = held.into_mut();
+                interface.addresses.extend(entry.addresses);
+                if is_label_of(&interface.name, &entry.name) {
+                    interface.name = entry.name;
+                }
+            }
         }
-        let Some(ip) = entry.address.as_ref().and_then(ip_of) else {
-            continue;
-        };
-        let Ok(index) = if_nametoindex(entry.interface_name.as_str()) else {
-            continue;
-        };
+    }
+    interfaces
+}
+
+fn is_label_of(label: &str, name: &str) -> bool {
+    label.len() > name.len() && label.starts_with(name)
+}
+
+pub(crate) fn of_this_host() -> std::io::Result<Vec<Interface>> {
+    let entries = getifaddrs()?.filter_map(|entry| {
+        if !entry.flags.contains(InterfaceFlags::IFF_UP) {
+            return None;
+        }
+        let ip = entry.address.as_ref().and_then(ip_of)?;
+        let index = if_nametoindex(entry.interface_name.as_str()).ok()?;
         let prefix = entry
             .netmask
             .as_ref()
             .and_then(ip_of)
             .map_or_else(|| longest_prefix(ip), prefix_of);
-        found
-            .entry(entry.interface_name.clone())
-            .or_insert_with(|| Interface {
-                index,
-                name: entry.interface_name,
-                loopback: entry.flags.contains(InterfaceFlags::IFF_LOOPBACK),
-                multicast: entry.flags.contains(InterfaceFlags::IFF_MULTICAST),
-                addresses: Vec::new(),
-            })
-            .addresses
-            .push(InterfaceAddress { ip, prefix });
-    }
-    Ok(found.into_values().collect())
+        Some(Interface {
+            index,
+            name: if_indextoname(index).ok()?.into_string().ok()?,
+            loopback: entry.flags.contains(InterfaceFlags::IFF_LOOPBACK),
+            multicast: entry.flags.contains(InterfaceFlags::IFF_MULTICAST),
+            addresses: vec![InterfaceAddress { ip, prefix }],
+        })
+    });
+    Ok(by_index(entries).into_values().collect())
 }
 
 fn ip_of(address: &SockaddrStorage) -> Option<IpAddr> {

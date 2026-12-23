@@ -17,7 +17,7 @@ use messaging_wire::{
     MAX_SUBSCRIPTIONS, NeighborList, NetworkStatement, NetworkTable, NodeId, Pattern, Payload,
     Publish, Subscriptions, Topic,
 };
-use model::{Cost, Counters, LinkStateRecord, NetworkName, RequestError, Route};
+use model::{Cost, Counters, LinkStateRecord, NetworkName, RequestError, Route, StatedNetwork};
 
 pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
 
@@ -664,7 +664,7 @@ impl Node {
                 origin: body.origin,
                 seq: body.seq,
                 run: body.run,
-                neighbors: body.networks.neighbors().into_iter().collect(),
+                networks: body.networks.iter().map(stated).collect(),
                 subscriptions: body.subscriptions.as_slice().to_vec(),
                 age: Duration::from_millis(
                     u64::from(entry.lsa.lifetime_ms()).saturating_sub(left_ms),
@@ -1067,4 +1067,15 @@ fn aged(entry: &Entry, now: Time, hop_decrement_ms: u32) -> Option<VerifiedLsa> 
         .saturating_sub(u64::from(hop_decrement_ms));
     let remaining = u32::try_from(remaining).unwrap_or(u32::MAX);
     (remaining > 0).then(|| entry.lsa.clone().with_lifetime_ms(remaining))
+}
+
+fn stated((name, network): (NetworkName, &NetworkStatement)) -> StatedNetwork {
+    let neighbors = network.neighbors.as_slice();
+    let is_degraded = |peer: &NodeId| network.neighbors.degraded(*peer);
+    StatedNetwork {
+        name,
+        cost: network.cost,
+        neighbors: neighbors.to_vec(),
+        degraded: neighbors.iter().copied().filter(is_degraded).collect(),
+    }
 }

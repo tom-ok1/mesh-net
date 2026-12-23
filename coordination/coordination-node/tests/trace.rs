@@ -4,8 +4,8 @@
 //! entities, joined with what messaging-runtime emits by the task's id as `channel`.
 //! The subscriber is model-testkit's capture, as in messaging-runtime's tests. The
 //! nodes run on messaging-link-memory under paused tokio time, A - B - C in a line
-//! or A and C alone, but for the tests of `link_local`, which run QUIC nodes over an
-//! interface with a link-local address to read the preference each link is given.
+//! or A and C alone, but for the tests of `link_local`, which start QUIC nodes from a
+//! list of networks to read the network each link is on.
 
 mod members;
 

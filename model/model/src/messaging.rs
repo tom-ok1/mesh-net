@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::{
-    ChannelId, Event, MAX_SUBSCRIPTIONS, NetworkName, NodeId, Pattern, RequestId, ResponseToken,
-    Topic,
+    ChannelId, Cost, Event, MAX_SUBSCRIPTIONS, NetworkName, NodeId, Pattern, RequestId,
+    ResponseToken, Topic,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,9 +83,17 @@ pub struct LinkStateRecord {
     pub origin: NodeId,
     pub seq: u64,
     pub run: u64,
-    pub neighbors: Vec<NodeId>,
+    pub networks: Vec<StatedNetwork>,
     pub subscriptions: Vec<Pattern>,
     pub age: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedNetwork {
+    pub name: NetworkName,
+    pub cost: Cost,
+    pub neighbors: Vec<NodeId>,
+    pub degraded: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

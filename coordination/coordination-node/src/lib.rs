@@ -22,13 +22,13 @@ pub use messaging_node::{
     AddressRange, Attached, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError,
     InterfacePattern, Issuer, ListedNetwork, MemberRecord, MeshConfig, MeshId, Networks,
     NetworksError, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
-    Seed, StartError as MessagingStartError, Topology, public_key,
+    Seed, StartError as MessagingStartError, Topology, Unheard, public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{
     CandidateSource, CandidateState, Cost, Counters as MessagingCounters, DialFailure, LinkInfo,
     LinkOrigin, LinkSample, LinkStateRecord, Messaging, NetworkName, NetworkNameError, NodeId,
-    PeerCandidate, Route, RuntimeError, Status as MessagingStatus,
+    PeerCandidate, Route, RuntimeError, StatedNetwork, Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};

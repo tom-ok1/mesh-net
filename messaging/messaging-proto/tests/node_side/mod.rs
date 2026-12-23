@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     Config, Core, CoreConfig, CoreConfigError, CoreOutput, Cost, Counters, DeliveryTree,
-    Diagnostic, LinkId, LinkInfo, LinkKind, MessageError, NetworkName, PeeringConfig, RequestError,
-    Run, Sending, Time,
+    Diagnostic, LinkId, LinkInfo, LinkKind, LinkStateRecord, MessageError, NetworkName,
+    PeeringConfig, RequestError, Run, Sending, Time,
 };
 use messaging_wire::{
     ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -143,6 +143,11 @@ impl NodeSide {
         if let Some(given) = self.given.get(&link).copied() {
             self.core.link_down(now, given);
         }
+    }
+
+    #[must_use]
+    pub fn link_state(&self, now: Time) -> Vec<LinkStateRecord> {
+        self.core.link_state(now)
     }
 
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {

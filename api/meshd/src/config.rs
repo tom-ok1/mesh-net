@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -405,13 +406,9 @@ pub fn resolve(
             .listen
             .ok_or_else(|| missing("listen address", "--listen", "listen under [node]"))?,
     );
-    let discovery = discovery(&listed, layer.discover.unwrap_or(true));
-    let dial = seeds(&listed, layer.dial).map_err(|e| refused(&e))?;
-    if !listed.is_empty() {
-        let listed = listed.into_iter().map(NetworkSection::listed);
-        quic.networks = Networks::Listed(listed.collect());
-    }
-    quic.validate(&dial).map_err(|e| refused(&e))?;
+    let discover = layer.discover.unwrap_or(true);
+    let (dial, discovery) =
+        put_on(&mut quic, listed, layer.dial, discover).map_err(|e| refused(&e))?;
     set(&mut quic.send_window, send_window);
     let socket = SocketConfig {
         path: layer
@@ -463,6 +460,39 @@ pub fn resolve(
         protocol,
         runtime,
     })
+}
+
+fn put_on(
+    quic: &mut QuicConfig,
+    listed: Vec<NetworkSection>,
+    dial: Vec<Seed>,
+    discover: bool,
+) -> Result<(Vec<Seed>, Discoveries), String> {
+    let discovery = discovery(&listed, discover);
+    let dial = seeds(&listed, dial)?;
+    let asked: BTreeSet<NetworkName> = listed
+        .iter()
+        .filter(|on| discover && on.discovery == Some(FileDiscovery::LinkLocal))
+        .map(|on| on.name)
+        .collect();
+    if !listed.is_empty() {
+        let listed = listed.into_iter().map(NetworkSection::listed);
+        quic.networks = Networks::Listed(listed.collect());
+    }
+    quic.validate(&dial).map_err(|e| e.to_string())?;
+    let unheard = quic.unheard(|network| {
+        if asked.contains(&network) {
+            Discovery::LINK_LOCAL
+        } else {
+            Discovery::None
+        }
+    });
+    match unheard {
+        None => Ok((dial, discovery)),
+        Some(unheard) => Err(format!(
+            "{unheard}, which is discovery = \"none\" and seeds under [[network]]"
+        )),
+    }
 }
 
 fn discovery(listed: &[NetworkSection], discover: bool) -> Discoveries {
@@ -529,6 +559,7 @@ fn canonical(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use coordination_node::Unheard;
     use messaging_testkit::MESH;
 
     use super::*;
@@ -743,6 +774,14 @@ mod tests {
             ),
             (one("seeds = [\"10.0.0.1\"]"), &["line 4"]),
             (one("seeds = [\"10.0.0.1:0\"]"), &["10.0.0.1:0", "wire"]),
+            (
+                one("seeds = [\"255.255.255.255:7300\"]"),
+                &["255.255.255.255:7300", "wire", "no address of a node"],
+            ),
+            (
+                one("seeds = [\"[::ffff:0.0.0.0]:7300\"]"),
+                &["[::ffff:0.0.0.0]:7300", "wire", "no address of a node"],
+            ),
             (one("seeds = [\"[fe80::1%2]:7300\"]"), &["wire", "machine"]),
             (
                 one("addresses = [\"10.0.0.0/33\"]"),
@@ -801,6 +840,50 @@ mod tests {
     }
 
     #[test]
+    fn link_local_discovery_asked_for_of_a_node_that_listens_on_ipv4_alone_is_refused() {
+        let asking = |listen: &str, radio: &str, rest: &str| {
+            let flags = Layer {
+                listen: Some(at(listen)),
+                ..Layer::default()
+            };
+            let text = format!(
+                "{NODE}[[network]]\nname = \"radio\"\ninterfaces = [\"wlan0\"]\n{radio}\n\
+                 [[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\n{rest}"
+            );
+            resolved(flags, &text)
+        };
+        let link_local = "discovery = \"link-local\"";
+        let refused = asking("0.0.0.0:7400", link_local, "").unwrap_err();
+        let refused = refused.to_string();
+        for needle in [
+            "/etc/meshd/meshd.toml: ",
+            "on radio: ",
+            "0.0.0.0:7400",
+            "listen on [::]:7400,",
+            "discovery = \"none\" and seeds",
+        ] {
+            assert!(refused.contains(needle), "{needle}: {refused}");
+        }
+        for (listen, radio, rest, unheard) in [
+            ("[::]:7400", link_local, "", &[][..]),
+            ("0.0.0.0:7400", "", "", &["radio", "wire"]),
+            ("0.0.0.0:7400", "discovery = \"none\"", "", &["wire"]),
+            (
+                "0.0.0.0:7400",
+                link_local,
+                "[discovery]\nenabled = false\n",
+                &[],
+            ),
+        ] {
+            let run = asking(listen, radio, rest).unwrap();
+            let said = run.unheard();
+            let said = said.iter().flat_map(Unheard::networks);
+            let said: Vec<&str> = said.map(NetworkName::as_str).collect();
+            assert_eq!(said, unheard, "{listen}, {radio}, {rest}");
+        }
+    }
+
+    #[test]
     fn a_seed_of_a_flag_joins_the_network_it_names_after_the_seeds_of_the_file() {
         let text = format!(
             "{NODE}[[network]]\nname = \"wire\"\ninterfaces = [\"eth0\"]\nseeds = [\"10.0.0.1:7300\"]\n"
@@ -824,6 +907,10 @@ mod tests {
         assert_eq!(run.quic.networks, Networks::Unlisted);
         assert_eq!(run.discovery, Discoveries::default());
         assert_eq!(run.dial, [seed("default=10.0.0.2:7300")]);
+
+        let refused = resolved(dialing(&["0.0.0.0:0"]), NODE).unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("the seed 0.0.0.0:0 of"), "{refused}");
 
         for (seed, text) in [("radio=10.0.0.2:7300", NODE), ("10.0.0.2:7300", &text)] {
             let refused = resolved(dialing(&[seed]), text).unwrap_err().to_string();

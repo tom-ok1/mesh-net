@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use coordination_node::{
     Discoveries, Discovery, MemberRecord, MeshId, NetworkName, Networks, PeeringConfig,
-    ProtocolConfig, QuicConfig, RuntimeConfig, Seed, public_key,
+    ProtocolConfig, QuicConfig, RuntimeConfig, Seed, Unheard, public_key,
 };
 
 use crate::{Failure, Group, keys, members};
@@ -184,6 +184,12 @@ impl Run {
             Networks::Unlisted => is_discovered(NetworkName::DEFAULT),
             Networks::Listed(listed) => listed.iter().any(|on| is_discovered(on.name)),
         }
+    }
+
+    #[must_use]
+    pub fn unheard(&self) -> Option<Unheard> {
+        self.quic
+            .unheard(|network| self.discovery.of(network).clone())
     }
 
     pub fn seed(&self) -> Result<([u8; 32], Option<u32>), Failure> {

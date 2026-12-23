@@ -16,9 +16,10 @@ use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
     Attached, Attachment, AttachmentId, BeaconEvent, Cost, DEFAULT_BEACON_PORT, Discovery, Host,
     Interface, InterfaceAddress, LinkBeacon, LinkError, LinkErrorKind, ListedNetwork, MeshConfig,
-    NetworkName, Networks, NodeId, QuicConfig, Seed, addresses, discovered, link_local, no_beacon,
-    start,
+    NetworkName, Networks, NodeId, QuicConfig, Seed, ThisHost, addresses, discovered, link_local,
+    no_beacon, start,
 };
+use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 
 const SEEDS: [[u8; 32]; 3] = [[61; 32], [62; 32], [63; 32]];
@@ -280,6 +281,72 @@ async fn an_embedder_discovers_one_network_its_own_way_and_the_other_keeps_its_o
     Err(format!("linked {links:?}").into())
 }
 
+/// A node on IPv4 alone has no address that link-local multicast could tell of, and none
+/// to dial what it tells. It starts all the same, since it has its seeds, and says it once
+/// for all its networks.
+#[tokio::test]
+async fn a_node_that_multicast_cannot_help_starts_and_says_so_once() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let networks = vec![network("radio", "wlan0")?, network("wan", "wwan0")?];
+    let mut quic = QuicConfig::new("0.0.0.0:0".parse()?);
+    quic.networks = Networks::Listed(networks);
+    let link = quic.on(TwoInterfaces::default());
+    let beacon = link_local(DEFAULT_BEACON_PORT);
+    let mut running = Running::default();
+    running.start(start(&config(0), link, Vec::new(), beacon)?.node);
+    running.advance(1_000).await?;
+    let seen = capture.seen();
+    let warned: Vec<_> = seen
+        .events
+        .iter()
+        .filter(|on| on.level.as_str() == "WARN")
+        .collect();
+    let [warned] = warned.as_slice() else {
+        return Err(format!("{warned:?}").into());
+    };
+    let said = warned.field("message").ok_or("it says nothing")?;
+    for needle in ["on radio, wan:", "IPv4 alone", "[::]:0"] {
+        assert!(said.contains(needle), "{needle}: {said}");
+    }
+    Ok(())
+}
+
+/// The beacon says on which interface, by its number, since the node has no list of
+/// networks to say it. Both nodes are on one host, so its loopback interface will do.
+#[tokio::test]
+#[ignore = "needs a loopback interface with fe80::1: cargo xtask link-local, or lo0 of macOS"]
+async fn a_peer_found_at_a_link_local_address_is_linked_without_a_list_of_networks() -> TestResult {
+    let held = ThisHost.interfaces()?;
+    let loopback = held.iter().find(|on| on.loopback).ok_or("no loopback")?;
+    for (host, linked) in [
+        (format!("fe80::1%{}", loopback.index), true),
+        ("fe80::1".to_owned(), false),
+    ] {
+        let mut running = Running::default();
+        let there = start(
+            &config(1),
+            QuicConfig::new("[::]:0".parse()?),
+            Vec::new(),
+            no_beacon,
+        )?;
+        let at = format!("[{host}]:{}", there.bound.local_addr.port());
+        running.start(there.node);
+        let finds = Discovery::custom(move |_: &Attached| {
+            Ok::<_, &str>(Told(Mutex::new(Some(BeaconEvent::PeerFound {
+                attachment: AttachmentId::from_raw(99),
+                peer: NodeId::from_raw(2),
+                addrs: vec![at.clone().into_bytes()],
+            }))))
+        });
+        let quic = QuicConfig::new("[::]:0".parse()?);
+        let here = start(&config(0), quic, Vec::new(), discovered(|_| finds.clone()))?;
+        running.start(here.node);
+        running.advance(5_000).await?;
+        assert_eq!(!on(&running, 0).is_empty(), linked, "{host}");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
     Rescan,
@@ -416,6 +483,21 @@ async fn a_list_of_networks_no_node_can_start_with_is_refused_with_the_reason() 
         (every_address, "[ff02::1]:7300", "is no address of a node"),
         (
             every_address,
+            "255.255.255.255:7300",
+            "is no address of a node",
+        ),
+        (
+            every_address,
+            "[::ffff:0.0.0.0]:7300",
+            "is no address of a node",
+        ),
+        (
+            every_address,
+            "[::ffff:224.0.0.1]:7300",
+            "is no address of a node",
+        ),
+        (
+            every_address,
             "[fe80::1%3]:7300",
             "differs from machine to machine",
         ),
@@ -446,6 +528,32 @@ fn refused_with(quic: QuicConfig, seeds: Vec<Seed>, needle: &str) -> TestResult 
     let refused = start(&config(0), quic, seeds, no_beacon);
     let refused = refused.err().ok_or("started")?.to_string();
     assert!(refused.contains(&said), "{refused}");
+    Ok(())
+}
+
+/// Without a list a seed is this node's own, so it may name an interface by its number.
+#[tokio::test]
+async fn a_seed_no_node_has_is_refused_without_a_list_of_networks_too() -> TestResult {
+    for (listen, at, needle) in [
+        ("[::]:7300", "0.0.0.0:0", "has no port"),
+        ("[::]:7300", "0.0.0.0:7300", "is no address of a node"),
+        (
+            "[::]:7300",
+            "255.255.255.255:7300",
+            "is no address of a node",
+        ),
+        (
+            "10.0.0.7:7300",
+            "[2001:db8::1]:7300",
+            "listens on IPv4 alone",
+        ),
+    ] {
+        let at: SocketAddr = at.parse()?;
+        let quic = QuicConfig::new(listen.parse()?);
+        refused_with(quic, vec![at.into()], needle)?;
+    }
+    let scoped: SocketAddr = "[fe80::1%3]:7300".parse()?;
+    QuicConfig::new("[::]:7300".parse()?).validate(&[scoped.into()])?;
     Ok(())
 }
 

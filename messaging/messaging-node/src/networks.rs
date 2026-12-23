@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
 use messaging_link_quinn::{
@@ -92,9 +92,9 @@ impl Networks {
         }
         for Seed { network, addr } in dial {
             let why = match self {
-                Self::Unlisted if *network == NetworkName::DEFAULT => None,
+                Self::Unlisted if *network == NetworkName::DEFAULT => undialable(addr, listen),
                 Self::Listed(on) if on.iter().any(|on| on.name == *network) => {
-                    undialable(addr, listen)
+                    undialable(addr, listen).or_else(|| of_one_machine(addr))
                 }
                 Self::Unlisted | Self::Listed(_) => Some("is on none of the networks of the node"),
             };
@@ -126,17 +126,24 @@ impl Networks {
 
 fn undialable(seed: &SocketAddr, listen: SocketAddr) -> Option<&'static str> {
     let ip = seed.ip();
+    let many_or_none = match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast(),
+    };
     if seed.port() == 0 {
         Some("has no port")
-    } else if ip.is_unspecified() || ip.is_multicast() {
+    } else if many_or_none {
         Some("is no address of a node")
-    } else if matches!(seed, SocketAddr::V6(v6) if v6.scope_id() != 0) {
-        Some("names an interface by its number, which differs from machine to machine")
     } else if ip.is_ipv6() && listen.is_ipv4() {
         Some("is an IPv6 address, and the node listens on IPv4 alone")
     } else {
         None
     }
+}
+
+fn of_one_machine(seed: &SocketAddr) -> Option<&'static str> {
+    matches!(seed, SocketAddr::V6(v6) if v6.scope_id() != 0)
+        .then_some("names an interface by its number, which differs from machine to machine")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

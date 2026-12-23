@@ -11,7 +11,7 @@ pub use message::{ChannelId, Event, RequestId, ResponseToken};
 pub use messaging::{
     AttachmentId, CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin,
     LinkSample, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
-    RuntimeError, Status,
+    RuntimeError, StatedNetwork, Status,
 };
 pub use network::{Cost, MAX_NETWORK_NAME_LEN, NetworkName, NetworkNameError};
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};

@@ -336,8 +336,8 @@ fn settled_mesh_does_not_reoriginate_between_refreshes() -> Result<(), String> {
     Ok(())
 }
 
-/// Of two links of one preference from node 0, the one its route to `dst` goes over,
-/// the one of the two that became two-way first, and the other.
+/// Of the links `first` and `second` of node 0, the one its route to `dst` goes over, and
+/// the other.
 fn carrying_and_other(
     sim: &Sim,
     seed: u64,
