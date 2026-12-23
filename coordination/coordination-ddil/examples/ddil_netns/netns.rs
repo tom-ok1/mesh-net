@@ -101,7 +101,7 @@ impl Invocation {
         }
     }
 
-    fn ip(args: &[&str]) -> Self {
+    pub(crate) fn ip(args: &[&str]) -> Self {
         Self::new("ip", args)
     }
 
@@ -132,6 +132,10 @@ impl Names {
 
     pub(crate) fn namespace(&self, node: usize) -> String {
         format!("{}-n{node}", self.tag)
+    }
+
+    pub(crate) fn switch(&self) -> String {
+        format!("{}-sw", self.tag)
     }
 
     pub(crate) fn probe(&self) -> String {
@@ -196,15 +200,13 @@ pub(crate) fn neighbour(names: &Names, at: usize, peer: usize) -> Invocation {
     ])
 }
 
-pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Vec<Invocation> {
-    let mut calls = Vec::new();
-    for node in 0..nodes {
-        let ns = names.namespace(node);
-        calls.push(Invocation::ip(&["netns", "add", &ns]));
-        calls.push(Invocation::ip(&[
+pub(crate) fn host(ns: &str) -> [Invocation; 3] {
+    [
+        Invocation::ip(&["netns", "add", ns]),
+        Invocation::ip(&[
             "netns",
             "exec",
-            &ns,
+            ns,
             "sysctl",
             "-qw",
             "net.ipv6.conf.all.disable_ipv6=0",
@@ -212,8 +214,15 @@ pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Ve
             "net.ipv6.conf.all.accept_dad=0",
             "net.ipv6.conf.default.accept_dad=0",
             "net.ipv6.conf.default.addr_gen_mode=0",
-        ]));
-        calls.push(Invocation::ip(&["-n", &ns, "link", "set", "lo", "up"]));
+        ]),
+        Invocation::ip(&["-n", ns, "link", "set", "lo", "up"]),
+    ]
+}
+
+pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Vec<Invocation> {
+    let mut calls = Vec::new();
+    for node in 0..nodes {
+        calls.extend(host(&names.namespace(node)));
     }
     for &(a, b) in links {
         let (ns_a, ns_b) = (names.namespace(a), names.namespace(b));
@@ -314,10 +323,24 @@ pub(crate) fn shape(
     shape: &Shape,
     stalled: bool,
 ) -> Option<Invocation> {
+    shape_of(
+        &names.namespace(from),
+        &Names::interface(to),
+        shape,
+        stalled,
+    )
+}
+
+pub(crate) fn shape_of(
+    ns: &str,
+    interface: &str,
+    shape: &Shape,
+    stalled: bool,
+) -> Option<Invocation> {
     let options = netem(shape, stalled)?;
     Some(
-        Invocation::new("tc", &["-n", &names.namespace(from), "qdisc", "replace"])
-            .with(["dev".to_owned(), Names::interface(to)])
+        Invocation::new("tc", &["-n", ns, "qdisc", "replace"])
+            .with(["dev".to_owned(), interface.to_owned()])
             .with(["root".to_owned(), "netem".to_owned()])
             .with(options),
     )
@@ -403,6 +426,13 @@ pub(crate) fn probe(names: &Names, needs: Needs) -> Vec<(Invocation, &'static st
         ));
     }
     steps
+}
+
+pub(crate) fn probe_bridge(names: &Names) -> (Invocation, &'static str) {
+    (
+        Invocation::ip(&["-n", &names.probe(), "link", "add", "br0", "type", "bridge"]),
+        "cannot make a bridge: the kernel lacks the `bridge` module (`sudo modprobe bridge`)",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
