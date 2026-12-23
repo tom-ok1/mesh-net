@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use coordination_node::{
     Discovery, MemberRecord, MeshId, PeeringConfig, Preference, ProtocolConfig, QuicConfig,
-    RuntimeConfig,
+    RuntimeConfig, Topology,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
@@ -56,6 +56,7 @@ struct AdminSection {
 #[serde(deny_unknown_fields, default)]
 struct DiscoverySection {
     enabled: Option<bool>,
+    topology: Option<FileTopology>,
     max_neighbors: Option<usize>,
     announce_interval_ms: Option<u64>,
     startup_announces: Option<u8>,
@@ -81,6 +82,7 @@ struct ProtocolSection {
     default_ttl: Option<u8>,
     link_message_bytes: Option<usize>,
     link_publish_bytes: Option<usize>,
+    fast_contacts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -103,6 +105,13 @@ struct LogSection {
 struct MetricsSection {
     #[serde(deserialize_with = "metrics_listen")]
     listen: Option<MetricsListen>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FileTopology {
+    Fixed,
+    Adaptive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -238,9 +247,15 @@ impl File {
             backoff_max_ms,
             probe_max_ms,
             select_hold_ms,
+            topology,
             max_neighbors,
             stable_link_ms,
         } = &mut neighbours;
+        let chosen = discovery.topology.map(|name| match name {
+            FileTopology::Fixed => Topology::Fixed,
+            FileTopology::Adaptive => Topology::Adaptive,
+        });
+        set(topology, chosen);
         set(max_neighbors, discovery.max_neighbors);
         set(announce_interval_ms, discovery.announce_interval_ms);
         set(startup_announces, discovery.startup_announces);
@@ -267,6 +282,7 @@ impl File {
             default_ttl,
             link_message_bytes,
             link_publish_bytes,
+            fast_contacts,
         } = &mut config;
         let protocol = &self.protocol;
         set(hello_interval_ms, protocol.hello_interval_ms);
@@ -278,6 +294,7 @@ impl File {
         set(default_ttl, protocol.default_ttl);
         set(link_message_bytes, protocol.link_message_bytes);
         set(link_publish_bytes, protocol.link_publish_bytes);
+        set(fast_contacts, protocol.fast_contacts);
         config
     }
 
@@ -458,6 +475,35 @@ mod tests {
 
     fn issuer_key() -> [u8; 32] {
         bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
+    }
+
+    #[test]
+    fn the_topology_is_fixed_unless_the_file_says_adaptive() {
+        let chosen = |line: &str| {
+            resolved(Layer::default(), &format!("{NODE}[discovery]\n{line}\n"))
+                .map(|run| run.neighbours.topology)
+        };
+        assert_eq!(chosen("").unwrap(), Topology::Fixed);
+        assert_eq!(chosen("topology = 'fixed'").unwrap(), Topology::Fixed);
+        assert_eq!(chosen("topology = 'adaptive'").unwrap(), Topology::Adaptive);
+        assert!(File::parse("[discovery]\ntopology = 'mesh'").is_err());
+    }
+
+    #[test]
+    fn fast_contacts_are_off_until_asked_for() {
+        let asked = format!("{NODE}[protocol]\nfast_contacts = true\n");
+        assert!(
+            !resolved(Layer::default(), NODE)
+                .unwrap()
+                .protocol
+                .fast_contacts
+        );
+        assert!(
+            resolved(Layer::default(), &asked)
+                .unwrap()
+                .protocol
+                .fast_contacts
+        );
     }
 
     #[test]

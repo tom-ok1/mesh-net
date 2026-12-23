@@ -21,6 +21,7 @@ const FAST: Config = Config {
     default_ttl: 32,
     link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
     link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 const SETTLE_MS: u64 = 3_000;
 const OUTLIVE_LSAS_MS: u64 = 8_000;
@@ -759,16 +760,15 @@ fn messages_across_parallel_links_are_handed_over_once() -> Result<(), String> {
             1,
             "seed {seed}"
         );
-        let tokens: Vec<_> = sim
-            .events(2)
-            .iter()
-            .filter_map(|(_, e)| match e {
-                Event::Request { token, .. } => Some(*token),
+        let tokens: Vec<_> = std::iter::from_fn(|| sim.poll_event(2))
+            .filter_map(|e| match e {
+                Event::Request { token, .. } => Some(token),
                 _ => None,
             })
             .collect();
         assert_eq!(tokens.len(), 1, "seed {seed}");
-        at(seed, sim.respond(2, tokens[0], b"r"))?;
+        let handle = tokens.into_iter().next().ok_or("missing request")?;
+        at(seed, sim.respond(2, handle, b"r"))?;
         at(seed, sim.run_for(200))?;
         let answered = sim
             .events(0)
@@ -1078,8 +1078,8 @@ fn requests_over_the_selected_link_are_answered_while_a_second_link_to_the_peer_
         let start = sim.now();
         let answer = |sim: &mut Sim, until| -> TestResult {
             while let Some(arrival) = sim.next_delivery(until)? {
-                if let Event::Request { token, .. } = &arrival.event {
-                    let _ = sim.respond(arrival.node, *token, b"done");
+                if let Event::Request { token, .. } = arrival.event {
+                    let _ = sim.respond(arrival.node, token, b"done");
                 }
             }
             Ok(())

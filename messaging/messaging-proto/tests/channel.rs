@@ -345,6 +345,10 @@ fn the_4097th_channel_is_refused() -> TestResult {
 fn a_response_carries_a_stamp_only_on_an_open_channel() -> TestResult {
     let (mut h, c) = with_channel()?;
     let other = channel(9);
+    for (id, ch) in [(1, c), (2, other)] {
+        let frame = request_frame(&h, id, stamp(ch, PEER_RUN, 1), b"ask");
+        assert_eq!(events(&h.deliver(1, frame)).len(), 1);
+    }
     h.node.respond(
         h.now,
         ResponseToken::new(h.id(1), RequestId::from_raw(1), Some(c)),

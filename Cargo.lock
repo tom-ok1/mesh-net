@@ -906,6 +906,7 @@ dependencies = [
  "messaging-identity",
  "messaging-proto",
  "messaging-wire",
+ "model",
  "proptest",
 ]
 

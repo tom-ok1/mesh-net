@@ -46,7 +46,12 @@ fn notification_len() -> TestResult<u64> {
 /// The bytes a Hello takes on the link.
 fn hello_len() -> TestResult<u64> {
     Ok(u64::try_from(
-        Frame::Hello(Hello { heard: true }).encode().len(),
+        Frame::Hello(Hello {
+            heard: true,
+            release: false,
+        })
+        .encode()
+        .len(),
     )?)
 }
 

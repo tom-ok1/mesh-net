@@ -153,6 +153,10 @@ pub(super) struct Known {
 }
 
 impl Known {
+    pub(super) fn contains(&self, peer: NodeId) -> bool {
+        self.by_peer.contains_key(&peer)
+    }
+
     pub(super) fn peers(&self) -> impl Iterator<Item = &NodeId> {
         self.by_peer.keys()
     }

@@ -27,6 +27,7 @@ const FAST: Config = Config {
     default_ttl: 32,
     link_message_bytes: messaging_proto::LINK_MESSAGE_BYTES,
     link_publish_bytes: messaging_proto::LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 const STEP_MS: u64 = 10;
@@ -133,7 +134,8 @@ impl Net {
             while self.node(i)?.poll_output().is_some() {
                 any = true;
             }
-            while let Some(event) = self.node(i)?.poll_event() {
+            let now = self.now;
+            while let Some(event) = self.node(i)?.poll_event(now) {
                 any = true;
                 if let Event::Published {
                     origin,

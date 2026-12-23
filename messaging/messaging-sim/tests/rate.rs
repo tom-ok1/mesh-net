@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use messaging_sim::{Config, Counters, Diagnostic, Event, MessageError, RequestId, Sim, Time};
+use messaging_sim::{Config, Counters, Diagnostic, Event, RequestId, Sim, Time};
 use messaging_wire::{NodeId, Payload, Publish, PublishBody, Signature, Topic};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -58,10 +58,10 @@ fn publish_ms() -> TestResult<u64> {
 /// Runs until `until`, node 2 answering every request it is handed at once.
 fn answer_until(sim: &mut Sim, until: Time) -> TestResult {
     while let Some(arrival) = sim.next_delivery(until)? {
-        if let Event::Request { token, .. } = &arrival.event {
-            match sim.respond(arrival.node, *token, b"done") {
+        if let Event::Request { token, .. } = arrival.event {
+            match sim.respond(arrival.node, token, b"done") {
                 Ok(()) => {}
-                Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+                Err(e) if e.downcast_ref::<messaging_proto::ReplyError>().is_some() => {}
                 Err(e) => return Err(e),
             }
         }

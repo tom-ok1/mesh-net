@@ -44,6 +44,7 @@ const QUIET_NODE: Config = Config {
     default_ttl: 64,
     link_message_bytes: LINK_MESSAGE_BYTES,
     link_publish_bytes: LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 /// The first time the node side of a [`PeeringSide`] wakes at.
@@ -149,7 +150,10 @@ impl PeeringSide {
     /// The peer hears this node on `link`, which makes the link two-way.
     fn link_adjacent(&mut self, now: Time, link: LinkId) {
         if let Some(given) = self.given.get(&link).copied() {
-            let hello = Frame::Hello(Hello { heard: true });
+            let hello = Frame::Hello(Hello {
+                heard: true,
+                release: false,
+            });
             self.core.receive(now, given, &hello.encode());
         }
     }
@@ -227,6 +231,7 @@ const CONFIG: PeeringConfig = PeeringConfig {
     backoff_max_ms: 4_000,
     probe_max_ms: 2_000,
     select_hold_ms: 0,
+    topology: messaging_proto::Topology::Fixed,
     max_neighbors: 10,
     stable_link_ms: 10_000,
 };

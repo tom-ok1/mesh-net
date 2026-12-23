@@ -12,6 +12,7 @@ messaging-identity.workspace = true
 messaging-wire.workspace = true
 
 [dev-dependencies]
+model.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use messaging_proto::MAX_OPEN_CHANNELS;
 use messaging_wire::{MAX_FRAME_LEN, NodeId};
-use model::{ChannelId, Event, RequestError, RequestId};
+use model::{ChannelId, IncomingEvent as Event, RequestError, RequestId};
 
 use crate::mesh::{Mesh, mesh, mesh_of};
 use crate::net::{QUIET_PROTO, TestResult, WAIT_MS};
@@ -205,3 +205,6 @@ async fn status_reports_pending_requests_open_channels_and_counters() -> TestRes
     node.open_channel(b, CHANNEL).unwrap();
     Ok(())
 }
+
+#[path = "messages/responses.rs"]
+mod responses;

@@ -7,7 +7,7 @@ use model::{
 fn a_published_event_names_the_node_that_published_it() -> Result<(), CapacityError> {
     let peer = NodeId::from_raw(2);
     let topic = Topic::new(b"drone-a".to_vec())?;
-    let published = Event::Published {
+    let published: Event = Event::Published {
         origin: peer,
         topic,
         payload: b"hi".to_vec(),
@@ -52,7 +52,7 @@ fn response_token_returns_the_sender_request_and_channel_it_was_built_with() {
 #[test]
 fn a_notification_event_names_its_claimed_sender() {
     let a = NodeId::from_raw(1);
-    let event = Event::Notification {
+    let event: Event = Event::Notification {
         claimed: a,
         channel: None,
         payload: b"hi".to_vec(),

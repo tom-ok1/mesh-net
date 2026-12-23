@@ -440,6 +440,7 @@ pub const MESH_PROTO: Config = Config {
     default_ttl: 16,
     link_message_bytes: LINK_MESSAGE_BYTES,
     link_publish_bytes: LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 pub const QUIET_PROTO: Config = Config {
@@ -452,6 +453,7 @@ pub const QUIET_PROTO: Config = Config {
     default_ttl: 16,
     link_message_bytes: LINK_MESSAGE_BYTES,
     link_publish_bytes: LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 pub const FAST_PEERING: PeeringConfig = PeeringConfig {
@@ -463,6 +465,7 @@ pub const FAST_PEERING: PeeringConfig = PeeringConfig {
     backoff_max_ms: 1_000,
     probe_max_ms: 400,
     select_hold_ms: 200,
+    topology: messaging_proto::Topology::Fixed,
     max_neighbors: 10,
     stable_link_ms: 1_000,
 };
