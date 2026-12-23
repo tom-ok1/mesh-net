@@ -200,6 +200,8 @@ struct Node {
     /// When the run began.
     run_at: Time,
     linked: BTreeMap<LinkId, (usize, AttachmentId)>,
+    /// The attachment of the peer that each link named first in this run.
+    named: BTreeMap<u64, AttachmentId>,
     reported: BTreeSet<NodeId>,
     /// What this run was handed over.
     got: BTreeSet<u64>,
@@ -431,6 +433,7 @@ impl World {
                 statics: Vec::new(),
                 reached: BTreeMap::new(),
                 run_at: Time::ZERO,
+                named: BTreeMap::new(),
                 attached: BTreeSet::new(),
                 run: 1,
                 linked: BTreeMap::new(),
@@ -1481,6 +1484,24 @@ impl World {
             }
         }
         self.pairs = pairs;
+        self.check_named();
+    }
+
+    /// The far end of a link is the attachment its first Hello named, whatever a later one says.
+    fn check_named(&mut self) {
+        let mut renamed = Vec::new();
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            for link in node.core.links(self.now) {
+                if let Some(there) = link.peer_attachment
+                    && *node.named.entry(link.link).or_insert(there) != there
+                {
+                    renamed.push((i, link.link));
+                }
+            }
+        }
+        for (i, link) in renamed {
+            self.broke(i, &format!("lets link {link} name another end"));
+        }
     }
 
     fn open_end(&mut self) -> Option<(usize, usize)> {
@@ -1724,6 +1745,7 @@ impl World {
         let node = self.nodes.get_mut(i)?;
         node.run += 1_000;
         node.run_at = now;
+        node.named.clear();
         let run = Run::from_raw(node.run);
         node.core.restart(now, now.as_millis() + 10, run);
         node.reported.clear();
@@ -1748,6 +1770,7 @@ impl World {
         let node = self.nodes.get_mut(i)?;
         node.run += 1_000;
         node.run_at = now;
+        node.named.clear();
         let members = node.core.membership().clone();
         let config = CoreConfig {
             key: NodeKey::new([node.seed; 32], &members).ok()?,

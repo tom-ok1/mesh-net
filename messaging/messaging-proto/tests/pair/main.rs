@@ -119,8 +119,9 @@ fn dials_at_once_of_one_node_that_the_ends_meet_in_another_order_leave_the_same_
 
 /// The two share two segments, whose latency goes up and down, and each adds what it likes to
 /// the cost of its attachments. So the ends give a link costs of their own, and one sends on
-/// another link than the other until each knows what the other states. The link on each segment
-/// stays, and no message is lost or comes twice as they switch.
+/// another link than the other until each knows what the other states. On a slow path messages
+/// wait as an end switches. The link on each segment stays, and no message is lost or comes
+/// twice.
 #[test]
 fn ends_that_measure_other_costs_and_switch_at_other_moments_lose_and_double_nothing() -> TestResult
 {
@@ -142,7 +143,7 @@ fn ends_that_measure_other_costs_and_switch_at_other_moments_lose_and_double_not
             ],
             fast_contacts: pick(&mut rng, [true, false])?,
             starts_first: pick(&mut rng, [0, 1])?,
-            ..PLAIN
+            bits_per_s: pick(&mut rng, [None, Some(16_000)])?,
         };
         let mut pair = Pair::new(play, salt)?;
         pair.play()?;
