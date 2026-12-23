@@ -97,10 +97,10 @@ fn the_value_is_the_smallest_of_the_last_30_s() {
 
 #[test]
 fn a_round_trip_of_many_hellos_is_measured() {
-    for (every, rtt) in [(100, 4_000), (100, 20_000), (1_000, 50_000)] {
+    for (every, rtt) in [(50, 55_000), (100, 4_000), (100, 20_000), (1_000, 50_000)] {
         let mut link = RoundTrip::default();
         assert_eq!(measures(&mut link, 0, 4), 10);
-        for now in (every..100_000).step_by(100).filter(|now| now % every == 0) {
+        for now in (every..150_000).step_by(50).filter(|now| now % every == 0) {
             link.send(at(now));
             if let Some(sent) = now.checked_sub(rtt).filter(|sent| *sent >= every) {
                 let sent = stamp(at(sent));

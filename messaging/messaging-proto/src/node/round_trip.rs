@@ -11,7 +11,7 @@ mod tests;
 const WINDOW_MS: u64 = 30_000;
 const KEPT: usize = 64;
 const ECHOED_FOR_MS: u64 = 60_000;
-const MOST_ECHOED: usize = 1_024;
+const MOST_ECHOED: usize = 1_200;
 const FIRST_EDGE_MS: u64 = 8;
 const LAST_STEP: u8 = 8;
 
