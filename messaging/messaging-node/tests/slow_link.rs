@@ -21,7 +21,7 @@ use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{
     ChannelId, Event, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshConfig, Messaging, NodeId, Pattern,
-    RuntimeError, StartError, Started, start_with_static,
+    Raw, RuntimeError, StartError, Started, no_beacon,
 };
 use model_testkit::running::{Running, Source};
 
@@ -68,7 +68,8 @@ fn start(air: &Air, me: usize) -> Result<Box<dyn Messaging>, StartError> {
     air.set_shape(1, 0, limited_9k6());
     let (transport, _) = air.radio(me);
     let dial = me.checked_sub(1).into_iter().collect();
-    let started: Started = start_with_static(&config(me, &[0, 1]), dial, transport)?;
+    let started: Started<()> =
+        messaging_node::start(&config(me, &[0, 1]), Raw(transport), dial, no_beacon)?;
     Ok(started.node)
 }
 

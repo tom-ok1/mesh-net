@@ -129,9 +129,10 @@ names both. `check-config` refuses a list that cannot work on any machine: a nam
 pattern or an address twice, or a range, a cost or a seed that is none. With no
 `[[network]]`, every interface but loopback is on one network, `default`.
 
-A Rust application gives the same list as `QuicConfig::networks`, and may discover a
-network its own way: `Discovery::custom` takes a function that makes a `LinkBeacon` for
-each interface on that network.
+A Rust application gives the same list as `QuicConfig::networks`, and passes `start` the
+seeds and how each network is discovered. It may discover a network its own way:
+`Discovery::custom` takes a function that makes a `LinkBeacon` for each interface on that
+network.
 
 ### Sockets, logs and metrics
 

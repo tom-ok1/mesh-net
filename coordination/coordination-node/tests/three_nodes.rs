@@ -3,7 +3,7 @@
 //! agent follows it to DONE, ok, which A sees. Once A's subscription is dropped, A
 //! forgets the entity before its next call and can no longer create a task for it.
 //!
-//! The nodes run on messaging-node's `start_with_static` over messaging-link-memory, with
+//! The nodes run on messaging-node's `start` and `Raw` over messaging-link-memory, with
 //! `start_on`, under paused tokio time, so no socket is bound and waiting costs no
 //! wall time. Only the test through `start` runs over QUIC on
 //! loopback: two nodes started from a `MeshConfig` and a `QuicConfig` alone exchange an entity.
@@ -13,13 +13,13 @@ mod members;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event, NewEntity,
-    Outcome, Pattern, ProtocolConfig, QuicConfig, Seen, StartedOn, Subscription, TaskKind,
-    TaskState, TaskType, accepts, decode_body, encode_body,
+    CoordinationHandle, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event,
+    NewEntity, Outcome, Pattern, ProtocolConfig, QuicConfig, Seen, StartedOn, Subscription,
+    TaskKind, TaskState, TaskType, accepts, decode_body, encode_body,
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{MeshConfig, start_with_static};
+use messaging_node::{MeshConfig, Raw, no_beacon};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -85,7 +85,9 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
+    let node = coordination_node::start_on(
+        messaging_node::start(config, Raw(transport), dial, no_beacon)?.node,
+    )?;
     Ok((node, station))
 }
 
@@ -383,7 +385,12 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
 async fn the_runner_stops_with_the_last_handle() -> TestResult {
     let air = Air::new();
     let (transport, _) = air.radio(63);
-    let mesh = start_with_static(&config([63; 32], &[]), Vec::new(), transport)?;
+    let mesh = messaging_node::start(
+        &config([63; 32], &[]),
+        Raw(transport),
+        Vec::new(),
+        no_beacon,
+    )?;
     let node = coordination_node::start_on(mesh.node)?;
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
@@ -394,16 +401,18 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
 async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult {
     let (sa, sb) = ([65; 32], [66; 32]);
     let records = members::records(&[sa, sb]);
-    let quic = |seeds| {
-        Ok::<_, Box<dyn std::error::Error>>(QuicConfig::dialing("127.0.0.1:0".parse()?, seeds))
-    };
+    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
     let b = coordination_node::start(
         &MeshConfig::new(sb, members::MESH, members::issuer(), records.clone()),
-        quic(Vec::new())?,
+        quic.clone(),
+        Vec::new(),
+        Discovery::None,
     )?;
     let a = coordination_node::start(
         &MeshConfig::new(sa, members::MESH, members::issuer(), records),
-        quic(vec![b.local_addr])?,
+        quic,
+        vec![b.local_addr.into()],
+        Discovery::None,
     )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
 
@@ -440,14 +449,14 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         members::issuer(),
         members::records(&[[67; 32]]),
     );
-    let quic = QuicConfig::dialing("127.0.0.1:0".parse()?, Vec::new());
+    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
     config.protocol.lsa_refresh_ms = 200_000;
     let reason = "invalid config: lsa_refresh_ms must be shorter than lsa_lifetime_ms";
     assert_eq!(
         config.protocol.validate().map_err(|e| e.to_string()),
         Err(reason.to_owned())
     );
-    let refused = coordination_node::start(&config, quic.clone())
+    let refused = coordination_node::start(&config, quic.clone(), Vec::new(), Discovery::None)
         .err()
         .ok_or("started")?;
     assert!(refused.to_string().ends_with(reason), "{refused}");
@@ -482,7 +491,7 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
     config.neighbours.probe_max_ms = 500;
     config.protocol.validate()?;
     config.neighbours.validate()?;
-    let started = coordination_node::start(&config, quic)?;
+    let started = coordination_node::start(&config, quic, Vec::new(), Discovery::None)?;
     assert_eq!(started.node_id, node_id([67; 32]));
     Ok(())
 }

@@ -6,7 +6,7 @@ mod interfaces;
 mod networks;
 mod pieces;
 
-pub use attachments::Attachments;
+pub use attachments::{Attachments, Listening};
 pub use beacon::{DEFAULT_PORT, GROUP, LinkLocalBeacon, decode_addr, encode_addr};
 pub use endpoints::{Host, Over, QuicAddr, ThisHost, addresses};
 pub use interfaces::{
@@ -158,22 +158,17 @@ impl QuinnTransport {
         Self::one_endpoint(addr, links, Box::new(ThisHost)).map(Self::over)
     }
 
-    pub fn attached(
+    pub fn listening(
         listen: SocketAddr,
         seed: [u8; 32],
         members: &Membership,
         config: &QuinnConfig,
         coverage: Coverage,
         host: impl Host,
-    ) -> Result<(Self, Attachments), SetupError> {
+    ) -> Result<(Self, Listening), SetupError> {
         let links = Links::new(seed, members, config)?;
         let endpoints = match &coverage {
-            Coverage::AnyInterface(discovery) => {
-                if let Discovery::LinkLocal { port } = discovery {
-                    beacon::needs_ipv6(*port)?;
-                }
-                Self::one_endpoint(listen, links, Box::new(host))?
-            }
+            Coverage::AnyInterface => Self::one_endpoint(listen, links, Box::new(host))?,
             Coverage::Networks(networks) => {
                 validate_networks(networks, listen).map_err(SetupError::new)?;
                 Arc::new(Endpoints::for_each_attachment(
@@ -183,8 +178,8 @@ impl QuinnTransport {
                 ))
             }
         };
-        let attachments = Attachments::new(Arc::clone(&endpoints), coverage)?;
-        Ok((Self::over(endpoints), attachments))
+        let listening = Listening::new(&endpoints, coverage);
+        Ok((Self::over(endpoints), listening))
     }
 
     fn one_endpoint(

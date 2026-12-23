@@ -22,7 +22,7 @@ fn a_new_network_covers_no_interface_and_is_discovered_by_multicast_to_the_defau
     let network = Network::new(NetworkName::DEFAULT);
     assert!(network.interfaces.is_empty() && network.addresses.is_empty());
     assert_eq!(
-        network.discovery,
+        Discovery::default(),
         Discovery::LinkLocal { port: DEFAULT_PORT }
     );
 }

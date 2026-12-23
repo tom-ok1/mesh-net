@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -20,7 +20,6 @@ pub struct Network {
     pub name: NetworkName,
     pub interfaces: Vec<InterfacePattern>,
     pub addresses: Vec<AddressRange>,
-    pub discovery: Discovery,
 }
 
 impl Network {
@@ -30,15 +29,28 @@ impl Network {
             name,
             interfaces: Vec::new(),
             addresses: Vec::new(),
-            discovery: Discovery::LINK_LOCAL,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Coverage {
-    AnyInterface(Discovery),
+    AnyInterface,
     Networks(Vec<Network>),
+}
+
+impl Coverage {
+    pub(crate) fn discovered(
+        &self,
+        by: impl Fn(NetworkName) -> Discovery,
+    ) -> BTreeMap<NetworkName, Discovery> {
+        match self {
+            Self::AnyInterface => {
+                BTreeMap::from([(NetworkName::DEFAULT, by(NetworkName::DEFAULT))])
+            }
+            Self::Networks(networks) => networks.iter().map(|on| (on.name, by(on.name))).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +58,12 @@ pub enum Discovery {
     None,
     LinkLocal { port: u16 },
     Custom(MakeBeacon),
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self::LINK_LOCAL
+    }
 }
 
 impl Discovery {

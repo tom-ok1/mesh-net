@@ -17,11 +17,12 @@ pub use coordination_proto::{
     TaskView, UpdateError, accepts, decode_body, encode_body,
 };
 use coordination_proto::{Engine, Output, ServerId};
+use messaging_node::discovered;
 pub use messaging_node::{
     AddressRange, Attached, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError,
     InterfacePattern, Issuer, ListedNetwork, MemberRecord, MeshConfig, MeshId, Networks,
     NetworksError, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
-    StartError as MessagingStartError, Topology, public_key,
+    Seed, StartError as MessagingStartError, Topology, public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{
@@ -148,8 +149,43 @@ impl Runner {
     }
 }
 
-pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
-    let (started, local_addr) = messaging_node::start(mesh, quic).map_err(StartError::Messaging)?;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discoveries {
+    elsewhere: Discovery,
+    on: BTreeMap<NetworkName, Discovery>,
+}
+
+impl From<Discovery> for Discoveries {
+    fn from(everywhere: Discovery) -> Self {
+        Self {
+            elsewhere: everywhere,
+            on: BTreeMap::new(),
+        }
+    }
+}
+
+impl Discoveries {
+    #[must_use]
+    pub fn with(mut self, network: NetworkName, discovery: Discovery) -> Self {
+        self.on.insert(network, discovery);
+        self
+    }
+
+    #[must_use]
+    pub fn of(&self, network: NetworkName) -> &Discovery {
+        self.on.get(&network).unwrap_or(&self.elsewhere)
+    }
+}
+
+pub fn start(
+    mesh: &MeshConfig,
+    quic: QuicConfig,
+    dial: Vec<Seed>,
+    discovery: impl Into<Discoveries>,
+) -> Result<Started, StartError> {
+    let discovery = discovery.into();
+    let beacon = discovered(|network| discovery.of(network).clone());
+    let started = messaging_node::start(mesh, quic, dial, beacon).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
@@ -157,7 +193,7 @@ pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError>
     } = start_on(started.node)?;
     Ok(Started {
         node_id,
-        local_addr,
+        local_addr: started.bound.local_addr,
         handle,
         notices: started.notices,
         runner,

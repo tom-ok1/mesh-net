@@ -30,18 +30,18 @@ fn node(seed: u8, networks: &[(&str, &str)]) -> TestResult<(QuinnTransport, Atta
         .map(|&(name, interface)| {
             let mut network = Network::new(NetworkName::new(name)?);
             network.interfaces = vec![interface.parse()?];
-            network.discovery = Discovery::None;
             Ok(network)
         })
         .collect::<TestResult<_>>()?;
-    Ok(QuinnTransport::attached(
+    let (transport, listening) = QuinnTransport::listening(
         "[::]:0".parse()?,
         [seed; 32],
         &messaging_testkit::members(&[1, 2])?,
         &QuinnConfig::default(),
         Coverage::Networks(networks),
         ThisHost,
-    )?)
+    )?;
+    Ok((transport, listening.discovered(|_| Discovery::None)?))
 }
 
 fn loopback() -> TestResult<String> {

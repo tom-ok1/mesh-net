@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use coordination_node::{
-    Discovery, MemberRecord, MeshId, NetworkName, Networks, PeeringConfig, ProtocolConfig,
-    QuicConfig, RuntimeConfig, public_key,
+    Discoveries, Discovery, MemberRecord, MeshId, NetworkName, Networks, PeeringConfig,
+    ProtocolConfig, QuicConfig, RuntimeConfig, Seed, public_key,
 };
 
 use crate::{Failure, Group, keys, members};
@@ -26,31 +26,6 @@ pub struct Layer {
     pub log_filter: Option<LogFilter>,
     pub log_format: Option<LogFormat>,
     pub metrics: Option<MetricsListen>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Seed {
-    pub network: NetworkName,
-    pub addr: SocketAddr,
-}
-
-impl FromStr for Seed {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (network, addr) = match text.split_once('=') {
-            Some((name, addr)) => (
-                NetworkName::new(name)
-                    .map_err(|e| format!("{name:?} cannot name a network: {e}"))?,
-                addr,
-            ),
-            None => (NetworkName::DEFAULT, text),
-        };
-        let addr = addr
-            .parse()
-            .map_err(|e| format!("{addr:?} is not a socket address: {e}"))?;
-        Ok(Self { network, addr })
-    }
 }
 
 impl Layer {
@@ -112,6 +87,8 @@ pub struct Run {
     pub log_format: LogFormat,
     pub metrics: Option<SocketAddr>,
     pub quic: QuicConfig,
+    pub dial: Vec<Seed>,
+    pub discovery: Discoveries,
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
     pub runtime: RuntimeConfig,
@@ -192,7 +169,7 @@ impl Run {
     #[must_use]
     pub fn networks(&self) -> String {
         match &self.quic.networks {
-            Networks::Unlisted { .. } => NetworkName::DEFAULT.to_string(),
+            Networks::Unlisted => NetworkName::DEFAULT.to_string(),
             Networks::Listed(listed) => {
                 let names: Vec<String> = listed.iter().map(|on| on.name.to_string()).collect();
                 names.join(", ")
@@ -202,9 +179,10 @@ impl Run {
 
     #[must_use]
     pub fn discovers(&self) -> bool {
+        let is_discovered = |network| *self.discovery.of(network) != Discovery::None;
         match &self.quic.networks {
-            Networks::Unlisted { discovery, .. } => *discovery != Discovery::None,
-            Networks::Listed(listed) => listed.iter().any(|on| on.discovery != Discovery::None),
+            Networks::Unlisted => is_discovered(NetworkName::DEFAULT),
+            Networks::Listed(listed) => listed.iter().any(|on| is_discovered(on.name)),
         }
     }
 
@@ -260,7 +238,6 @@ mod tests {
     }
 
     fn run(dir: &std::path::Path, mesh: MeshId, issuer: &Issuer) -> Run {
-        let quic = QuicConfig::dialing("127.0.0.1:0".parse().unwrap(), Vec::new());
         Run {
             seed_file: dir.join("seed"),
             socket: SocketConfig {
@@ -281,7 +258,9 @@ mod tests {
             },
             log_format: LogFormat::Text,
             metrics: None,
-            quic,
+            quic: QuicConfig::new("127.0.0.1:0".parse().unwrap()),
+            dial: Vec::new(),
+            discovery: Discovery::None.into(),
             neighbours: PeeringConfig::default(),
             protocol: ProtocolConfig::default(),
             runtime: RuntimeConfig::default(),

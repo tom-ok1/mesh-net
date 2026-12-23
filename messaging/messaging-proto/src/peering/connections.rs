@@ -175,9 +175,15 @@ impl Connections {
         let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
         let links = surroundings.links;
         let mut crowds: BTreeMap<NetworkName, Crowd> = BTreeMap::new();
+        let mut within = BTreeMap::new();
         for peer in known.peers() {
             let crowd = crowds.entry(peer.network).or_default();
-            crowd.known += 1;
+            let is_present = known.has_announced(peer)
+                || within
+                    .entry(peer.network)
+                    .or_insert_with(|| surroundings.reached_within(peer.network))
+                    .contains(&peer.peer);
+            crowd.present += usize::from(is_present);
             let target = DialTarget::Peer(peer);
             let Some(schedule) = self.targets.get(&target) else {
                 continue;
@@ -473,13 +479,12 @@ impl Connections {
         links: &Links,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let mut due: Vec<(Option<Time>, DialTarget)> = self
+        let due: BTreeSet<(Option<Time>, DialTarget)> = self
             .targets
             .iter()
             .filter(|(_, schedule)| schedule.next_attempt <= now)
             .map(|(target, schedule)| (schedule.tried, *target))
             .collect();
-        due.sort_unstable();
         for (_, target) in due {
             if !self.can_dial(target, known, links) {
                 continue;
@@ -600,7 +605,7 @@ impl Connections {
     }
 
     fn leave_first_dial_to_lower(&mut self, now: Time, peer: PeerOn) {
-        if self.me < peer.peer {
+        if self.initiates(peer.peer) {
             return;
         }
         let patience = self

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_util::StreamExt;
 use futures_util::future::AbortHandle;
@@ -11,7 +11,7 @@ use messaging_link::{
 };
 use tokio::sync::{Notify, watch};
 
-use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr};
+use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
 use crate::endpoints::{Endpoints, Over, QuicAddr};
 use crate::interfaces::{Attachment, attach, attach_any};
 use crate::networks::{AnyBeacon, Attached, Coverage, Discovery};
@@ -42,6 +42,7 @@ type Working = Abortable<SelectAll<BoxStream<'static, Done>>>;
 pub struct Attachments {
     endpoints: Arc<Endpoints>,
     coverage: Coverage,
+    discovery: BTreeMap<NetworkName, Discovery>,
     state: Mutex<State>,
     working: tokio::sync::Mutex<SelectAll<Working>>,
     wake: Notify,
@@ -83,15 +84,58 @@ impl fmt::Debug for Attachments {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Attachments")
             .field("coverage", &self.coverage)
+            .field("discovery", &self.discovery)
             .finish_non_exhaustive()
     }
 }
 
+pub struct Listening {
+    endpoints: Weak<Endpoints>,
+    coverage: Coverage,
+}
+
+impl fmt::Debug for Listening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Listening")
+            .field("coverage", &self.coverage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Listening {
+    pub(crate) fn new(endpoints: &Arc<Endpoints>, coverage: Coverage) -> Self {
+        Self {
+            endpoints: Arc::downgrade(endpoints),
+            coverage,
+        }
+    }
+
+    pub fn discovered(
+        &self,
+        by: impl Fn(NetworkName) -> Discovery,
+    ) -> Result<Attachments, SetupError> {
+        let endpoints = self.endpoints.upgrade();
+        let endpoints = endpoints.ok_or_else(|| SetupError::new("the transport is gone"))?;
+        let discovery = self.coverage.discovered(by);
+        if let (Coverage::AnyInterface, Some(Discovery::LinkLocal { port })) =
+            (&self.coverage, discovery.get(&NetworkName::DEFAULT))
+        {
+            needs_ipv6(*port)?;
+        }
+        Attachments::new(endpoints, self.coverage.clone(), discovery)
+    }
+}
+
 impl Attachments {
-    pub(crate) fn new(endpoints: Arc<Endpoints>, coverage: Coverage) -> Result<Self, SetupError> {
+    fn new(
+        endpoints: Arc<Endpoints>,
+        coverage: Coverage,
+        discovery: BTreeMap<NetworkName, Discovery>,
+    ) -> Result<Self, SetupError> {
         let attachments = Self {
             endpoints,
             coverage,
+            discovery,
             state: Mutex::new(State::default()),
             working: tokio::sync::Mutex::new(SelectAll::new()),
             wake: Notify::new(),
@@ -108,13 +152,17 @@ impl Attachments {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn discovery_of(&self, network: NetworkName) -> &Discovery {
+        self.discovery.get(&network).unwrap_or(&Discovery::None)
+    }
+
     fn follow(&self) -> std::io::Result<Problems> {
         let mut problems = Problems::default();
         let present = match &self.coverage {
-            Coverage::AnyInterface(Discovery::LinkLocal { .. }) => {
-                attach_any(&self.endpoints.interfaces()?)
-            }
-            Coverage::AnyInterface(_) => BTreeMap::new(),
+            Coverage::AnyInterface => match self.discovery_of(NetworkName::DEFAULT) {
+                Discovery::LinkLocal { .. } => attach_any(&self.endpoints.interfaces()?),
+                Discovery::None | Discovery::Custom(_) => BTreeMap::new(),
+            },
             Coverage::Networks(networks) => {
                 let matched = attach(networks, &self.endpoints.interfaces()?);
                 problems
@@ -124,7 +172,7 @@ impl Attachments {
             }
         };
         let mut state = self.state();
-        if let Coverage::AnyInterface(discovery) = &self.coverage {
+        if self.coverage == Coverage::AnyInterface {
             let everywhere = Attached {
                 attachment: EVERY_INTERFACE,
                 interface: String::new(),
@@ -134,7 +182,7 @@ impl Attachments {
             state.up(
                 everywhere,
                 (Vec::new(), Vec::new()),
-                discovery,
+                self.discovery_of(NetworkName::DEFAULT),
                 &mut problems,
             );
         }
@@ -175,13 +223,7 @@ impl Attachments {
         addrs: Vec<SocketAddr>,
         problems: &mut Problems,
     ) {
-        let discovery = match &self.coverage {
-            Coverage::AnyInterface(discovery) => discovery,
-            Coverage::Networks(networks) => networks
-                .iter()
-                .find(|network| network.name == on.network)
-                .map_or(&Discovery::None, |network| &network.discovery),
-        };
+        let discovery = self.discovery_of(on.network);
         let is_link_local = |addr: &&SocketAddr| on.link_local.map(IpAddr::V6) == Some(addr.ip());
         let routable = addrs
             .iter()

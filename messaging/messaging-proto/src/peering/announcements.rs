@@ -363,6 +363,10 @@ impl Known {
         found
     }
 
+    pub(super) fn has_announced(&self, peer: PeerOn) -> bool {
+        self.announced.contains_key(&peer)
+    }
+
     pub(super) fn announced_an_address(&self, peer: PeerOn) -> bool {
         self.announced
             .get(&peer)

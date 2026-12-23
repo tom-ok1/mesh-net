@@ -1,5 +1,5 @@
 //! The promises of the port `Messaging`, model-testkit's contract, kept by the node
-//! an embedder starts with `start_with` or `start_with_static` over
+//! an embedder starts with `start` and `Raw`, over
 //! messaging-link-memory's in-memory radio, which the node secures itself, with
 //! tokio's clock paused. A line is three nodes where the ends are out of range of
 //! each other.
@@ -10,7 +10,7 @@ mod common;
 use air::{config, id};
 use common::TestResult;
 use messaging_link_memory::Air;
-use messaging_node::{start_with, start_with_static};
+use messaging_node::{Raw, StartError, no_beacon};
 use model_testkit::contract;
 use model_testkit::running::Running;
 
@@ -22,7 +22,7 @@ fn statically(air: &Air, n: usize) -> TestResult<Running> {
     for me in 0..n {
         let (transport, _) = air.radio(me);
         let dial = me.checked_sub(1).into_iter().collect();
-        let started = start_with_static(&config(me, &all), dial, transport)?;
+        let started = messaging_node::start(&config(me, &all), Raw(transport), dial, no_beacon)?;
         assert_eq!(started.node_id, id(me));
         running.start(started.node);
     }
@@ -58,8 +58,12 @@ async fn a_node_holding_no_record_of_its_peers_key_takes_no_link_from_it() -> Te
     let (transport_0, _) = air.radio(0);
     let (transport_1, _) = air.radio(1);
     let mut pair = Running::default();
-    pair.start(start_with_static(&config(0, &[0]), Vec::new(), transport_0)?.node);
-    pair.start(start_with_static(&config(1, &[0, 1]), vec![0], transport_1)?.node);
+    pair.start(
+        messaging_node::start(&config(0, &[0]), Raw(transport_0), Vec::new(), no_beacon)?.node,
+    );
+    pair.start(
+        messaging_node::start(&config(1, &[0, 1]), Raw(transport_1), vec![0], no_beacon)?.node,
+    );
     contract::a_node_holding_no_record_of_its_peers_key_takes_no_link_from_it(&mut pair).await
 }
 
@@ -95,7 +99,9 @@ async fn a_line_forms_from_beacons_alone() -> TestResult {
     let mut line = Running::default();
     for me in all {
         let (transport, beacon) = air.radio(me);
-        let started = start_with(&config(me, &all), Vec::new(), transport, beacon)?;
+        let started = messaging_node::start(&config(me, &all), Raw(transport), Vec::new(), |()| {
+            Ok::<_, StartError>(beacon)
+        })?;
         assert_eq!(started.node_id, id(me));
         line.start(started.node);
     }

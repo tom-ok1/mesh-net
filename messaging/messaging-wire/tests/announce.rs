@@ -157,6 +157,32 @@ fn too_many_or_too_long_addresses_cannot_be_built() {
 }
 
 #[test]
+fn the_first_usable_addresses_are_kept_in_their_order_and_the_others_counted() {
+    let longest = vec![0; MAX_ADDR_LEN];
+    let too_long = vec![0; MAX_ADDR_LEN + 1];
+    let short = |i: u8| vec![i];
+    let of = |addrs: &[&Vec<u8>]| {
+        let (kept, left_out) = AddrList::first_usable(addrs.iter().copied().cloned());
+        (kept.as_slice().to_vec(), left_out)
+    };
+    assert_eq!(of(&[]), (vec![], 0));
+    assert_eq!(of(&[&too_long]), (vec![], 1));
+    assert_eq!(
+        of(&[&short(2), &too_long, &longest, &short(1)]),
+        (vec![short(2), longest, short(1)], 1)
+    );
+    let many: Vec<Vec<u8>> = (0..11).rev().map(short).collect();
+    let mut offered: Vec<&Vec<u8>> = many.iter().collect();
+    offered.insert(3, &too_long);
+    assert_eq!(of(&offered), (many[..MAX_ANNOUNCE_ADDRS].to_vec(), 4));
+    assert_eq!(
+        of(&offered[4..]),
+        (many[3..].to_vec(), 0),
+        "a list that fits lost an address"
+    );
+}
+
+#[test]
 fn too_many_or_too_long_addresses_are_rejected_on_decode() {
     let mut count = announce(vec![]).unwrap().encode();
     count[2 + 2 + 8] = u8::try_from(MAX_ANNOUNCE_ADDRS + 1).unwrap();

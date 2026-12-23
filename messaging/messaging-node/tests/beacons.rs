@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
     Attached, AttachmentId, BeaconEvent, Discovery, LinkBeacon, LinkError, LinkErrorKind,
-    MeshConfig, Networks, NodeId, QuicConfig, StartError, start,
+    MeshConfig, NodeId, QuicConfig, StartError, discovered, start,
 };
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
@@ -24,29 +24,35 @@ const WAIT_MS: u64 = 10_000;
 /// Who is where, as text a beacon reads again and again.
 type List = Arc<Mutex<Vec<(NodeId, SocketAddr)>>>;
 
+/// The addresses a beacon says of a node the list has at one.
+type Says = fn(SocketAddr) -> Vec<Vec<u8>>;
+
+fn as_listed(addr: SocketAddr) -> Vec<Vec<u8>> {
+    vec![addr.to_string().into_bytes()]
+}
+
+/// Ten addresses: one too long to hold, the listed one, and eight that lead nowhere.
+fn as_ten(addr: SocketAddr) -> Vec<Vec<u8>> {
+    let mut addrs = vec![vec![b'x'; 65], addr.to_string().into_bytes()];
+    addrs.extend((1..=8).map(|spare| format!("spare {spare}").into_bytes()));
+    addrs
+}
+
 #[derive(Debug)]
 struct Lister {
     list: List,
+    says: Says,
     turn: tokio::sync::Mutex<usize>,
 }
 
 impl Lister {
-    fn new(list: &List) -> Self {
+    fn new(list: &List, says: Says) -> Self {
         Self {
             list: Arc::clone(list),
+            says,
             turn: tokio::sync::Mutex::new(0),
         }
     }
-}
-
-/// A node on 127.0.0.1 that `discovery` finds the peers of.
-fn discovered(discovery: Discovery) -> TestResult<QuicConfig> {
-    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    quic.networks = Networks::Unlisted {
-        discovery,
-        seeds: Vec::new(),
-    };
-    Ok(quic)
 }
 
 impl LinkBeacon for Lister {
@@ -79,7 +85,7 @@ impl LinkBeacon for Lister {
                 return Ok(BeaconEvent::PeerFound {
                     attachment: LISTED,
                     peer: *peer,
-                    addrs: vec![addr.to_string().into_bytes()],
+                    addrs: (self.says)(*addr),
                 });
             }
         }
@@ -88,11 +94,16 @@ impl LinkBeacon for Lister {
 
 /// Starts nodes 1 and 2, each with a list that names the other if `told` says so.
 fn listed(told: [bool; 2]) -> TestResult<(Running, NodeId)> {
-    listed_as(told, NodeId::from_raw(2))
+    listed_as(told, NodeId::from_raw(2), as_listed)
 }
 
-/// As `listed`, but the list of node 1 calls the node at the address of 2 `name`.
-fn listed_as([told_a, told_b]: [bool; 2], name: NodeId) -> TestResult<(Running, NodeId)> {
+/// As `listed`, but the list of node 1 calls the node at the address of 2 `name`, and
+/// the beacons say `says` of who is listed.
+fn listed_as(
+    [told_a, told_b]: [bool; 2],
+    name: NodeId,
+    says: Says,
+) -> TestResult<(Running, NodeId)> {
     let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
     let (seed_a, seed_b) = ([21; 32], [22; 32]);
     let members = records(&[
@@ -110,10 +121,11 @@ fn listed_as([told_a, told_b]: [bool; 2], name: NodeId) -> TestResult<(Running, 
         config.neighbours.announce_interval_ms = 1_000;
         config.neighbours.select_hold_ms = 100;
         let own = Arc::clone(own);
-        let quic = discovered(Discovery::custom(move |_: &Attached| {
-            Ok::<_, StartError>(Lister::new(&own))
-        }))?;
-        let (started, addr) = start(&config, quic)?;
+        let lister =
+            Discovery::custom(move |_: &Attached| Ok::<_, StartError>(Lister::new(&own, says)));
+        let quic = QuicConfig::new("127.0.0.1:0".parse()?);
+        let started = start(&config, quic, Vec::new(), discovered(|_| lister.clone()))?;
+        let addr = started.bound.local_addr;
         if other_told {
             other.lock().map_err(|_| "poisoned")?.push((listed, addr));
         }
@@ -146,7 +158,7 @@ async fn nodes_link_over_quic_when_the_beacon_of_either_finds_the_other() -> Tes
 #[tokio::test]
 async fn a_node_listed_under_the_name_of_another_gets_no_link() -> TestResult {
     let (capture, _guard) = Capture::install();
-    let (mut running, _) = listed_as([true, false], NodeId::from_raw(3))?;
+    let (mut running, _) = listed_as([true, false], NodeId::from_raw(3), as_listed)?;
     running.advance(3_000).await?;
     let seen = capture.seen();
     assert!(
@@ -155,6 +167,37 @@ async fn a_node_listed_under_the_name_of_another_gets_no_link() -> TestResult {
         "node 1 never dialed the address"
     );
     assert_eq!(seen.events_saying("link up").count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_peer_found_with_more_addresses_than_a_node_holds_is_linked_and_the_loss_is_said_once()
+-> TestResult {
+    let (capture, _guard) = Capture::install();
+    let (mut running, id_b) = listed_as([true, false], NodeId::from_raw(2), as_ten)?;
+    let linked = running
+        .advance_until(0, WAIT_MS, |s| s.adjacent.contains(&id_b))
+        .await?;
+    running.advance(1_000).await?;
+    let seen = capture.seen();
+    let said: Vec<_> = seen
+        .events_saying("beacon addresses left out")
+        .map(|e| (e.level.as_str(), e.field("peer"), e.field("left_out")))
+        .collect();
+    assert!(linked, "never linked: {said:?}");
+    let peer = id_b.to_string();
+    assert_eq!(said, [("WARN", Some(peer.as_str()), Some("2"))]);
+    Ok(())
+}
+
+/// A node links no stranger, however few the addresses it is found at.
+#[tokio::test]
+async fn the_addresses_left_out_of_a_stranger_are_not_said() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let (mut running, _) = listed_as([true, false], NodeId::from_raw(9), as_ten)?;
+    running.advance(1_000).await?;
+    let seen = capture.seen();
+    assert_eq!(seen.events_saying("beacon addresses left out").count(), 0);
     Ok(())
 }
 
@@ -171,11 +214,13 @@ async fn a_beacon_is_made_once_the_address_quic_listens_on_is_known_and_its_erro
 -> TestResult {
     let (id, seed) = (NodeId::from_raw(1), [21; 32]);
     let config = MeshConfig::new(seed, MESH, issuer(), records(&[(id, seed)]));
-    let quic = discovered(Discovery::custom(|on: &Attached| {
+    let failing = |on: &Attached| {
         let ports: Vec<u16> = on.addrs.iter().map(SocketAddr::port).collect();
         Err::<Lister, _>(format!("no beacon for port {ports:?}"))
-    }))?;
-    let refused: StartError = start(&config, quic)
+    };
+    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    let beacon = discovered(|_| Discovery::custom(failing));
+    let refused: StartError = start(&config, quic, Vec::new(), beacon)
         .err()
         .ok_or("started without its beacon")?;
     let refused = refused.to_string();

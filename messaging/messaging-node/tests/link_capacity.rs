@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
-use messaging_node::{DEFAULT_SEND_WINDOW, MeshConfig, NodeId, QuicConfig};
+use messaging_node::{DEFAULT_SEND_WINDOW, MeshConfig, NodeId, QuicConfig, no_beacon};
 use model_testkit::running::{Running, Source};
 use netem::WIRE_OVERHEAD;
 use tokio::net::UdpSocket;
@@ -398,23 +398,28 @@ async fn play_on(path: Path, send_window: u64) -> TestResult<Seen> {
     let front = UdpSocket::bind("127.0.0.1:0").await?;
     let back = UdpSocket::bind("127.0.0.1:0").await?;
 
-    let mut quic_b = QuicConfig::dialing("127.0.0.1:0".parse()?, Vec::new());
+    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_b.send_window = NonZeroU64::try_from(send_window)?;
-    let (b, b_addr) = messaging_node::start(
+    let b = messaging_node::start(
         &MeshConfig::new(seeds[1], MESH, issuer(), members.clone()),
         quic_b,
+        Vec::new(),
+        no_beacon,
     )?;
-    let mut quic_a = QuicConfig::dialing(
-        "127.0.0.1:0".parse()?,
-        vec![if path.shape.is_some() {
-            front.local_addr()?
-        } else {
-            b_addr
-        }],
-    );
+    let b_addr = b.bound.local_addr;
+    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_a.send_window = NonZeroU64::try_from(send_window)?;
-    let (a, _) =
-        messaging_node::start(&MeshConfig::new(seeds[0], MESH, issuer(), members), quic_a)?;
+    let dial = if path.shape.is_some() {
+        front.local_addr()?
+    } else {
+        b_addr
+    };
+    let a = messaging_node::start(
+        &MeshConfig::new(seeds[0], MESH, issuer(), members),
+        quic_a,
+        vec![dial.into()],
+        no_beacon,
+    )?;
     let mut running = Running::default();
     running.start(a.node);
     running.start(b.node);

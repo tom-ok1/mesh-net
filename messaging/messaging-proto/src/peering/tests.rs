@@ -725,7 +725,7 @@ fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
     };
     let candidates = (2..=CROWD).filter(|peer| *peer != bridge);
     let crowd = Crowd {
-        known: usize::from(CROWD) - 1,
+        present: usize::from(CROWD) - 1,
         candidates: candidates
             .map(|peer| Candidate {
                 peer: id(peer),
@@ -779,7 +779,7 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
             failed: failed == Some(peer),
         });
         let crowd = Crowd {
-            known: 2,
+            present: 2,
             candidates: candidates.into(),
             releasable: Vec::new(),
         };

@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
+use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, Seed, public_key};
 
 use crate::Failure;
 use crate::inspect::{Question, View};
 use crate::members::{parse_members, record};
-use crate::settings::{Layer, LogFilter, LogFormat, Seed};
+use crate::settings::{Layer, LogFilter, LogFormat};
 use crate::text::{bytes32, hex};
 
 pub const USAGE: &str = "\

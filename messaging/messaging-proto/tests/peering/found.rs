@@ -2,19 +2,25 @@
 //! and what the word of a beacon cannot do, replace a signed address or dial without a
 //! backoff.
 
+use std::collections::BTreeSet;
+
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
     dials, drain, elsewhere, id, key, link, on, other_network, peering_side, peering_side_with,
     run, two_seeds_low_first,
 };
 use messaging_proto::{
-    AttachmentId, CandidateSource, DialFailure, DialTarget, LinkKind, NetworkName, PeerOn,
-    PeeringConfig, Time,
+    AttachmentId, CandidateSource, DialFailure, DialTarget, LinkId, LinkKind, NetworkName, PeerOn,
+    PeeringConfig, Time, Topology,
 };
-use messaging_wire::{AddrList, NodeId};
+use messaging_testkit::on_default;
+use messaging_wire::{AddrList, Frame, Hello, NodeId, Offer, Round};
 
 /// How long the higher id leaves the first dial to the lower.
 const PATIENCE_MS: u64 = CONFIG.select_hold_ms + CONFIG.announce_interval_ms;
+
+/// How long a dial of a peer that is gone takes to fail.
+const DEAD_DIAL_MS: u64 = 18_000;
 
 fn at(ms: u64) -> Time {
     Time::from_millis(ms)
@@ -1145,5 +1151,343 @@ fn a_peer_found_again_after_it_expired_is_dialed_at_once() -> TestResult {
     }
     d.found(at(now), ATTACHMENT, peer, addrs("old")?);
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("old")?)]);
+    Ok(())
+}
+
+/// On the adaptive topology either id dials what it knows, so neither waits for the
+/// other, and a peer is dialed at a review of the node.
+#[test]
+fn either_id_dials_a_found_peer_on_the_adaptive_topology_and_backs_off() -> TestResult {
+    const REVIEWS_MS: u64 = 2_000;
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        announce_interval_ms: 60_000,
+        expiry_ms: 200_000,
+        ..CONFIG
+    };
+    for (me, other) in [(low, high), (high, low)] {
+        let peer = id(other);
+        let mut d = peering_side_with(me, &[1, 2], config)?;
+        d.found(Time::ZERO, ATTACHMENT, peer, addrs("found")?);
+        let first = first_dial(&mut d, (0, 60_000)).ok_or("never dialed")?;
+        assert!(first <= REVIEWS_MS, "{me} waited {first} ms");
+        d.dial_failed(at(first), DialTarget::Peer(on(peer)));
+
+        let mut made = Vec::new();
+        for ms in (first..60_000).step_by(10) {
+            d.found(at(ms), ATTACHMENT, peer, addrs("found")?);
+            d.handle_timeout(at(ms));
+            while !dials(&drain(&mut d)).is_empty() {
+                made.push(ms);
+                d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
+            }
+        }
+        let late = made.windows(2).skip(3).map(|two| two[1] - two[0]);
+        let shortest = late.min().ok_or("too few dials")?;
+        assert!(shortest >= CONFIG.backoff_max_ms / 2, "{me}: {made:?}");
+
+        let linked = 60_000;
+        assert!(d.link_up(at(linked), link(1), peer, None, LinkKind::Accepted));
+        d.found(at(linked + 10), ATTACHMENT, peer, addrs("new")?);
+        let while_linked = run(&mut d, at(linked + 10), at(linked + 20_000), 10);
+        assert_eq!(dials(&while_linked), []);
+        let ended = linked + 20_000;
+        d.link_down(at(ended), link(1));
+        let again = first_dial(&mut d, (ended, ended + 60_000)).ok_or("never dialed again")?;
+        assert!(again - ended <= REVIEWS_MS, "{me} waited {}", again - ended);
+    }
+    Ok(())
+}
+
+/// Peers that only a beacon found take turns on the adaptive topology, also while
+/// the beacon keeps finding others.
+#[test]
+fn found_peers_that_fail_take_turns_on_the_adaptive_topology() -> TestResult {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        backoff_min_ms: 10,
+        backoff_max_ms: 10,
+        probe_max_ms: 10,
+        announce_interval_ms: 60_000,
+        expiry_ms: 200_000,
+        ..CONFIG
+    };
+    let trust: Vec<u8> = (1..=20).collect();
+    let mut d = peering_side_with(1, &trust, config)?;
+    let mut linked = 4..=20_u8;
+    for failing in [2, 3] {
+        d.found(Time::ZERO, ATTACHMENT, id(failing), addrs("found")?);
+    }
+    let mut made = Vec::new();
+    for ms in (0..16_000).step_by(10) {
+        if ms % 1_000 == 500
+            && let Some(other) = linked.next()
+        {
+            assert!(d.link_up(
+                at(ms),
+                link(u64::from(other)),
+                id(other),
+                None,
+                LinkKind::Accepted
+            ));
+            d.found(at(ms), ATTACHMENT, id(other), addrs("other")?);
+        }
+        d.handle_timeout(at(ms));
+        for (peer, _) in dials(&drain(&mut d)) {
+            made.push(peer);
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
+        }
+    }
+    assert!(made.len() >= 10, "{made:?}");
+    assert!(made.windows(2).all(|two| two[0] != two[1]), "{made:?}");
+    Ok(())
+}
+
+/// A found peer that failed keeps its turn on the adaptive topology while more peers
+/// than reviews in an announce interval announce themselves and cannot be dialed.
+#[test]
+fn announcers_that_cannot_be_dialed_do_not_starve_a_found_peer_that_failed() -> TestResult {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        ..CONFIG
+    };
+    let trust: Vec<u8> = (1..=12).collect();
+    let mut d = peering_side_with(1, &trust, config)?;
+    let found = id(2);
+    let mut made = Vec::new();
+    for ms in (0..120_000).step_by(10) {
+        if ms % 1_000 == 0 {
+            d.found(at(ms), ATTACHMENT, found, addrs("found")?);
+        }
+        if ms % 2_000 == 0 {
+            for other in 3..=12 {
+                d.receive(at(ms), ATTACHMENT, &announcement(other, ms + 1, "gone")?);
+            }
+        }
+        d.handle_timeout(at(ms));
+        for (peer, _) in dials(&drain(&mut d)) {
+            if peer == found {
+                made.push(ms);
+            }
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
+        }
+    }
+    let longest = made.windows(2).map(|two| two[1] - two[0]).max();
+    assert!(made.len() >= 6, "{made:?}");
+    assert!(longest <= Some(20_000), "{made:?}");
+    Ok(())
+}
+
+/// The offer each peer of [`meshed`] makes to release its link.
+const THEIR_OFFER: Offer = Offer::from_raw(40);
+
+/// Node `me` of the adaptive topology and the members `online`, each linked to every
+/// other: they say so in their LSAs and offer to release their link to `me`, whose
+/// number is the seed of the peer.
+fn meshed(me: u8, online: &[u8], trust: &[u8]) -> TestResult<PeeringSide> {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        ..CONFIG
+    };
+    let mut d = peering_side_with(me, trust, config)?;
+    let offer = Frame::Hello(Hello {
+        heard: true,
+        release: Some(THEIR_OFFER),
+    });
+    for peer in online.iter().copied().filter(|peer| *peer != me) {
+        let number = link(u64::from(peer));
+        assert!(d.link_up(Time::ZERO, number, id(peer), None, LinkKind::Accepted));
+        let others = online.iter().filter(|other| **other != peer);
+        let networks = on_default(others.map(|other| id(*other)))?;
+        d.hears(Time::ZERO, number, &offer);
+        d.states(Time::ZERO, number, (peer, 1, u32::MAX), networks)?;
+    }
+    Ok(d)
+}
+
+/// The peer's end of the release of `number`, the link of `me` to `peer`: the lower id
+/// says first that it is empty and closes once the other said so too. Returns whether
+/// the peer closed it.
+fn released_by(
+    d: &mut PeeringSide,
+    now: Time,
+    me: u8,
+    peer: u8,
+    number: LinkId,
+) -> TestResult<bool> {
+    for frame in d.says(now, number)? {
+        match frame {
+            Frame::Drained(_) if peer < me => return Ok(true),
+            Frame::Drained(_) => d.hears(now, number, &frame),
+            Frame::Hello(Hello {
+                release: Some(higher),
+                ..
+            }) if peer < me => {
+                let lower = THEIR_OFFER;
+                d.hears(now, number, &Frame::Drained(Round { lower, higher }));
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Runs `d`, node `me`, for a minute in which a beacon lists `found` every five seconds,
+/// playing the peers of the links it releases, ending each link that closes and failing
+/// each dial, and returns the links that closed and the peers it dialed.
+fn listing(d: &mut PeeringSide, me: u8, found: &[u8]) -> TestResult<(Vec<LinkId>, Vec<NodeId>)> {
+    let (mut closed, mut dialed) = (Vec::new(), Vec::new());
+    let mut up: BTreeSet<u8> = (1..=u8::MAX)
+        .filter(|peer| d.given.contains_key(&link(u64::from(*peer))))
+        .collect();
+    for ms in (0..60_000).step_by(100) {
+        if ms % 5_000 == 0 {
+            for peer in found {
+                d.found(at(ms), ATTACHMENT, id(*peer), addrs("found")?);
+            }
+        }
+        d.handle_timeout(at(ms));
+        let mut ended = Vec::new();
+        for peer in up.iter().copied() {
+            let number = link(u64::from(peer));
+            if released_by(d, at(ms), me, peer, number)? {
+                ended.push(number);
+            }
+        }
+        let outputs = drain(d);
+        ended.extend(outputs.iter().filter_map(|output| match output {
+            PeeringOutput::Close { link } => Some(*link),
+            _ => None,
+        }));
+        for number in ended {
+            up.retain(|peer| link(u64::from(*peer)) != number);
+            closed.push(number);
+            d.link_down(at(ms), number);
+        }
+        for (peer, _) in dials(&outputs) {
+            dialed.push(peer);
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
+        }
+    }
+    Ok((closed, dialed))
+}
+
+/// Eight members are few enough to link each to every other. A ninth that a beacon
+/// lists and nobody reaches does not make them too many.
+#[test]
+fn an_offline_member_a_beacon_lists_closes_no_link_of_a_full_mesh() -> TestResult {
+    let online: Vec<u8> = (1..=8).collect();
+    let trust: Vec<u8> = (1..=9).collect();
+    for me in &online {
+        let mut d = meshed(*me, &online, &trust)?;
+        for peer in online.iter().filter(|peer| *peer != me) {
+            d.receive(Time::ZERO, ATTACHMENT, &announcement(*peer, 1, "signed")?);
+        }
+        let (closed, dialed) = listing(&mut d, *me, &[9])?;
+        assert_eq!(closed, [], "closed by {me}");
+        assert!(dialed.contains(&id(9)), "{me} never tried the ninth");
+    }
+    Ok(())
+}
+
+/// A mesh that only beacons made known counts the members it reaches over others: a
+/// node that released links down to few neighbours does not dial them back.
+#[test]
+fn a_mesh_known_from_beacons_alone_does_not_dial_back_the_links_it_released() -> TestResult {
+    let online: Vec<u8> = (1..=12).collect();
+    let mut d = meshed(1, &online, &online)?;
+    let (closed, dialed) = listing(&mut d, 1, &online)?;
+    assert!(closed.len() >= 4, "released only {closed:?}");
+    assert_eq!(dialed, []);
+    Ok(())
+}
+
+/// Runs node 1, of `config`, among `dead` peers that are known all along on each of the
+/// networks of `ways`, by their announcement if `signed` and by a beacon if not, at
+/// `addresses` addresses that each take [`DEAD_DIAL_MS`] to fail. A live peer of a higher
+/// id announces itself on the last of `ways` from `from` on; returns how long after that
+/// it is first dialed.
+fn first_dial_past_the_dead(
+    config: PeeringConfig,
+    ways: &[AttachmentId],
+    (dead, addresses, signed): (u8, u8, bool),
+    from: u64,
+) -> TestResult<Option<u64>> {
+    let live = dead + 2;
+    let trust: Vec<u8> = (1..=live).collect();
+    let mut d = peering_side_with(1, &trust, config)?;
+    if ways.contains(&ATTACHMENT2) {
+        d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("there")?);
+    }
+    let gone = AddrList::new((0..addresses).map(|n| vec![n]))?;
+    let mut fails = BTreeSet::new();
+    for ms in (0..from + 540_000).step_by(100) {
+        if ms % 5_000 == 0 {
+            for (way, peer) in ways
+                .iter()
+                .flat_map(|way| (2..live).map(move |p| (*way, p)))
+            {
+                if signed {
+                    let announce = key(peer)?.sign_announce(ms + 1, gone.clone());
+                    d.receive(at(ms), way, &announce.as_announce().encode());
+                } else {
+                    d.found(at(ms), way, id(peer), gone.clone());
+                }
+            }
+            if ms >= from {
+                let way = *ways.last().ok_or("no network")?;
+                d.receive(at(ms), way, &announcement(live, ms + 1, "live")?);
+            }
+        }
+        while let Some(&(due, peer)) = fails.first().filter(|(due, _)| *due <= ms) {
+            fails.remove(&(due, peer));
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+        d.handle_timeout(at(ms));
+        for output in drain(&mut d) {
+            if let PeeringOutput::Dial(dial) = output
+                && let DialTarget::Peer(peer) = dial.target()
+            {
+                if peer.peer == id(live) {
+                    return Ok(Some(ms - from));
+                }
+                fails.insert((ms + DEAD_DIAL_MS, peer));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Twenty dead peers take the ten slots of a network in two turns at most before a live
+/// one of a higher id has its own, however they became known and on either topology. As
+/// many on another network take no slot of it.
+#[test]
+fn dead_peers_of_lower_ids_do_not_keep_a_live_one_from_its_turn() -> TestResult {
+    assert_eq!(PeeringConfig::default().max_neighbors, 10);
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        let config = PeeringConfig {
+            topology,
+            ..PeeringConfig::default()
+        };
+        for ways in [&[ATTACHMENT][..], &[ATTACHMENT, ATTACHMENT2]] {
+            for signed in [false, true] {
+                for addresses in [1, 2] {
+                    let networks = ways.len();
+                    let case = format!(
+                        "{topology:?}, networks: {networks}, signed: {signed}, addresses: {addresses}"
+                    );
+                    let dead = (20, addresses, signed);
+                    let waited = first_dial_past_the_dead(config, ways, dead, 60_000)?
+                        .ok_or_else(|| format!("never dialed, {case}"))?;
+                    let turns = 2 * u64::from(addresses) * DEAD_DIAL_MS;
+                    assert!(
+                        waited <= config.select_hold_ms + turns,
+                        "{waited} ms, {case}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }

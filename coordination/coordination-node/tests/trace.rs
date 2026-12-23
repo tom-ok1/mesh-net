@@ -22,7 +22,7 @@ use coordination_node::{
 use coordination_proto::wire::{Entity, Message, TaskStatus};
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{Config, start_with_static};
+use messaging_node::{Config, Raw, no_beacon};
 use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
 use tokio::sync::mpsc;
 use tracing::Level;
@@ -89,7 +89,7 @@ fn mesh_node(
     config.neighbours.probe_max_ms = 400;
     let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(&config, dial, transport)?.node)
+    Ok(messaging_node::start(&config, Raw(transport), dial, no_beacon)?.node)
 }
 
 /// What [`forger`] is told to do with its messaging node.
@@ -1067,7 +1067,7 @@ mod networks {
     use std::time::Duration;
 
     use coordination_node::{
-        Discovery, ListedNetwork, MeshConfig, NetworkName, Networks, QuicConfig, RuntimeError,
+        Discovery, ListedNetwork, MeshConfig, NetworkName, Networks, QuicConfig, RuntimeError, Seed,
     };
 
     use super::{TestResult, members, node_id, node_in, pass};
@@ -1125,20 +1125,28 @@ mod networks {
     -> TestResult {
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
+        let this_host = NetworkName::new("this-host")?;
         let start = |seed, listen, seeds| -> TestResult<_> {
-            let mut network = ListedNetwork::new(NetworkName::new("this-host")?);
+            let mut network = ListedNetwork::new(this_host);
             network.interfaces = vec!["lo".parse()?, "lo0".parse()?];
-            network.discovery = Discovery::None;
-            network.seeds = seeds;
             let mut quic = QuicConfig::new(listen);
             quic.networks = Networks::Listed(vec![network]);
             let config = MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
-            Ok(coordination_node::start(&config, quic)?)
+            Ok(coordination_node::start(
+                &config,
+                quic,
+                seeds,
+                Discovery::None,
+            )?)
         };
         let port = UdpSocket::bind("[::]:0")?.local_addr()?.port();
         let any = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
         let h = start(SH, any(port), Vec::new())?;
-        let l = start(SL, any(0), vec![SocketAddr::from(([127, 0, 0, 1], port))])?;
+        let there = Seed {
+            network: this_host,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        };
+        let l = start(SL, any(0), vec![there])?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
             h.and(l)

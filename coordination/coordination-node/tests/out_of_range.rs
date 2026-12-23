@@ -19,7 +19,7 @@ use coordination_node::{
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{MAX_OPEN_CHANNELS, Messaging, NodeId, start_with_static};
+use messaging_node::{MAX_OPEN_CHANNELS, Messaging, NodeId, Raw, no_beacon};
 use timing::fast;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -69,7 +69,7 @@ fn messaging(
     fast(&mut config);
     let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(&config, dial, transport)?.node)
+    Ok(messaging_node::start(&config, Raw(transport), dial, no_beacon)?.node)
 }
 
 fn start(

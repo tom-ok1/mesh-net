@@ -111,18 +111,20 @@ fn name(text: &str) -> TestResult<NetworkName> {
     Ok(NetworkName::new(text)?)
 }
 
+/// The networks of a node and how it discovers them, those not named not at all.
+type Discovered = (Vec<Network>, BTreeMap<NetworkName, Discovery>);
+
 /// `radio` on wlan0 and `wan` on wwan0, each discovered as said.
-fn networks(radio: Discovery, wan: Discovery) -> TestResult<Coverage> {
-    let network = |text, interface: &str, discovery| -> TestResult<Network> {
+fn networks(radio: Discovery, wan: Discovery) -> TestResult<Discovered> {
+    let network = |text, interface: &str| -> TestResult<Network> {
         let mut network = Network::new(name(text)?);
         network.interfaces = vec![interface.parse()?];
-        network.discovery = discovery;
         Ok(network)
     };
-    Ok(Coverage::Networks(vec![
-        network("radio", "wlan0", radio)?,
-        network("wan", "wwan0", wan)?,
-    ]))
+    Ok((
+        vec![network("radio", "wlan0")?, network("wan", "wwan0")?],
+        BTreeMap::from([(name("radio")?, radio), (name("wan")?, wan)]),
+    ))
 }
 
 struct Node {
@@ -135,17 +137,20 @@ struct Node {
 fn attached(
     seed: u8,
     host: &FakeHost,
-    coverage: Coverage,
+    (networks, discovery): Discovered,
 ) -> TestResult<(QuinnTransport, Attachments)> {
     let members = messaging_testkit::members(&[1, 2])?;
-    Ok(QuinnTransport::attached(
+    let (transport, listening) = QuinnTransport::listening(
         "[::]:0".parse()?,
         [seed; 32],
         &members,
         &QuinnConfig::default(),
-        coverage,
+        Coverage::Networks(networks),
         host.clone(),
-    )?)
+    )?;
+    let of = |network| discovery.get(&network).cloned();
+    let attachments = listening.discovered(|network| of(network).unwrap_or(Discovery::None))?;
+    Ok((transport, attachments))
 }
 
 async fn next(attachments: &Attachments) -> TestResult<BeaconEvent> {
@@ -254,11 +259,10 @@ async fn an_address_is_dialed_over_an_interface_of_its_network_or_not_at_all() -
 /// though the other has the lower number.
 #[tokio::test]
 async fn an_address_is_dialed_over_the_interface_whose_subnet_holds_it() -> TestResult {
-    let coverage = || -> TestResult<Coverage> {
+    let coverage = || -> TestResult<Discovered> {
         let mut network = Network::new(name("wire")?);
         network.interfaces = vec!["eth0".parse()?, "eth1".parse()?];
-        network.discovery = Discovery::None;
-        Ok(Coverage::Networks(vec![network]))
+        Ok((vec![network], BTreeMap::new()))
     };
     let host = FakeHost::default();
     host.hold("eth0", WLAN, "10.0.0.1", 24)?;
@@ -298,8 +302,7 @@ async fn over_two_interfaces() -> TestResult<(QuinnTransport, Attachments, u16)>
     host.hold("wlan1", WWAN, "10.0.0.1", 24)?;
     let mut radio = Network::new(name("radio")?);
     radio.interfaces = vec!["wlan0".parse()?, "wlan1".parse()?];
-    radio.discovery = Discovery::None;
-    let (transport, attachments) = attached(1, &host, Coverage::Networks(vec![radio]))?;
+    let (transport, attachments) = attached(1, &host, (vec![radio], BTreeMap::new()))?;
     let (first, _, at) = up(&attachments).await?;
     assert_eq!(first, WLAN);
     up(&attachments).await?;
@@ -429,13 +432,12 @@ async fn an_interface_that_moves_to_another_network_goes_down_before_it_comes_up
     let ranged = |text, range: &str| -> TestResult<Network> {
         let mut network = Network::new(name(text)?);
         network.interfaces = vec![range.parse()?];
-        network.discovery = Discovery::None;
         Ok(network)
     };
     let host = FakeHost::default();
     host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
-    let coverage = Coverage::Networks(vec![ranged("one", "wlan0")?, ranged("two", "wwan0")?]);
-    let (_transport, attachments) = attached(1, &host, coverage)?;
+    let coverage = vec![ranged("one", "wlan0")?, ranged("two", "wwan0")?];
+    let (_transport, attachments) = attached(1, &host, (coverage, BTreeMap::new()))?;
     assert_eq!(up(&attachments).await?.1, name("one")?);
     host.lose("wlan0");
     host.hold("wwan0", WLAN, "127.0.0.1", 32)?;
@@ -493,7 +495,6 @@ async fn an_interface_on_two_networks_stops_the_start_and_names_both() -> TestRe
     for (text, pattern) in [("one", "wlan0"), ("two", "wwan0")] {
         let mut network = Network::new(name(text)?);
         network.interfaces = vec![pattern.parse()?];
-        network.discovery = Discovery::None;
         overlapping.push(network);
     }
     if let Some(network) = overlapping.last_mut() {
@@ -509,7 +510,7 @@ async fn an_interface_on_two_networks_stops_the_start_and_names_both() -> TestRe
             prefix: 8,
         }],
     };
-    let refused = attached_on(ranged, &host, Coverage::Networks(overlapping))
+    let refused = attached_on(ranged, &host, overlapping)
         .err()
         .ok_or("started")?
         .to_string();
@@ -539,16 +540,17 @@ impl Host for With {
 fn attached_on(
     only: Interface,
     host: &FakeHost,
-    coverage: Coverage,
+    networks: Vec<Network>,
 ) -> TestResult<(QuinnTransport, Attachments)> {
-    Ok(QuinnTransport::attached(
+    let (transport, listening) = QuinnTransport::listening(
         "[::]:0".parse()?,
         [1; 32],
         &messaging_testkit::members(&[1, 2])?,
         &QuinnConfig::default(),
-        coverage,
+        Coverage::Networks(networks),
         With(only, host.clone()),
-    )?)
+    )?;
+    Ok((transport, listening.discovered(|_| Discovery::None)?))
 }
 
 /// A beacon that reads who is where from a list, writes addresses in its own way, and

@@ -72,7 +72,7 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
         None => String::new(),
     };
     let networks = match run.quic.networks {
-        Networks::Unlisted { .. } => String::new(),
+        Networks::Unlisted => String::new(),
         Networks::Listed(_) => format!(", on the networks {}", run.networks()),
     };
     writeln!(
@@ -215,7 +215,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     config.protocol = run.protocol;
     config.runtime = run.runtime;
     let (networks, discover) = (run.networks(), run.discovers());
-    let node = coordination_node::start(&config, run.quic)
+    let node = coordination_node::start(&config, run.quic, run.dial, run.discovery)
         .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
         target: TARGET,

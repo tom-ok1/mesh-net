@@ -1,18 +1,17 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::str::FromStr;
 
 use messaging_link_quinn::{
-    AddressRange, Coverage, Discovery, InterfacePattern, Network, QuicAddr, validate_networks,
+    AddressRange, Coverage, InterfacePattern, Network, QuicAddr, validate_networks,
 };
 use model::{Cost, NetworkName};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Networks {
-    Unlisted {
-        discovery: Discovery,
-        seeds: Vec<SocketAddr>,
-    },
+    #[default]
+    Unlisted,
     Listed(Vec<ListedNetwork>),
 }
 
@@ -22,8 +21,6 @@ pub struct ListedNetwork {
     pub name: NetworkName,
     pub interfaces: Vec<InterfacePattern>,
     pub addresses: Vec<AddressRange>,
-    pub discovery: Discovery,
-    pub seeds: Vec<SocketAddr>,
     pub cost: Cost,
 }
 
@@ -34,8 +31,6 @@ impl ListedNetwork {
             name,
             interfaces: Vec::new(),
             addresses: Vec::new(),
-            discovery: Discovery::LINK_LOCAL,
-            seeds: Vec::new(),
             cost: Cost::DEFAULT,
         }
     }
@@ -45,57 +40,88 @@ impl ListedNetwork {
             name: self.name,
             interfaces: self.interfaces,
             addresses: self.addresses,
-            discovery: self.discovery,
         }
     }
 }
 
-type Seeds = Vec<(NetworkName, QuicAddr)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seed {
+    pub network: NetworkName,
+    pub addr: SocketAddr,
+}
+
+impl Seed {
+    pub(crate) fn on_its_network(self) -> (NetworkName, QuicAddr) {
+        (self.network, QuicAddr::on(self.network, self.addr))
+    }
+}
+
+impl From<SocketAddr> for Seed {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            network: NetworkName::DEFAULT,
+            addr,
+        }
+    }
+}
+
+impl FromStr for Seed {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (network, addr) = match text.split_once('=') {
+            Some((name, addr)) => (
+                NetworkName::new(name)
+                    .map_err(|e| format!("{name:?} cannot name a network: {e}"))?,
+                addr,
+            ),
+            None => (NetworkName::DEFAULT, text),
+        };
+        let addr = addr
+            .parse()
+            .map_err(|e| format!("{addr:?} is not a socket address: {e}"))?;
+        Ok(Self { network, addr })
+    }
+}
 
 impl Networks {
-    pub(crate) fn validate(&self, listen: SocketAddr) -> Result<(), NetworksError> {
-        let Self::Listed(networks) = self else {
-            return Ok(());
-        };
-        let on: Vec<Network> = networks.iter().cloned().map(ListedNetwork::on).collect();
-        validate_networks(&on, listen).map_err(NetworksError::new)?;
-        for network in networks {
-            for seed in &network.seeds {
-                if let Some(why) = undialable(seed, listen) {
-                    return Err(NetworksError::new(format_args!(
-                        "the seed {seed} of the network {} {why}",
-                        network.name
-                    )));
+    pub(crate) fn validate(&self, listen: SocketAddr, dial: &[Seed]) -> Result<(), NetworksError> {
+        if let Self::Listed(networks) = self {
+            let on: Vec<Network> = networks.iter().cloned().map(ListedNetwork::on).collect();
+            validate_networks(&on, listen).map_err(NetworksError::new)?;
+        }
+        for Seed { network, addr } in dial {
+            let why = match self {
+                Self::Unlisted if *network == NetworkName::DEFAULT => None,
+                Self::Listed(on) if on.iter().any(|on| on.name == *network) => {
+                    undialable(addr, listen)
                 }
+                Self::Unlisted | Self::Listed(_) => Some("is on none of the networks of the node"),
+            };
+            if let Some(why) = why {
+                return Err(NetworksError::new(format_args!(
+                    "the seed {addr} of the network {network} {why}"
+                )));
             }
         }
         Ok(())
     }
 
-    pub(crate) fn split(self) -> (Coverage, BTreeMap<NetworkName, Cost>, Seeds) {
+    pub(crate) fn coverage(self) -> Coverage {
         match self {
-            Self::Unlisted { discovery, seeds } => (
-                Coverage::AnyInterface(discovery),
-                BTreeMap::new(),
-                seeds
-                    .into_iter()
-                    .map(|addr| (NetworkName::DEFAULT, QuicAddr::from(addr)))
-                    .collect(),
-            ),
-            Self::Listed(networks) => (
-                Coverage::Networks(networks.iter().cloned().map(ListedNetwork::on).collect()),
-                networks.iter().map(|on| (on.name, on.cost)).collect(),
-                networks
-                    .iter()
-                    .flat_map(|on| on.seeds.iter().map(|addr| seed(on.name, *addr)))
-                    .collect(),
-            ),
+            Self::Unlisted => Coverage::AnyInterface,
+            Self::Listed(networks) => {
+                Coverage::Networks(networks.into_iter().map(ListedNetwork::on).collect())
+            }
         }
     }
-}
 
-fn seed(network: NetworkName, addr: SocketAddr) -> (NetworkName, QuicAddr) {
-    (network, QuicAddr::on(network, addr))
+    pub(crate) fn costs(&self) -> BTreeMap<NetworkName, Cost> {
+        match self {
+            Self::Unlisted => BTreeMap::new(),
+            Self::Listed(networks) => networks.iter().map(|on| (on.name, on.cost)).collect(),
+        }
+    }
 }
 
 fn undialable(seed: &SocketAddr, listen: SocketAddr) -> Option<&'static str> {

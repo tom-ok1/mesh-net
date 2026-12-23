@@ -28,26 +28,24 @@ fn members() -> TestResult<Membership> {
     messaging_testkit::members(&[1, 2])
 }
 
-/// A node on `coverage` that listens on any port, and what follows its attachments.
-fn node(coverage: Coverage) -> TestResult<(QuinnTransport, Attachments)> {
+/// The networks of a node and how it discovers each of them.
+type Discovered = (Coverage, Discovery);
+
+/// A node on networks that are discovered as said, listening on any port, and what follows its attachments.
+fn node((coverage, discovery): Discovered) -> TestResult<(QuinnTransport, Attachments)> {
     let listen = "[::]:0".parse()?;
     let config = QuinnConfig::default();
-    Ok(QuinnTransport::attached(
-        listen,
-        [1; 32],
-        &members()?,
-        &config,
-        coverage,
-        ThisHost,
-    )?)
+    let (transport, listening) =
+        QuinnTransport::listening(listen, [1; 32], &members()?, &config, coverage, ThisHost)?;
+    Ok((transport, listening.discovered(|_| discovery.clone())?))
 }
 
 /// The network `radio` on the interface `interface`, discovered by multicast to `port`.
-fn radio(interface: &str, port: u16) -> TestResult<Coverage> {
+fn radio(interface: &str, port: u16) -> TestResult<Discovered> {
     let mut network = Network::new(NetworkName::new("radio")?);
     network.interfaces = vec![interface.parse()?];
-    network.discovery = Discovery::LinkLocal { port };
-    Ok(Coverage::Networks(vec![network]))
+    let coverage = Coverage::Networks(vec![network]);
+    Ok((coverage, Discovery::LinkLocal { port }))
 }
 
 /// The name of the interface with `fe80::1` that carries multicast.
@@ -190,7 +188,7 @@ async fn all_interfaces_skip_loopback() -> TestResult {
         BeaconEvent::AttachmentUp { attachment, .. } if attachment == on_loopback
     ));
     let port = free_port()?;
-    let (_any, any) = node(Coverage::AnyInterface(Discovery::LinkLocal { port }))?;
+    let (_any, any) = node((Coverage::AnyInterface, Discovery::LinkLocal { port }))?;
     let up = drain(&any).await?;
     assert!(
         up.iter().all(|event| matches!(
@@ -217,7 +215,7 @@ async fn an_unknown_interface_name_never_comes_up() -> TestResult {
 /// peer that is out of the reach of multicast may be known by one.
 #[tokio::test]
 async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() -> TestResult {
-    let (_transport, beacon) = node(Coverage::AnyInterface(Discovery::None))?;
+    let (_transport, beacon) = node((Coverage::AnyInterface, Discovery::None))?;
     let on = AttachmentId::from_raw(7);
     for addr in ["[fe80::abcd]:7101", "[2001:db8::1]:7101", "192.0.2.1:7101"] {
         let addr: SocketAddr = addr.parse()?;
@@ -238,7 +236,7 @@ async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() -> 
 #[tokio::test]
 async fn a_node_with_no_list_of_networks_is_on_the_default_one_whatever_its_interfaces()
 -> TestResult {
-    let (_transport, beacon) = node(Coverage::AnyInterface(Discovery::None))?;
+    let (_transport, beacon) = node((Coverage::AnyInterface, Discovery::None))?;
     assert_eq!(
         drain(&beacon).await?,
         [BeaconEvent::AttachmentUp {

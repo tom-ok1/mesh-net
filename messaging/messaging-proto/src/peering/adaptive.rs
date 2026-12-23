@@ -27,7 +27,7 @@ pub(super) struct Candidate {
 
 #[derive(Default)]
 pub(super) struct Crowd {
-    pub(super) known: usize,
+    pub(super) present: usize,
     pub(super) candidates: Vec<Candidate>,
     pub(super) releasable: Vec<(LinkId, NodeId)>,
 }
@@ -69,7 +69,7 @@ impl Adaptive {
         for (network, crowd) in crowds {
             let me = surroundings.me;
             let graph = Graph::new(*network, surroundings);
-            let is_redundant = |peer| crowd.known > FULL_MESH_DEGREE && graph.protected(peer);
+            let is_redundant = |peer| crowd.present > FULL_MESH_DEGREE && graph.protected(peer);
             let selected = crowd
                 .candidates
                 .iter()
