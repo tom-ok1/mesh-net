@@ -1,21 +1,19 @@
 mod attachments;
 mod beacon;
 mod congestion;
+mod discovery;
 mod endpoints;
 mod interfaces;
-mod networks;
 mod pieces;
 mod problems;
 
 pub use attachments::{Attachments, Listening};
 pub use beacon::{DEFAULT_PORT, GROUP, LinkLocalBeacon, decode_addr, encode_addr};
-pub use endpoints::{Host, Over, QuicAddr, ThisHost, addresses};
+pub use discovery::{Attached, Discovery, MakeBeacon, Unheard};
+pub use endpoints::{Host, QuicAddr, ThisHost, addresses};
 pub use interfaces::{
-    AddressRange, AddressRangeError, Attachment, Conflict, Interface, InterfaceAddress,
-    InterfacePattern, InterfacePatternError, Matched, attach,
-};
-pub use networks::{
-    Attached, Coverage, Discovery, MakeBeacon, Network, NetworksError, Unheard, validate_networks,
+    Attachment, Interface, InterfaceAddress, InterfacePattern, InterfacePatternError,
+    InterfaceRule, attach,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,14 +32,14 @@ use futures_util::stream::{BoxStream, FuturesUnordered, SelectAll, unfold};
 use messaging_identity::Membership;
 use messaging_link::{
     AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
-    LinkSender, MAX_MESSAGE_LEN, NetworkName, PeerKey, Transport,
+    LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 
 use congestion::{Gate, QueueDelayFactory};
 use endpoints::{Endpoints, Listener, Route};
@@ -57,7 +55,6 @@ const HANDSHAKE_LANE: Lane = match Lane::new(0) {
 };
 const LENGTH_PREFIX: usize = 4;
 const LINK_ENDED: VarInt = VarInt::from_u32(1);
-const MAX_PENDING_HANDSHAKES_OF_A_NETWORK: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
 const TLS_ALERTS: std::ops::RangeInclusive<u64> = 0x100..=0x1ff;
@@ -66,7 +63,6 @@ const NO_REORDERING_LIMIT: u32 = u32::MAX;
 const REORDERING_TIME: f32 = 3.0 / 2.0;
 const FRESH_DIAL_AFTER: Duration = Duration::from_secs(8);
 const DIALS: usize = 3;
-const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
 type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
 type QuinnLink = Link<QuinnSender, QuinnReceiver>;
@@ -83,9 +79,9 @@ impl SetupError {
         }
     }
 
-    fn ipv6_socket(error: &std::io::Error, any_address: bool, remedy: &str) -> Self {
+    fn ipv6_socket(error: &std::io::Error, remedy: &str) -> Self {
         let no_family = error.raw_os_error().map(Errno::from_raw) == Some(Errno::EAFNOSUPPORT);
-        let no_address = any_address && error.kind() == std::io::ErrorKind::AddrNotAvailable;
+        let no_address = error.kind() == std::io::ErrorKind::AddrNotAvailable;
         if no_family || no_address {
             Self::new(format_args!("this host has no IPv6 ({error}); {remedy}"))
         } else {
@@ -131,30 +127,18 @@ pub struct QuinnTransport {
 struct Accepting {
     dials: SelectAll<BoxStream<'static, InboundDial>>,
     pending: FuturesUnordered<Handshake>,
-    room: BTreeMap<NetworkName, Arc<Semaphore>>,
 }
 
 struct InboundDial {
     dial: quinn::Incoming,
-    listener: Listener,
+    attachment: AttachmentId,
     place: OwnedSemaphorePermit,
-}
-
-impl Accepting {
-    fn listen(&mut self, listener: Listener) {
-        let network = listener.on.map_or(NetworkName::DEFAULT, |(_, on)| on);
-        let room = self
-            .room
-            .entry(network)
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_OF_A_NETWORK)));
-        self.dials.push(dials(listener, Arc::clone(room)));
-    }
 }
 
 impl fmt::Debug for QuinnTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuinnTransport")
-            .field("local_addr", &self.endpoints.local_addr().ok())
+            .field("local_addr", &self.endpoints.local_addr())
             .finish_non_exhaustive()
     }
 }
@@ -174,8 +158,8 @@ impl QuinnTransport {
         members: &Membership,
         config: &QuinnConfig,
     ) -> Result<Self, SetupError> {
-        let links = Links::new(seed, members, config)?;
-        Self::one_endpoint(addr, links, Box::new(ThisHost)).map(Self::over)
+        let (transport, _) = Self::listening(addr, seed, members, config, Vec::new(), ThisHost)?;
+        Ok(transport)
     }
 
     pub fn listening(
@@ -183,63 +167,35 @@ impl QuinnTransport {
         seed: [u8; 32],
         members: &Membership,
         config: &QuinnConfig,
-        coverage: Coverage,
+        rules: Vec<InterfaceRule>,
         host: impl Host,
     ) -> Result<(Self, Listening), SetupError> {
         let links = Links::new(seed, members, config)?;
-        let endpoints = match &coverage {
-            Coverage::AnyInterface => Self::one_endpoint(listen, links, Box::new(host))?,
-            Coverage::Networks(networks) => {
-                validate_networks(networks, listen).map_err(SetupError::new)?;
-                Arc::new(Endpoints::for_each_attachment(
-                    listen,
-                    links,
-                    Box::new(host),
-                ))
-            }
-        };
-        let listening = Listening::new(&endpoints, coverage);
-        Ok((Self::over(endpoints), listening))
-    }
-
-    fn one_endpoint(
-        addr: SocketAddr,
-        links: Links,
-        host: Box<dyn Host>,
-    ) -> Result<Arc<Endpoints>, SetupError> {
-        let socket = endpoints::udp_socket(addr, None).map_err(|error| match addr {
-            SocketAddr::V6(v6) => {
-                SetupError::ipv6_socket(&error, v6.ip().is_unspecified(), LISTEN_WITHOUT_IPV6)
-            }
-            SocketAddr::V4(_) => SetupError::new(error),
-        })?;
-        Endpoints::one(addr, links, host, socket)
-            .map(Arc::new)
-            .map_err(SetupError::new)
-    }
-
-    fn over(endpoints: Arc<Endpoints>) -> Self {
-        Self {
+        let endpoints = Endpoints::listening(listen, links, rules, Box::new(host)).map(Arc::new)?;
+        let listening = Listening::new(&endpoints);
+        let transport = Self {
             endpoints,
             accepting: tokio::sync::Mutex::new(Accepting::default()),
-        }
+        };
+        Ok((transport, listening))
     }
 
-    pub fn local_addr(&self) -> Result<SocketAddr, SetupError> {
-        self.endpoints.local_addr().map_err(SetupError::new)
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.endpoints.local_addr()
     }
 }
 
-fn dials(listener: Listener, room: Arc<Semaphore>) -> BoxStream<'static, InboundDial> {
-    unfold((listener, room), |(listener, room)| async move {
+fn dials(listener: Listener) -> BoxStream<'static, InboundDial> {
+    unfold(listener, |listener| async move {
         let dial = listener.endpoint.accept().await?;
-        let place = Arc::clone(&room).acquire_owned().await.ok()?;
+        let place = Arc::clone(&listener.room).acquire_owned().await.ok()?;
         let inbound = InboundDial {
             dial,
-            listener: listener.clone(),
+            attachment: listener.attachment,
             place,
         };
-        Some((inbound, (listener, room)))
+        Some((inbound, listener))
     })
     .boxed()
 }
@@ -362,13 +318,20 @@ impl Transport for QuinnTransport {
     type Sender = QuinnSender;
     type Receiver = QuinnReceiver;
 
+    fn over(&self, attachment: AttachmentId, addr: &QuicAddr) -> QuicAddr {
+        QuicAddr {
+            over: Some(attachment),
+            addr: addr.addr,
+        }
+    }
+
     async fn accept(&self) -> Result<QuinnLink, LinkError> {
         let mut accepting = self.accepting.lock().await;
         loop {
             for listener in self.endpoints.take_fresh() {
-                accepting.listen(listener);
+                accepting.dials.push(dials(listener));
             }
-            let Accepting { dials, pending, .. } = &mut *accepting;
+            let Accepting { dials, pending } = &mut *accepting;
             tokio::select! {
                 () = self.endpoints.opened() => {}
                 Some(inbound) = dials.next() => {
@@ -386,7 +349,7 @@ impl Transport for QuinnTransport {
 
     async fn connect(&self, addr: &QuicAddr) -> Result<QuinnLink, LinkError> {
         let crypto = &self.endpoints.links().client_crypto;
-        self.reach_over_any(addr, crypto).await
+        self.reach(&self.endpoints.route(addr)?, crypto).await
     }
 
     async fn connect_to(&self, addr: &QuicAddr, peer: &PeerKey) -> Result<QuinnLink, LinkError> {
@@ -396,30 +359,11 @@ impl Transport for QuinnTransport {
             .client_crypto_of
             .get(peer)
             .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
-        self.reach_over_any(addr, crypto).await
+        self.reach(&self.endpoints.route(addr)?, crypto).await
     }
 }
 
 impl QuinnTransport {
-    async fn reach_over_any(
-        &self,
-        addr: &QuicAddr,
-        crypto: &Arc<QuicClientConfig>,
-    ) -> Result<QuinnLink, LinkError> {
-        let mut failed = LinkError::with_source(
-            LinkErrorKind::Transport,
-            format!("no interface this node dials {} from", addr.addr),
-        );
-        for route in self.endpoints.routes(addr) {
-            match self.reach(&route, crypto).await {
-                Ok(link) => return Ok(link),
-                Err(error) if is_final(&error) => return Err(error),
-                Err(error) => failed = error,
-            }
-        }
-        Err(failed)
-    }
-
     async fn reach(
         &self,
         route: &Route,
@@ -460,7 +404,6 @@ impl QuinnTransport {
         let (gate, client) = links.client(crypto);
         let connection = route
             .from
-            .endpoint
             .connect_with(client, route.to, SERVER_NAME)
             .map_err(transport_error)?
             .await
@@ -475,7 +418,7 @@ impl QuinnTransport {
                     error
                 }
             })?;
-        Ok(link(&route.from, peer, connection, streams, gate))
+        Ok(link(route.attachment, peer, connection, streams, gate))
     }
 }
 
@@ -527,7 +470,7 @@ async fn open_stream(connection: &Connection) -> Result<(SendStream, RecvStream)
 async fn inbound_handshake(
     InboundDial {
         dial,
-        listener,
+        attachment,
         place: _place,
     }: InboundDial,
     links: Links,
@@ -542,28 +485,20 @@ async fn inbound_handshake(
     let streams = tokio::time::timeout(STREAM_DEADLINE, open_stream(&connection))
         .await
         .map_err(transport_error)??;
-    Ok(link(&listener, peer, connection, streams, gate))
+    Ok(link(attachment, peer, connection, streams, gate))
 }
 
 fn link(
-    through: &Listener,
+    attachment: AttachmentId,
     peer: PeerKey,
     connection: Connection,
     (send, recv): (SendStream, RecvStream),
     gate: Arc<Gate>,
 ) -> QuinnLink {
-    let (attachment, network) = match through.on {
-        Some((attachment, network)) => (Some(attachment), network),
-        None => (
-            attachment_of(connection.remote_address()),
-            NetworkName::DEFAULT,
-        ),
-    };
     let handshake_lane = Arc::new(tokio::sync::Mutex::new(Some(send)));
     Link {
         peer,
         attachment,
-        network,
         sender: QuinnSender {
             outgoing: Arc::new(Outgoing {
                 connection: connection.clone(),
@@ -580,15 +515,6 @@ fn link(
             lanes: BTreeSet::from([HANDSHAKE_LANE]),
             first: 0,
         },
-    }
-}
-
-fn attachment_of(remote: SocketAddr) -> Option<AttachmentId> {
-    match remote {
-        SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() && addr.scope_id() != 0 => {
-            Some(AttachmentId::from_raw(addr.scope_id()))
-        }
-        _ => None,
     }
 }
 
@@ -843,7 +769,7 @@ mod tests {
 
     #[test]
     fn a_host_without_the_ipv6_address_family_is_named_with_the_remedy() {
-        let error = SetupError::ipv6_socket(&io::Error::from(Errno::EAFNOSUPPORT), false, "do X");
+        let error = SetupError::ipv6_socket(&io::Error::from(Errno::EAFNOSUPPORT), "do X");
         let text = error.to_string();
         assert!(text.contains("this host has no IPv6"), "{text}");
         assert!(text.contains("do X"), "{text}");
@@ -852,18 +778,15 @@ mod tests {
     #[test]
     fn no_address_for_the_ipv6_wildcard_means_the_host_has_no_ipv6() {
         let error = io::Error::from(Errno::EADDRNOTAVAIL);
-        let text = SetupError::ipv6_socket(&error, true, "do X").to_string();
+        let text = SetupError::ipv6_socket(&error, "do X").to_string();
         assert!(text.contains("this host has no IPv6"), "{text}");
     }
 
     #[test]
     fn other_socket_failures_are_reported_as_they_are() {
-        let missing = io::Error::from(Errno::EADDRNOTAVAIL);
         let taken = io::Error::from(Errno::EADDRINUSE);
-        for (error, any_address) in [(&missing, false), (&taken, true), (&taken, false)] {
-            let text = SetupError::ipv6_socket(error, any_address, "do X").to_string();
-            assert!(!text.contains("IPv6"), "{text}");
-            assert!(text.contains(&error.to_string()), "{text}");
-        }
+        let text = SetupError::ipv6_socket(&taken, "do X").to_string();
+        assert!(!text.contains("IPv6"), "{text}");
+        assert!(text.contains(&taken.to_string()), "{text}");
     }
 }

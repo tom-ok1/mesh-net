@@ -55,7 +55,7 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
         let _entered = silent.enter();
         transport(2, None)?
     };
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let (dialed, accepted) = sending.block_on(async {
         tokio::join!(
             tokio::time::timeout(PATIENCE, async { a.connect(&b_addr.into()).await }),
@@ -148,7 +148,7 @@ fn taken_after_warm_up(send_window: Option<u64>) -> TestResult<usize> {
         let _entered = silent.enter();
         transport(2, None)?
     };
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let (dialed, accepted) = sending.block_on(async {
         tokio::join!(
             tokio::time::timeout(PATIENCE, async { a.connect(&b_addr.into()).await }),

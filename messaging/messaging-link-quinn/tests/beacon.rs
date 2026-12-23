@@ -9,10 +9,10 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
 use messaging_identity::Membership;
-use messaging_link::{AttachmentId, Beacon, BeaconEvent, NetworkName};
+use messaging_link::{AttachmentId, Beacon, BeaconEvent, ExtraCost};
 use messaging_link_quinn::{
-    Attachments, Coverage, Discovery, LinkLocalBeacon, Network, Over, QuicAddr, QuinnConfig,
-    QuinnTransport, ThisHost, decode_addr, encode_addr,
+    Attachments, Discovery, InterfaceRule, LinkLocalBeacon, QuicAddr, QuinnConfig, QuinnTransport,
+    ThisHost, decode_addr, encode_addr,
 };
 use nix::net::if_::{InterfaceFlags, if_nametoindex};
 
@@ -22,30 +22,33 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
-const ANY_LINK: AttachmentId = AttachmentId::from_raw(0);
-
 fn members() -> TestResult<Membership> {
     messaging_testkit::members(&[1, 2])
 }
 
-/// The networks of a node and how it discovers each of them.
-type Discovered = (Coverage, Discovery);
-
-/// A node on networks that are discovered as said, listening on any port, and what follows its attachments.
-fn node((coverage, discovery): Discovered) -> TestResult<(QuinnTransport, Attachments)> {
-    let listen = "[::]:0".parse()?;
+/// A node on the interfaces `rules` leave it, discovered as said, listening on `listen`.
+fn node(
+    listen: &str,
+    rules: Vec<InterfaceRule>,
+    discovery: Discovery,
+) -> TestResult<(QuinnTransport, Attachments)> {
     let config = QuinnConfig::default();
-    let (transport, listening) =
-        QuinnTransport::listening(listen, [1; 32], &members()?, &config, coverage, ThisHost)?;
-    Ok((transport, listening.discovered(|_| discovery.clone())?))
+    let (transport, listening) = QuinnTransport::listening(
+        listen.parse()?,
+        [1; 32],
+        &members()?,
+        &config,
+        rules,
+        ThisHost,
+    )?;
+    Ok((transport, listening.discovered(discovery)?))
 }
 
-/// The network `radio` on the interface `interface`, discovered by multicast to `port`.
-fn radio(interface: &str, port: u16) -> TestResult<Discovered> {
-    let mut network = Network::new(NetworkName::new("radio")?);
-    network.interfaces = vec![interface.parse()?];
-    let coverage = Coverage::Networks(vec![network]);
-    Ok((coverage, Discovery::LinkLocal { port }))
+/// The interface `interface` alone, named in full.
+fn alone(interface: &str) -> TestResult<Vec<InterfaceRule>> {
+    let mut others = InterfaceRule::new("*".parse()?);
+    others.used = false;
+    Ok(vec![InterfaceRule::new(interface.parse()?), others])
 }
 
 /// The name of the interface with `fe80::1` that carries multicast.
@@ -95,21 +98,17 @@ async fn drain(beacon: &impl Beacon) -> TestResult<Vec<BeaconEvent>> {
 #[ignore = "needs an interface with fe80::1 that carries multicast: cargo xtask link-local"]
 async fn rescan_reports_an_interface_with_its_link_local_address_and_the_quic_port_once()
 -> TestResult {
-    let coverage = radio(&interface()?, free_port()?)?;
-    let (_transport, beacon) = node(coverage)?;
+    let by = Discovery::LinkLocal { port: free_port()? };
+    let (_transport, beacon) = node("[::]:0", alone(&interface()?)?, by)?;
     beacon.rescan().await?;
     let event = next(&beacon).await?;
     let BeaconEvent::AttachmentUp {
-        attachment,
-        network,
-        addrs,
-        ..
+        attachment, addrs, ..
     } = event
     else {
         return Err(format!("expected AttachmentUp, got {event:?}").into());
     };
     assert_eq!(attachment, self::attachment(&interface()?)?);
-    assert_eq!(network, NetworkName::new("radio")?);
     let [addr] = addrs.as_slice() else {
         return Err(format!("announced {addrs:?}").into());
     };
@@ -119,7 +118,7 @@ async fn rescan_reports_an_interface_with_its_link_local_address_and_the_quic_po
     assert_eq!(
         beacon.decode_addr(attachment, addr),
         Some(QuicAddr {
-            over: Over::Attachment(attachment),
+            over: Some(attachment),
             addr: announced
         })
     );
@@ -175,35 +174,56 @@ async fn a_beacon_hears_only_what_comes_in_on_its_own_interface() -> TestResult 
     Ok(())
 }
 
-/// The loopback interface comes up when named, so a node with no list leaves it out by
-/// choice.
+/// The loopback interface carries multicast here and is heard on when named, so a node with
+/// no rule leaves it out by choice.
 #[tokio::test]
 #[ignore = "needs a loopback interface with a link-local address and multicast: cargo xtask link-local"]
-async fn all_interfaces_skip_loopback() -> TestResult {
+async fn a_node_is_discovered_on_every_interface_but_loopback_unless_it_is_named() -> TestResult {
     let loopback = loopback()?;
     let on_loopback = attachment(&loopback)?;
-    let (_named, named) = node(radio(&loopback, 0)?)?;
+    let port = free_port()?;
+    let by = Discovery::LinkLocal { port };
+    let (_named, named) = node("[::]:0", alone(&loopback)?, by.clone())?;
     assert!(matches!(
         next(&named).await?,
-        BeaconEvent::AttachmentUp { attachment, .. } if attachment == on_loopback
+        BeaconEvent::AttachmentUp { attachment, addrs, .. }
+            if attachment == on_loopback && !addrs.is_empty()
     ));
-    let port = free_port()?;
-    let (_any, any) = node((Coverage::AnyInterface, Discovery::LinkLocal { port }))?;
+    let (_any, any) = node("[::]:0", Vec::new(), by)?;
     let up = drain(&any).await?;
+    let on = |event: &&BeaconEvent| matches!(event, BeaconEvent::AttachmentUp { attachment, .. } if *attachment == on_loopback);
+    let expected = BeaconEvent::AttachmentUp {
+        attachment: on_loopback,
+        addrs: Vec::new(),
+        routable: Vec::new(),
+        extra_cost: ExtraCost::default(),
+    };
+    assert_eq!(up.iter().filter(on).collect::<Vec<_>>(), [&expected]);
+
+    any.send(
+        on_loopback,
+        b"from a node that has no beacon there".to_vec(),
+    )
+    .await?;
+    LinkLocalBeacon::bind(on_loopback, port)?
+        .send(on_loopback, b"multicast".to_vec())
+        .await?;
+    assert_eq!(
+        next_datagram(&named).await?,
+        (on_loopback, b"multicast".to_vec())
+    );
+    let heard = drain(&any).await?;
     assert!(
-        up.iter().all(|event| matches!(
-            event,
-            BeaconEvent::AttachmentUp { attachment, network: NetworkName::DEFAULT, routable, .. }
-                if *attachment != on_loopback && routable.is_empty()
-        )),
-        "{up:?}"
+        !heard.iter().any(|event| matches!(event, BeaconEvent::Datagram { attachment, .. } if *attachment == on_loopback)),
+        "{heard:?}"
     );
     Ok(())
 }
 
 #[tokio::test]
 async fn an_unknown_interface_name_never_comes_up() -> TestResult {
-    let (_transport, unknown) = node(radio("no-such-if0", 0)?)?;
+    let by = Discovery::LinkLocal { port: 0 };
+    let (_transport, unknown) = node("[::]:0", alone("no-such-if0")?, by)?;
     unknown.rescan().await?;
     let events = drain(&unknown).await?;
     assert!(events.is_empty(), "{events:?}");
@@ -215,14 +235,14 @@ async fn an_unknown_interface_name_never_comes_up() -> TestResult {
 /// peer that is out of the reach of multicast may be known by one.
 #[tokio::test]
 async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() -> TestResult {
-    let (_transport, beacon) = node((Coverage::AnyInterface, Discovery::None))?;
+    let (_transport, beacon) = node("[::]:0", Vec::new(), Discovery::None)?;
     let on = AttachmentId::from_raw(7);
     for addr in ["[fe80::abcd]:7101", "[2001:db8::1]:7101", "192.0.2.1:7101"] {
         let addr: SocketAddr = addr.parse()?;
         assert_eq!(
             beacon.decode_addr(on, &encode_addr(addr)),
             Some(QuicAddr {
-                over: Over::Attachment(on),
+                over: Some(on),
                 addr
             })
         );
@@ -231,21 +251,24 @@ async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() -> 
     Ok(())
 }
 
-/// Without a list the one endpoint dials over any interface, whether or not the host has
-/// one besides loopback, so the node is on its network from the start.
+/// Nothing but the interface of the address is an attachment, whatever others the host has.
+/// It states no address of loopback, which nobody else can dial.
 #[tokio::test]
-async fn a_node_with_no_list_of_networks_is_on_the_default_one_whatever_its_interfaces()
--> TestResult {
-    let (_transport, beacon) = node((Coverage::AnyInterface, Discovery::None))?;
-    assert_eq!(
-        drain(&beacon).await?,
-        [BeaconEvent::AttachmentUp {
-            attachment: ANY_LINK,
-            network: NetworkName::DEFAULT,
-            addrs: Vec::new(),
-            routable: Vec::new(),
-        }]
-    );
+async fn a_node_that_listens_on_one_address_of_loopback_is_on_loopback_alone() -> TestResult {
+    for listen in ["127.0.0.1:0", "[::1]:0"] {
+        let (transport, beacon) = node(listen, Vec::new(), Discovery::None)?;
+        assert_eq!(
+            drain(&beacon).await?,
+            [BeaconEvent::AttachmentUp {
+                attachment: attachment(&loopback()?)?,
+                addrs: Vec::new(),
+                routable: Vec::new(),
+                extra_cost: ExtraCost::default(),
+            }],
+            "{listen}"
+        );
+        assert_ne!(transport.local_addr().port(), 0, "{listen}");
+    }
     Ok(())
 }
 

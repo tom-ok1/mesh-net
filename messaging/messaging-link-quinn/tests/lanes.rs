@@ -241,7 +241,7 @@ async fn small_while_large_crosses_at_9k6(lanes: (Lane, Lane)) -> TestResult<Pla
     let toward_a = UdpSocket::bind("127.0.0.1:0").await?;
     let toward_b = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_addr = toward_a.local_addr()?;
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let clock = Clock::default();
     let forward = RefCell::new(Direction::default());
     let played = async {
@@ -378,7 +378,7 @@ async fn messages_of_mixed_size_on_several_lanes_both_ways_arrive_whole_in_each_
 -> TestResult {
     let a = transport(1)?;
     let b = transport(2)?;
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let (dialed, accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let (mut at_a, mut at_b) = (dialed?, accepted?);
     timeout(PATIENCE, async {

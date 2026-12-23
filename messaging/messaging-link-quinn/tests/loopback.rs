@@ -6,9 +6,11 @@ use std::net::SocketAddr;
 
 use messaging_identity::public_key;
 use messaging_link::{
-    Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    AttachmentId, Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
+    PeerKey, Transport,
 };
-use messaging_link_quinn::{Over, QuicAddr, QuinnTransport};
+use messaging_link_quinn::{QuicAddr, QuinnTransport};
+use nix::net::if_::{InterfaceFlags, if_nametoindex};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -28,7 +30,7 @@ fn transport(seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
 async fn trusted_peers_authenticate_and_exchange_messages_both_ways() {
     let a = transport(1, &[1, 2]).unwrap();
     let b = transport(2, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
 
     let (dialed, accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let mut at_a = dialed.unwrap();
@@ -69,7 +71,7 @@ async fn each_end_samples_its_path_and_its_sent_packets_grow_with_traffic() -> T
     const QUIC_MIN_DATAGRAM: u64 = 1_200;
     let a = transport(1, &[1, 2])?;
     let b = transport(2, &[1, 2])?;
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let (dialed, accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let (mut at_a, mut at_b) = (dialed?, accepted?);
     let before = at_a.sender.sample().ok_or("a QUIC link sampled nothing")?;
@@ -107,7 +109,7 @@ async fn each_end_samples_its_path_and_its_sent_packets_grow_with_traffic() -> T
 async fn server_refuses_an_untrusted_dialer() {
     let stranger = transport(9, &[1, 9]).unwrap();
     let b = transport(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let (_dialed, accepted) = tokio::join!(
         async { stranger.connect(&b_addr.into()).await },
         tokio::time::timeout(PATIENCE, b.accept())
@@ -125,7 +127,7 @@ async fn a_dial_refused_for_a_key_fails_as_untrusted_at_either_end() -> TestResu
     for (dialer, server) in [((1, [1, 2]), (9, [1, 9])), ((1, [1, 9]), (9, [9, 2]))] {
         let a = transport(dialer.0, &dialer.1)?;
         let b = transport(server.0, &server.1)?;
-        let addr = b.local_addr()?;
+        let addr = b.local_addr();
         let (dialed, _accepted) = tokio::join!(
             tokio::time::timeout(PATIENCE, async { a.connect(&addr.into()).await }),
             tokio::time::timeout(PATIENCE, b.accept())
@@ -149,7 +151,7 @@ async fn a_dial_meant_for_another_member_gives_neither_end_a_link() -> TestResul
     let members = [1, 2, 3];
     let a = transport(1, &members)?;
     let b = transport(2, &members)?;
-    let addr = b.local_addr()?;
+    let addr = b.local_addr();
     let (meant, there) = (key(3), key(2));
     let (dialed, accepted) = tokio::join!(
         tokio::time::timeout(PATIENCE, async { a.connect_to(&addr.into(), &meant).await }),
@@ -177,7 +179,7 @@ async fn a_dial_meant_for_another_member_gives_neither_end_a_link() -> TestResul
 async fn oversized_message_is_refused_before_sending() {
     let a = transport(1, &[1, 2]).unwrap();
     let b = transport(2, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let (dialed, _accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let err = dialed
         .unwrap()
@@ -194,9 +196,24 @@ fn transport_at(addr: &str, seed: u8, trusted: &[u8]) -> TestResult<QuinnTranspo
     Ok(QuinnTransport::bind(addr.parse()?, [seed; 32], &trusted)?)
 }
 
-async fn exchange(from: &QuinnTransport, listener: &QuinnTransport, to: SocketAddr) -> TestResult {
+/// The number of the first interface the system flags loopback.
+fn loopback() -> TestResult<AttachmentId> {
+    let name = nix::ifaddrs::getifaddrs()?
+        .find(|entry| entry.flags.contains(InterfaceFlags::IFF_LOOPBACK))
+        .map(|entry| entry.interface_name)
+        .ok_or("no loopback interface")?;
+    Ok(AttachmentId::from_raw(if_nametoindex(name.as_str())?))
+}
+
+async fn exchange(
+    from: &QuinnTransport,
+    listener: &QuinnTransport,
+    over: AttachmentId,
+    to: SocketAddr,
+) -> TestResult {
+    let dial = from.over(over, &to.into());
     let (dialed, accepted) = tokio::join!(
-        tokio::time::timeout(PATIENCE, async { from.connect(&to.into()).await }),
+        tokio::time::timeout(PATIENCE, from.connect(&dial)),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
     let mut at_dialer = dialed??;
@@ -217,123 +234,88 @@ async fn exchange(from: &QuinnTransport, listener: &QuinnTransport, to: SocketAd
 }
 
 #[tokio::test]
-async fn a_dual_stack_listener_accepts_ipv4_and_ipv6_dials() {
-    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let v4_dialer = transport_at("127.0.0.1:0", 1, &[1, 2]).unwrap();
-    let dual_dialer = transport_at("[::]:0", 1, &[1, 2]).unwrap();
-    exchange(
-        &v4_dialer,
-        &listener,
-        SocketAddr::from(([127, 0, 0, 1], port)),
-    )
-    .await
-    .unwrap();
-    exchange(
-        &dual_dialer,
-        &listener,
-        SocketAddr::from(([127, 0, 0, 1], port)),
-    )
-    .await
-    .unwrap();
-    exchange(
-        &dual_dialer,
-        &listener,
-        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-    )
-    .await
-    .unwrap();
+async fn a_dual_stack_listener_accepts_ipv4_and_ipv6_dials() -> TestResult {
+    let listener = transport_at("[::]:0", 2, &[1, 2])?;
+    let port = listener.local_addr().port();
+    let v4_dialer = transport_at("127.0.0.1:0", 1, &[1, 2])?;
+    let dual_dialer = transport_at("[::]:0", 1, &[1, 2])?;
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    for (dialer, to) in [(&v4_dialer, v4), (&dual_dialer, v4), (&dual_dialer, v6)] {
+        exchange(dialer, &listener, loopback()?, to).await?;
+    }
+    Ok(())
 }
 
-/// The index of the interface with `fe80::1`.
-fn interface_index() -> TestResult<u32> {
+/// The interface with `fe80::1`.
+fn interface() -> TestResult<AttachmentId> {
     let name = std::env::var("MESH_LINK_LOCAL_INTERFACE")
         .map_err(|_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local")?;
-    Ok(nix::net::if_::if_nametoindex(name.as_str())?)
+    Ok(AttachmentId::from_raw(if_nametoindex(name.as_str())?))
 }
 
 #[tokio::test]
 #[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
 async fn a_dual_stack_listener_accepts_a_dial_to_a_scoped_link_local_address() {
-    let interface = interface_index().unwrap();
+    let interface = interface().unwrap();
+    let index = interface.as_raw();
     let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = listener.local_addr().port();
     let dialer = transport_at("[::]:0", 1, &[1, 2]).unwrap();
     let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
         std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
         port,
         0,
-        interface,
+        index,
     ));
-    assert_eq!(scoped.to_string(), format!("[fe80::1%{interface}]:{port}"));
-    exchange(&dialer, &listener, scoped).await.unwrap();
+    assert_eq!(scoped.to_string(), format!("[fe80::1%{index}]:{port}"));
+    exchange(&dialer, &listener, interface, scoped)
+        .await
+        .unwrap();
 }
 
 /// An announcement holds the address without a scope, which the sender cannot know: the
-/// attachment it was heard on says over which interface to dial.
+/// attachment it was heard on says over which interface to dial. Both ends of the link are
+/// on that interface.
 #[tokio::test]
 #[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
 async fn a_link_local_address_is_dialed_on_the_attachment_it_was_heard_on() -> TestResult {
-    let interface = messaging_link::AttachmentId::from_raw(interface_index()?);
+    let interface = interface()?;
     let listener = transport_at("[::]:0", 2, &[1, 2])?;
-    let port = listener.local_addr()?.port();
+    let port = listener.local_addr().port();
     let from = transport_at("[::]:0", 1, &[1, 2])?;
     let heard = QuicAddr {
-        over: Over::Attachment(interface),
+        over: Some(interface),
         addr: format!("[fe80::1]:{port}").parse()?,
     };
-    let (dialed, _accepted) = tokio::join!(
+    let (dialed, accepted) = tokio::join!(
         tokio::time::timeout(PATIENCE, from.connect(&heard)),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
-    assert_eq!(dialed??.attachment, Some(interface));
+    assert_eq!(dialed??.attachment, interface, "dialer");
+    assert_eq!(accepted??.attachment, interface, "listener");
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
-async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachment_at_both_ends() {
-    let interface = interface_index().unwrap();
-    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let from = transport_at("[::]:0", 1, &[1, 2]).unwrap();
-    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
-        std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
-        port,
-        0,
-        interface,
-    ));
-    let (dialed, accepted) = tokio::join!(
-        tokio::time::timeout(PATIENCE, async { from.connect(&scoped.into()).await }),
-        tokio::time::timeout(PATIENCE, listener.accept())
-    );
-    let on_interface = Some(messaging_link::AttachmentId::from_raw(interface));
-    assert_eq!(dialed.unwrap().unwrap().attachment, on_interface, "dialer");
-    assert_eq!(
-        accepted.unwrap().unwrap().attachment,
-        on_interface,
-        "listener"
-    );
-}
-
-#[tokio::test]
-async fn a_link_to_an_address_without_a_scope_reports_no_attachment() {
-    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let from = transport_at("[::]:0", 1, &[1, 2]).unwrap();
-    for to in [
-        SocketAddr::from(([127, 0, 0, 1], port)),
-        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+async fn a_link_over_loopback_reports_its_interface_as_the_attachment_at_both_ends() -> TestResult {
+    let interface = loopback()?;
+    for (listen, to) in [
+        ("[::]:0", "127.0.0.1"),
+        ("[::]:0", "::1"),
+        ("127.0.0.1:0", "127.0.0.1"),
+        ("[::1]:0", "::1"),
     ] {
+        let listener = transport_at(listen, 2, &[1, 2])?;
+        let to = SocketAddr::new(to.parse()?, listener.local_addr().port());
+        let from = transport_at(listen, 1, &[1, 2])?;
+        let dial = from.over(interface, &to.into());
         let (dialed, accepted) = tokio::join!(
-            tokio::time::timeout(PATIENCE, async { from.connect(&to.into()).await }),
+            tokio::time::timeout(PATIENCE, from.connect(&dial)),
             tokio::time::timeout(PATIENCE, listener.accept())
         );
-        assert_eq!(dialed.unwrap().unwrap().attachment, None, "dialer to {to}");
-        assert_eq!(
-            accepted.unwrap().unwrap().attachment,
-            None,
-            "listener from {to}"
-        );
+        assert_eq!(dialed??.attachment, interface, "dialer to {to}");
+        assert_eq!(accepted??.attachment, interface, "listener at {listen}");
     }
+    Ok(())
 }

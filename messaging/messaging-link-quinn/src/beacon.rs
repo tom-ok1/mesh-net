@@ -61,7 +61,7 @@ pub(crate) fn needs_ipv6(port: u16) -> Result<(), SetupError> {
 
 fn receiver_socket(port: u16) -> Result<UdpSocket, SetupError> {
     let socket = open_receiver(port)
-        .map_err(|error| SetupError::ipv6_socket(&error, true, DISCOVER_WITHOUT_IPV6))?;
+        .map_err(|error| SetupError::ipv6_socket(&error, DISCOVER_WITHOUT_IPV6))?;
     UdpSocket::from_std(socket.into()).map_err(SetupError::new)
 }
 
