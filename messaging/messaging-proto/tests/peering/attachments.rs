@@ -1081,7 +1081,8 @@ fn fails_seeds(d: &mut PeeringSide, from: u64, to: u64, attachment: AttachmentId
 }
 
 fn longest_gap(dialed: &[u64]) -> Option<u64> {
-    dialed.windows(2).map(|pair| pair[1] - pair[0]).max()
+    let next = dialed.iter().skip(1);
+    next.zip(dialed).map(|(next, before)| next - before).max()
 }
 
 /// A seed that answers from one attachment is dialed less and less from another where it

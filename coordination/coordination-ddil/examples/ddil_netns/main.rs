@@ -3,6 +3,7 @@ mod harness;
 mod link_digest;
 mod link_layer;
 mod netns;
+mod networks;
 mod node;
 mod plan;
 #[path = "../../tests/ddil/radio.rs"]
@@ -66,6 +67,7 @@ pub(crate) fn main() -> ExitCode {
         Ok(Mode::Node(node)) => node::main(&node),
         Ok(Mode::List) => harness::list(),
         Ok(Mode::Cleanup) => harness::cleanup(),
+        Ok(Mode::Networks(options)) => networks::main(&options),
         Ok(Mode::Play(options)) => harness::main(&options),
     };
     ExitCode::from(exit.code())

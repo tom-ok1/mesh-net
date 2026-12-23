@@ -239,6 +239,8 @@ dependencies = [
  "futures-util",
  "messaging-link-memory",
  "messaging-node",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

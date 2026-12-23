@@ -33,6 +33,21 @@ usage:
       --seed      the seed of every scenario (default 1).
       --base-port --local only: node i listens on base+i (default 47300).
   ddil_netns --list       the scenarios and profiles of the run
+  ddil_netns networks [--local] [--run NAME]... [--meshd PATH] [--app PATH]
+             [--report DIR] [--list]
+      Plays nodes with several interfaces, each a `meshd run` with the same
+      configuration file and no address of another node, and judges what their
+      `meshd dump` says and what an application on each gets through.
+      default     Linux only, as root: a namespace per node and one more whose
+                  bridges are the networks, a veth pair per interface.
+      --local     the control run alone, on any system: two nodes on loopback, one
+                  dialing the other. It shows that the harness starts, reads and
+                  judges meshd; it shows nothing of several interfaces.
+      --run       play only these (repeatable); `--list` shows them.
+      --meshd     the daemon (default: ../meshd beside this program's directory)
+      --app       the example `drone` of meshd (default: beside this program)
+      --report    where each run's log, dumps and verdict go
+                  (default: target/verify/ddil-netns/networks).
   ddil_netns --cleanup    removes the namespaces and processes a crashed run left
   ddil_netns node --index I --members RECORD,RECORD,... --seed HEX
              --listen ADDR [--dial ADDR,...] [--no-discover] [--log LEVEL]
@@ -51,6 +66,7 @@ pub(crate) enum Mode {
     Cleanup,
     Play(Options),
     Node(NodeArgs),
+    Networks(NetworkOptions),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +100,16 @@ pub(crate) struct NodeArgs {
     pub(crate) log: LevelFilter,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetworkOptions {
+    pub(crate) list: bool,
+    pub(crate) local: bool,
+    pub(crate) runs: Vec<String>,
+    pub(crate) meshd: Option<PathBuf>,
+    pub(crate) app: Option<PathBuf>,
+    pub(crate) report: PathBuf,
+}
+
 pub(crate) const DEFAULT_REPORT: &str = "target/verify/ddil-netns";
 const DEFAULT_BASE_PORT: u16 = 47_300;
 const DEFAULT_LOG: LevelFilter = LevelFilter::INFO;
@@ -93,6 +119,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
     if args.peek().map(String::as_str) == Some("node") {
         args.next();
         return node(args).map(Mode::Node);
+    }
+    if args.peek().map(String::as_str) == Some("networks") {
+        args.next();
+        return networks(args).map(Mode::Networks);
     }
     let mut options = Options {
         backend: Backend::Netns,
@@ -126,6 +156,30 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
         }
     }
     Ok(mode.unwrap_or(Mode::Play(options)))
+}
+
+fn networks(mut args: impl Iterator<Item = String>) -> Result<NetworkOptions, String> {
+    let mut options = NetworkOptions {
+        list: false,
+        local: false,
+        runs: Vec::new(),
+        meshd: None,
+        app: None,
+        report: PathBuf::from(DEFAULT_REPORT).join("networks"),
+    };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("`{arg}` needs a value"));
+        match arg.as_str() {
+            "--list" => options.list = true,
+            "--local" => options.local = true,
+            "--run" => options.runs.push(value()?),
+            "--meshd" => options.meshd = Some(PathBuf::from(value()?)),
+            "--app" => options.app = Some(PathBuf::from(value()?)),
+            "--report" => options.report = PathBuf::from(value()?),
+            other => return Err(format!("unknown networks argument `{other}`")),
+        }
+    }
+    Ok(options)
 }
 
 fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
@@ -325,6 +379,23 @@ mod tests {
             )))
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_runs_of_several_networks_take_their_own_arguments() {
+        let Ok(Mode::Networks(options)) = parse(words(
+            "networks --run E2 --run E5 --meshd m --app a --report r",
+        )) else {
+            panic!("not the networks");
+        };
+        assert_eq!(options.runs, ["E2", "E5"]);
+        assert_eq!(options.meshd, Some(PathBuf::from("m")));
+        assert_eq!(options.app, Some(PathBuf::from("a")));
+        assert_eq!(options.report, PathBuf::from("r"));
+        assert!(!options.local && !options.list);
+        assert!(parse(words("networks --run")).is_err());
+        assert!(parse(words("networks --profile clear")).is_err());
+        assert!(parse(words("--run E2")).is_err());
     }
 
     #[test]
