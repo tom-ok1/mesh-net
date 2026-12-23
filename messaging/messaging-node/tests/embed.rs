@@ -49,7 +49,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     let a = messaging_node::start(
         &MeshConfig::new(seed_a, MESH, issuer(), members),
         quic_a,
-        vec![b.bound.local_addr.into()],
+        vec![b.bound.local_addr],
         no_beacon,
     )?;
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
@@ -120,7 +120,7 @@ async fn nodes_over_quic_list_their_link_with_what_quic_measures_on_it() -> Test
     let a = messaging_node::start(
         &MeshConfig::new(seed_a, MESH, issuer(), members),
         quic_a,
-        vec![b.bound.local_addr.into()],
+        vec![b.bound.local_addr],
         no_beacon,
     )?;
     let mut running = Running::default();
