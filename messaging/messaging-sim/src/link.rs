@@ -385,6 +385,7 @@ impl Sim {
         }
         let other = l.other(i);
         self.leave(link, i);
+        self.in_flight.retain(|_, frame| frame.link != link);
         if let Some(other) = other {
             self.hang_up(link, other);
         }
@@ -404,11 +405,7 @@ impl Sim {
             .media
             .get(l.medium)
             .map_or(0, |m| m.crossing_ms(from, to, l.latency_ms));
-        let behind = l
-            .side(to)
-            .and_then(|side| l.last_arrivals.get(side)?.values().max())
-            .map_or(0, |last| last.millis_since(self.now));
-        self.after(crossing.max(behind), Datagram::Closed { to, link, local });
+        self.after(crossing, Datagram::Closed { to, link, local });
     }
 
     pub(super) fn closed_by_peer(&mut self, to: usize, link: WireId, local: LinkId) {
@@ -803,7 +800,7 @@ impl Sim {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Config, MediumKind, Network, PeeringConfig, Violation};
+    use super::super::{Config, Event, MediumKind, Network, PeeringConfig, Violation};
     use super::*;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -855,6 +852,29 @@ mod tests {
             let said = broken_by(&mut sim, &frame).ok_or("no violation")?;
             let expected = format!("to which {detached} is not attached");
             assert!(said.contains(&expected), "{said}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_on_a_link_when_an_end_closes_it_does_not_arrive() -> TestResult {
+        for closes in [false, true] {
+            let (mut sim, link) = linked_on_the_first_of_two_networks()?;
+            for (from, to) in [(0, 1), (1, 0)] {
+                sim.notify(from, to, None, b"x")?;
+            }
+            if closes {
+                let local = sim.links.get(&link).and_then(|l| l.local_at(0));
+                sim.close(0, local.ok_or("not up")?);
+            }
+            sim.run_for(1_000)?;
+            let heard = [0, 1].map(|node| {
+                let events = sim.events(node).iter();
+                events
+                    .filter(|(_, event)| matches!(event, Event::Notification { .. }))
+                    .count()
+            });
+            assert_eq!(heard, if closes { [0, 0] } else { [1, 1] });
         }
         Ok(())
     }

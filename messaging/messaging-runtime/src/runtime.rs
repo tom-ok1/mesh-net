@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messaging_link::{
-    Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, Transport,
+    Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, PeerKey, Transport,
 };
 use messaging_proto::{
     Core, CoreOutput, Dial, DialFailure, DialTarget, LANES, LaneIndex, LinkId, LinkKind, Refused,
@@ -100,6 +100,10 @@ enum Input<S, R> {
         target: DialTarget,
         why: DialFailure,
     },
+    DialClosed {
+        target: DialTarget,
+        by: PeerKey,
+    },
     Beacon(BeaconEvent),
     Received {
         link: LinkId,
@@ -119,6 +123,7 @@ impl<S, R> Input<S, R> {
         match self {
             Input::Up { .. } => "up",
             Input::DialFailed { .. } => "dial-failed",
+            Input::DialClosed { .. } => "dial-closed",
             Input::Beacon(_) => "beacon",
             Input::Received { .. } => "received",
             Input::Sent { .. } => "sent",
@@ -602,6 +607,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 }
             }
             Input::DialFailed { target, why } => self.core.dial_failed(now, target, why),
+            Input::DialClosed { target, by } => {
+                self.core.dial_closed(now, target, by.as_bytes());
+            }
             Input::Beacon(event) => self.on_beacon(now, event),
             Input::Received { link, bytes } => {
                 if let Some(attached) = self.links.get(&link) {

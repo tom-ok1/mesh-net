@@ -11,8 +11,8 @@ pub use announce::{
 };
 pub use error::{CapacityError, DecodeError, DecodeErrorKind};
 pub use frame::{
-    ChannelStamp, Class, Data, Frame, Hello, Lsa, LsaBody, LsaRequest, MAX_FRAME_LEN, Publish,
-    PublishBody, VERSION,
+    ChannelStamp, Class, Data, Frame, Hello, Lsa, LsaBody, LsaRequest, MAX_FRAME_LEN, Offer,
+    Publish, PublishBody, Round, VERSION,
 };
 pub use member::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use network::{MAX_NETWORKS, NetworkStatement, NetworkTable};

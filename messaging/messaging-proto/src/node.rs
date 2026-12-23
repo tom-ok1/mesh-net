@@ -4,6 +4,7 @@ mod links;
 mod pull;
 mod queue;
 mod refresh;
+mod release;
 mod request;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,7 +23,7 @@ pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
 
 use self::channel::Channel;
 use self::lane::Rank;
-use self::links::{Ended, Peers};
+use self::links::{Change, Ended, Peers};
 pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
 use self::refresh::Refresh;
@@ -78,16 +79,32 @@ pub enum CloseReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
-    Close {
-        link: LinkId,
-        reason: CloseReason,
-    },
+    Close { link: LinkId, reason: CloseReason },
     Event(Event),
     Diagnostic(Diagnostic),
-    Stated {
-        origin: NodeId,
-        networks: BTreeMap<NetworkName, AddrList>,
-    },
+    Stated(Statement),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Statement {
+    pub(crate) origin: NodeId,
+    pub(crate) run: u64,
+    pub(crate) seq: u64,
+    pub(crate) networks: BTreeMap<NetworkName, AddrList>,
+}
+
+impl Statement {
+    fn of(body: &LsaBody) -> Self {
+        let networks = body.networks.iter();
+        Self {
+            origin: body.origin,
+            run: body.run,
+            seq: body.seq,
+            networks: networks
+                .map(|(name, network)| (name, network.addrs.clone()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -292,16 +309,21 @@ impl Node {
         }
     }
 
-    pub(crate) fn offer_release(&mut self, id: LinkId, release: bool) {
-        let peers = self.links.offer_release(id, release);
-        self.after_adjacency_change(peers);
+    pub(crate) fn offer_release(&mut self, now: Time, id: LinkId, release: bool) {
+        let change = self.links.offer_release(id, release);
+        self.after_change(now, change);
     }
 
     pub(crate) fn retire(&mut self, now: Time, id: LinkId) {
         if now >= self.holddown_ends() || !self.restating.hastened {
-            let peers = self.links.retire(id);
-            self.after_adjacency_change(peers);
+            let change = self.links.retire(id);
+            self.after_change(now, change);
         }
+    }
+
+    pub(crate) fn give_way(&mut self, now: Time, id: LinkId) {
+        let change = self.links.give_way(id);
+        self.after_change(now, change);
     }
 
     pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
@@ -365,8 +387,8 @@ impl Node {
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(now, link, data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
-            Ok(Frame::Drained) => {
-                if self.links.hear_drained(link) {
+            Ok(Frame::Drained(round)) => {
+                if self.links.hear_drained(link, round) {
                     self.outputs.push_back(Output::Close {
                         link,
                         reason: CloseReason::Replaced,
@@ -549,8 +571,6 @@ impl Node {
 
     pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
-        let peer = self.links.peer(link)?;
-        let speaks_first = self.node_id() < peer;
         let mut sender = self.links.sending(link)?;
         let mut report = self.tally.report(&mut self.outputs);
         LANES
@@ -558,14 +578,16 @@ impl Node {
             .filter(|lane| !sender.in_flight.contains_key(lane))
             .find_map(|lane| {
                 let hello = (lane == Rank::Hello.lane())
-                    .then(|| sender.hello.take_owed())
+                    .then(|| sender.hello.take_owed(sender.release.offer()))
                     .flatten()
                     .map(Frame::Hello);
                 let queue = sender.queue.as_deref_mut();
                 let queued = || queue?.take(now, hop_decrement_ms, lane, &mut report);
                 let frame = hello.or_else(queued).or_else(|| {
-                    (lane == ORDERED && sender.hello.take_drained(speaks_first))
-                        .then_some(Frame::Drained)
+                    (lane == ORDERED)
+                        .then(|| sender.release.take_drained())
+                        .flatten()
+                        .map(Frame::Drained)
                 })?;
                 Some((lane, frame))
             })
@@ -671,15 +693,18 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
-        let Some(heard) = self.links.hear(now, link, hello) else {
+        let change = self.links.hear(now, link, hello);
+        self.after_change(now, change);
+    }
+
+    fn after_change(&mut self, now: Time, change: Option<Change>) {
+        let Some(Change { came_up, peers }) = change else {
             return;
         };
-        if heard.came_up
-            && let Some(peer) = self.links.peer(link)
-        {
+        if let Some(peer) = came_up {
             self.send_lsdb(now, peer);
         }
-        self.after_adjacency_change(heard.peers);
+        self.after_adjacency_change(peers);
     }
 
     fn send_lsdb(&mut self, now: Time, peer: NodeId) {
@@ -735,16 +760,8 @@ impl Node {
             lsa: verified,
         };
         self.flood(now, &entry, self.links.peer(from));
-        self.outputs.push_back(Output::Stated {
-            origin,
-            networks: entry
-                .lsa
-                .body()
-                .networks
-                .iter()
-                .map(|(name, network)| (name, network.addrs.clone()))
-                .collect(),
-        });
+        self.outputs
+            .push_back(Output::Stated(Statement::of(entry.lsa.body())));
         self.lsdb.insert(origin, entry);
         self.hear_statement_of(origin);
         self.recompute_routes();

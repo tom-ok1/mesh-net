@@ -11,7 +11,7 @@ use super::{
     Topology,
 };
 use crate::core::Refused;
-use crate::node::{Link, LinkId, Links, Surroundings};
+use crate::node::{CloseReason, Link, LinkId, Links, Surroundings};
 use crate::rng::SplitMix64;
 use crate::time::Time;
 
@@ -51,7 +51,6 @@ pub(super) struct Connections {
     me: NodeId,
     config: PeeringConfig,
     serves: BTreeMap<LinkId, BTreeSet<DialTarget>>,
-    replaced: BTreeSet<LinkId>,
     seeds: BTreeMap<StaticId, Seed>,
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
@@ -67,7 +66,6 @@ impl Connections {
             me,
             config,
             serves: BTreeMap::new(),
-            replaced: BTreeSet::new(),
             seeds: BTreeMap::new(),
             adaptive: match config.topology {
                 Topology::Fixed => None,
@@ -117,22 +115,34 @@ impl Connections {
         }
     }
 
+    pub(super) fn seed_closed(
+        &mut self,
+        now: Time,
+        id: StaticId,
+        peer: NodeId,
+        surroundings: &Surroundings<'_>,
+    ) {
+        let target = DialTarget::Static(id);
+        self.in_flight.remove(&target);
+        let Some(seed) = self.seeds.get_mut(&id) else {
+            return;
+        };
+        seed.reached = Some(peer);
+        let network = seed.network;
+        self.rerouted(surroundings);
+        if let Some(link) = link_to(surroundings.links, PeerOn { peer, network }) {
+            self.serves.entry(link).or_default().insert(target);
+            self.reset(target, now);
+        } else {
+            self.back_off(now, target, None);
+        }
+    }
+
     fn network_of(&self, target: DialTarget) -> Option<NetworkName> {
         match target {
             DialTarget::Static(id) => self.seeds.get(&id).map(|seed| seed.network),
             DialTarget::Peer(peer) => Some(peer.network),
         }
-    }
-
-    pub(super) fn is_linked(&self, links: &Links, peer: PeerOn) -> bool {
-        self.linked(links).any(|(_, link)| link.peer_on() == peer)
-    }
-
-    pub(super) fn links_on(&self, links: &Links, attachment: AttachmentId) -> Vec<LinkId> {
-        self.linked(links)
-            .filter(|(_, link)| link.attachment == Some(attachment))
-            .map(|(id, _)| id)
-            .collect()
     }
 
     fn limit(&self) -> usize {
@@ -174,7 +184,7 @@ impl Connections {
             };
             if schedule.next_attempt <= now
                 && !self.in_flight.contains_key(&target)
-                && !self.is_linked(links, peer)
+                && !is_linked(links, peer)
                 && self.is_dialable(peer, known, links)
             {
                 crowd.candidates.push(Candidate {
@@ -183,7 +193,7 @@ impl Connections {
                 });
             }
         }
-        for (id, link) in self.linked(links) {
+        for (id, link) in linked(links) {
             let proved = link
                 .two_way_since()
                 .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms);
@@ -193,7 +203,7 @@ impl Connections {
             }
         }
         let releases = adaptive.review(next, surroundings, &crowds);
-        for (id, link) in self.linked(links) {
+        for (id, link) in linked(links) {
             let release = releases.contains(&id);
             if link.offers_release() != release {
                 outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
@@ -212,17 +222,17 @@ impl Connections {
     }
 
     pub(super) fn is_full(&self, links: &Links, network: NetworkName) -> bool {
-        self.neighbours(links, network).len() >= self.limit()
+        neighbours(links, network).len() >= self.limit()
     }
 
     pub(super) fn is_full_with(&self, links: &Links, peer: PeerOn) -> bool {
-        let mut neighbours = self.neighbours(links, peer.network);
+        let mut neighbours = neighbours(links, peer.network);
         neighbours.insert(peer.peer);
         neighbours.len() >= self.limit()
     }
 
     pub(super) fn could_link(&self, links: &Links, peer: PeerOn) -> bool {
-        !self.is_linked(links, peer) && !self.is_full(links, peer.network)
+        !is_linked(links, peer) && !self.is_full(links, peer.network)
     }
 
     pub(super) fn link_up(
@@ -233,7 +243,7 @@ impl Connections {
         attachment: Option<AttachmentId>,
         kind: LinkKind,
         links: &Links,
-    ) -> Result<(Link, Option<LinkId>), Refused> {
+    ) -> Result<(Link, Vec<PeeringOutput>), Refused> {
         let (own_target, dialed_by) = match kind {
             LinkKind::Dialed(target) => (Some(target), self.me),
             LinkKind::Accepted => (None, peer.peer),
@@ -248,8 +258,8 @@ impl Connections {
             self.back_off(now, target, Some(DialFailure::Unreachable));
             return Err(Refused::OtherNetwork { peer: peer.peer });
         }
-        if !self.is_linked(links, peer)
-            && (self.neighbours(links, peer.network).len() >= messaging_wire::MAX_NEIGHBORS
+        if !is_linked(links, peer)
+            && (neighbours(links, peer.network).len() >= messaging_wire::MAX_NEIGHBORS
                 || (!is_static && self.is_full(links, peer.network)))
         {
             if let Some(target @ DialTarget::Static(_)) = own_target {
@@ -269,19 +279,28 @@ impl Connections {
             .into_iter()
             .filter(|target| self.targets.contains_key(target))
             .collect();
-        let rival = self
-            .linked(links)
-            .find(|(_, link)| link.peer_on() == peer)
-            .map(|(old, link)| (old, link.dialed_by(self.me)));
-        let (kept, closed) = match rival {
-            Some((old, old_dialed_by)) if old_dialed_by < dialed_by => (old, Some(id)),
-            Some((old, _)) => (id, Some(old)),
-            None => (id, None),
+        let close = |link| PeeringOutput::Close {
+            link,
+            reason: CloseReason::Replaced,
         };
-        if let Some(closed) = closed {
-            serves.extend(self.serves.remove(&closed).unwrap_or_default());
-            self.replaced.insert(closed);
-        }
+        let rival = linked(links).find(|(_, link)| link.peer_on() == peer);
+        let (kept, rivals) = match rival {
+            None => (id, Vec::new()),
+            Some((old, link)) if link.dialed_by(self.me) < dialed_by => (old, vec![close(id)]),
+            Some((old, link)) => {
+                let yielding = links.iter().filter(|(_, link)| link.gives_way());
+                let mut rivals: Vec<PeeringOutput> = yielding
+                    .filter(|(_, link)| link.peer_on() == peer)
+                    .map(|(older, _)| close(older))
+                    .collect();
+                rivals.push(if link.is_heard() {
+                    PeeringOutput::GiveWay { link: old }
+                } else {
+                    close(old)
+                });
+                (id, rivals)
+            }
+        };
         if !serves.is_empty() {
             self.serves.entry(kept).or_default().append(&mut serves);
         }
@@ -289,10 +308,7 @@ impl Connections {
             schedule.not_before = now;
         }
         self.due_now(now, DialTarget::Peer(peer));
-        Ok((
-            Link::new(peer.peer, attachment, peer.network, kind, now),
-            closed,
-        ))
+        Ok((Link::new(self.me, peer, attachment, kind, now), rivals))
     }
 
     #[must_use]
@@ -307,22 +323,21 @@ impl Connections {
         if let Some(adaptive) = &mut self.adaptive {
             adaptive.disconnected(id);
         }
-        if self.replaced.remove(&id) {
+        let served = self.serves.remove(&id).unwrap_or_default();
+        let peer = link.peer_on();
+        if let Some(rival) = link_to(links, peer) {
+            self.serves.entry(rival).or_default().extend(served);
             return None;
         }
         let stable = link
             .adjacent_at
             .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms);
-        for target in self.serves.remove(&id).unwrap_or_default() {
+        for target in served {
             if stable {
                 self.reset(target, now);
             } else {
                 self.back_off(now, target, None);
             }
-        }
-        let peer = link.peer_on();
-        if self.is_linked(links, peer) {
-            return None;
         }
         if known.is_found(peer) {
             self.leave_first_dial_to_lower(now, peer);
@@ -357,7 +372,7 @@ impl Connections {
         }
         self.back_off(now, target, Some(why));
         if let DialTarget::Peer(peer) = target
-            && !self.is_linked(links, peer)
+            && !is_linked(links, peer)
         {
             self.bring_untried_forward(now, peer, known);
         }
@@ -404,7 +419,7 @@ impl Connections {
                 if waiting
                     && self.dials_what_it_hears(peer, known)
                     && known.announced_an_address(peer)
-                    && !self.is_linked(links, peer)
+                    && !is_linked(links, peer)
                 {
                     self.due_now(now, DialTarget::Peer(peer));
                 }
@@ -424,7 +439,7 @@ impl Connections {
             self.reselect(now, known);
         }
         self.forget_tried(known);
-        if self.is_linked(links, peer) {
+        if is_linked(links, peer) {
             return;
         }
         if matches!(found, Found::First) {
@@ -625,10 +640,10 @@ impl Connections {
             .keys()
             .filter(|target| match target {
                 DialTarget::Static(_) => false,
-                DialTarget::Peer(peer) => peer.network == network && !self.is_linked(links, *peer),
+                DialTarget::Peer(peer) => peer.network == network && !is_linked(links, *peer),
             })
             .count();
-        self.neighbours(links, network).len() + dialing < self.limit()
+        neighbours(links, network).len() + dialing < self.limit()
     }
 
     pub(super) fn candidates(&self, now: Time, known: &Known, links: &Links) -> Vec<PeerCandidate> {
@@ -664,7 +679,7 @@ impl Connections {
     fn state(&self, now: Time, target: DialTarget, known: &Known, links: &Links) -> CandidateState {
         let Some(schedule) = self.targets.get(&target) else {
             return match target {
-                DialTarget::Peer(peer) if self.is_linked(links, peer) => CandidateState::Linked,
+                DialTarget::Peer(peer) if is_linked(links, peer) => CandidateState::Linked,
                 DialTarget::Peer(_) | DialTarget::Static(_) => CandidateState::NotSelected,
             };
         };
@@ -690,7 +705,7 @@ impl Connections {
             DialTarget::Static(id) => return self.seed_held(id, known, links),
             DialTarget::Peer(peer) => peer,
         };
-        if self.is_linked(links, peer) {
+        if is_linked(links, peer) {
             return Some(CandidateState::Linked);
         }
         if !self.is_dialable(peer, known, links) {
@@ -716,7 +731,7 @@ impl Connections {
         let seed = self.seeds.get(&id)?;
         let is_linked = seed.reached.is_some_and(|peer| {
             let network = seed.network;
-            self.is_linked(links, PeerOn { peer, network })
+            is_linked(links, PeerOn { peer, network })
         });
         if is_linked {
             return Some(CandidateState::Linked);
@@ -745,7 +760,7 @@ impl Connections {
 
     fn is_dialable(&self, peer: PeerOn, known: &Known, links: &Links) -> bool {
         (known.is_found(peer) || (self.initiates(peer.peer) && known.announced_an_address(peer)))
-            && !self.is_linked(links, peer)
+            && !is_linked(links, peer)
             && !self.is_left_to_a_seed(peer)
     }
 
@@ -756,15 +771,33 @@ impl Connections {
             VecDeque::new()
         }
     }
+}
 
-    fn linked<'a>(&'a self, links: &'a Links) -> impl Iterator<Item = (LinkId, &'a Link)> {
-        links.iter().filter(|(id, _)| !self.replaced.contains(id))
-    }
+fn linked(links: &Links) -> impl Iterator<Item = (LinkId, &Link)> {
+    links.iter().filter(|(_, link)| !link.gives_way())
+}
 
-    fn neighbours(&self, links: &Links, network: NetworkName) -> BTreeSet<NodeId> {
-        self.linked(links)
-            .filter(|(_, link)| link.network == network && !link.is_retiring())
-            .map(|(_, link)| link.peer)
-            .collect()
-    }
+pub(super) fn is_linked(links: &Links, peer: PeerOn) -> bool {
+    link_to(links, peer).is_some()
+}
+
+fn link_to(links: &Links, peer: PeerOn) -> Option<LinkId> {
+    let mut both = links.iter().filter(|(_, link)| link.peer_on() == peer);
+    both.next().map(|(id, _)| id)
+}
+
+pub(super) fn links_on(links: &Links, attachment: AttachmentId) -> Vec<LinkId> {
+    links
+        .iter()
+        .filter(|(_, link)| link.attachment == Some(attachment))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn neighbours(links: &Links, network: NetworkName) -> BTreeSet<NodeId> {
+    links
+        .iter()
+        .filter(|(_, link)| link.network == network)
+        .map(|(_, link)| link.peer)
+        .collect()
 }

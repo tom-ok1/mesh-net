@@ -9,10 +9,11 @@ mod announcements;
 mod connections;
 mod found;
 mod networks;
+mod rivals;
 
 use std::collections::BTreeMap;
 
-use messaging_identity::{Membership, NodeKey};
+use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, Dial, DialFailure,
     DialTarget, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, NetworkName, PeerOn,
@@ -188,10 +189,34 @@ impl PeeringSide {
         if let Some(given) = self.given.get(&link).copied() {
             let hello = Frame::Hello(Hello {
                 heard: true,
-                release: false,
+                release: None,
             });
             self.core.receive(now, given, &hello.encode());
         }
+    }
+
+    /// Hands the node `frame` on `link`.
+    fn hears(&mut self, now: Time, link: LinkId, frame: &Frame) {
+        if let Some(given) = self.given.get(&link).copied() {
+            self.core.receive(now, given, &frame.encode());
+        }
+    }
+
+    /// The frames the node has for `link`.
+    fn says(&mut self, now: Time, link: LinkId) -> TestResult<Vec<Frame>> {
+        let given = *self.given.get(&link).ok_or("no such link")?;
+        let mut frames = Vec::new();
+        while let Some((sending, bytes)) = self.core.poll_transmit(now, given) {
+            self.core.sent(now, sending);
+            frames.push(Frame::decode(&bytes)?);
+        }
+        Ok(frames)
+    }
+
+    /// The link that what is for `peer` leaves on, if it is a neighbour.
+    fn sends_on(&self, peer: NodeId) -> Option<LinkId> {
+        let route = self.core.routes().into_iter().find(|to| to.dst == peer)?;
+        self.named.get(&LinkId::from_raw(route.link)).copied()
     }
 
     fn link_down(&mut self, now: Time, link: LinkId) {
@@ -205,11 +230,24 @@ impl PeeringSide {
         &mut self,
         now: Time,
         link: LinkId,
+        statement: (u8, u64, u32),
+        networks: NetworkTable,
+    ) -> TestResult {
+        self.states_in_run(1, now, link, statement, networks)
+    }
+
+    /// Like [`states`](Self::states), in run `run` of the seed.
+    fn states_in_run(
+        &mut self,
+        run: u64,
+        now: Time,
+        link: LinkId,
         (origin, seq, lifetime_ms): (u8, u64, u32),
         networks: NetworkTable,
     ) -> TestResult {
         let given = *self.given.get(&link).ok_or("no such link")?;
-        let lsa = key(origin)?.sign_lsa(seq, 1, networks, Subscriptions::default(), lifetime_ms);
+        let nothing = Subscriptions::default();
+        let lsa = key(origin)?.sign_lsa(seq, run, networks, nothing, lifetime_ms);
         let frame = Frame::Lsa(lsa.into_lsa());
         self.core.receive(now, given, &frame.encode());
         Ok(())
@@ -223,6 +261,11 @@ impl PeeringSide {
     /// The dial of `target` reached a key the link layer did not trust.
     fn dial_untrusted(&mut self, now: Time, target: DialTarget) {
         self.core.dial_failed(now, target, DialFailure::Untrusted);
+    }
+
+    /// The dial of `target` reached `by`, which closed it before it was a link.
+    fn dial_closed(&mut self, now: Time, target: DialTarget, by: u8) {
+        self.core.dial_closed(now, target, &public_key([by; 32]));
     }
 
     fn handle_timeout(&mut self, now: Time) {

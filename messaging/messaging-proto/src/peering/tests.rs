@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use messaging_identity::NodeKey;
 use messaging_testkit::{members, on_default, on_network};
 use messaging_wire::{
-    AddrList, Announce, Class, Cost, Data, Event, Frame, Hello, LsaBody, NetworkTable, NodeId,
-    Payload, Subscriptions,
+    AddrList, Announce, ChannelId, ChannelStamp, Class, Cost, Data, Event, Frame, Hello, LsaBody,
+    NetworkTable, NodeId, Offer, Payload, Round, Subscriptions,
 };
 
 use model::{AttachmentId, CandidateState, NetworkName};
@@ -212,11 +213,12 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
 }
 
 const CROWD: u8 = 16;
+const OFFER_OF_A_PEER: Offer = Offer::from_raw(40);
 
 fn hears(node: &mut Node, now: Time, release: bool) {
     let hello = Frame::Hello(Hello {
         heard: true,
-        release,
+        release: release.then_some(OFFER_OF_A_PEER),
     })
     .encode();
     let links: Vec<LinkId> = node.links().iter().map(|(link, _)| link).collect();
@@ -341,7 +343,7 @@ fn review(node: &mut Node, peering: &mut Peering, now: Time) -> (Vec<LinkId>, Ve
     for output in drain(peering) {
         match output {
             PeeringOutput::OfferRelease { link, release } => {
-                node.offer_release(link, release);
+                node.offer_release(now, link, release);
                 offered.extend(release.then_some(link));
             }
             PeeringOutput::Retire { link } => {
@@ -349,6 +351,7 @@ fn review(node: &mut Node, peering: &mut Peering, now: Time) -> (Vec<LinkId>, Ve
                 retired.push(link);
             }
             PeeringOutput::Close { .. }
+            | PeeringOutput::GiveWay { .. }
             | PeeringOutput::Announce { .. }
             | PeeringOutput::Dial(_) => {}
         }
@@ -416,6 +419,13 @@ fn taken(node: &mut Node, now: Time, link: LinkId) -> TestResult<Vec<Frame>> {
     Ok(frames)
 }
 
+fn drained(frames: &[Frame]) -> Option<Round> {
+    match frames.last() {
+        Some(Frame::Drained(round)) => Some(*round),
+        _ => None,
+    }
+}
+
 fn is_closed(node: &mut Node, link: LinkId) -> bool {
     std::iter::from_fn(|| node.poll_output())
         .any(|output| matches!(output, Output::Close { link: closed, .. } if closed == link))
@@ -467,7 +477,8 @@ fn a_retiring_link_closes_once_both_ends_said_that_nothing_follows() -> TestResu
         })
         .collect();
     assert_eq!(bodies, [b"before"]);
-    assert_eq!(said.last(), Some(&Frame::Drained));
+    let round = drained(&said).ok_or("not said that nothing follows")?;
+    assert_eq!(round.higher, OFFER_OF_A_PEER);
     assert!(!is_closed(&mut node, link));
 
     let late = Frame::Data(Data {
@@ -482,7 +493,7 @@ fn a_retiring_link_closes_once_both_ends_said_that_nothing_follows() -> TestResu
     let handed = std::iter::from_fn(|| node.poll_output())
         .any(|output| matches!(output, Output::Event(Event::Notification { .. })));
     assert!(handed, "what arrived on a retiring link was dropped");
-    node.receive(now, link, &Frame::Drained.encode());
+    node.receive(now, link, &Frame::Drained(round).encode());
     assert!(is_closed(&mut node, link));
     Ok(())
 }
@@ -492,17 +503,65 @@ fn a_retiring_link_whose_peer_withdraws_is_used_again() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
     let (link, peer, now) = retired(&mut node, &mut peering)?;
     node.state_changes(now);
-    taken(&mut node, now, link)?;
+    let round = drained(&taken(&mut node, now, link)?).ok_or("not drained")?;
     assert!(!is_a_neighbour(&node, peer));
 
     hears(&mut node, now, false);
     let later = now.plus_millis(Config::default().lsa_holddown_ms);
     node.handle_timeout(later);
     assert!(is_a_neighbour(&node, peer));
-    node.receive(later, link, &Frame::Drained.encode());
+    node.receive(later, link, &Frame::Drained(round).encode());
     assert!(!is_closed(&mut node, link));
     let frames = taken(&mut node, later, link)?;
-    assert!(!frames.contains(&Frame::Drained), "{frames:?}");
+    assert_eq!(drained(&frames), None, "{frames:?}");
+    Ok(())
+}
+
+#[test]
+fn what_was_stated_while_a_link_was_retiring_crosses_it_once_it_is_used_again() -> TestResult {
+    for peer_withdraws in [false, true] {
+        let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+        let (link, peer, now) = retired(&mut node, &mut peering)?;
+        node.state_changes(now);
+        taken(&mut node, now, link)?;
+        let far = (2..=CROWD).find(|seed| id(*seed) != peer).ok_or("alone")?;
+        let states = on_default([id(1)])?;
+        let lsa = key(far)?.sign_lsa(2, 1, states, Subscriptions::default(), 120_000);
+        let arrives_on = link_on(ATTACHMENT, far);
+        node.receive(now, arrives_on, &Frame::Lsa(lsa.into_lsa()).encode());
+        assert_eq!(taken(&mut node, now, link)?, []);
+
+        if peer_withdraws {
+            hears(&mut node, now, false);
+        } else {
+            node.offer_release(now, link, false);
+        }
+        let frames = taken(&mut node, now, link)?;
+        let newer = |frame: &Frame| matches!(frame, Frame::Lsa(lsa) if lsa.body.origin == id(far) && lsa.body.seq == 2);
+        assert!(frames.iter().any(newer), "{peer_withdraws}: {frames:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nothing_follows_on_a_link_on_which_that_was_said() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let (link, peer, now) = retired(&mut node, &mut peering)?;
+    assert!(drained(&taken(&mut node, now, link)?).is_some());
+    let of_an_unknown_run = Frame::Data(Data {
+        src: peer,
+        dst: node.node_id(),
+        ttl: 5,
+        class: Class::Notification,
+        channel: Some(ChannelStamp {
+            id: ChannelId::from_bytes([1; 16]),
+            run: 99,
+            number: NonZeroU64::MIN,
+        }),
+        payload: payload(b"x")?,
+    });
+    node.receive(now, link, &of_an_unknown_run.encode());
+    assert_eq!(taken(&mut node, now, link)?, []);
     Ok(())
 }
 
@@ -527,7 +586,7 @@ fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
     hears(&mut node, stated, true);
     node.state_changes(stated);
     let retiring = LinkId::from_raw(2);
-    node.offer_release(retiring, true);
+    node.offer_release(stated, retiring, true);
     drop(node.link_down(stated, LinkId::from_raw(3)));
     node.state_changes(stated);
     node.retire(stated.plus_millis(1), retiring);
@@ -542,12 +601,12 @@ fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
 fn a_retiring_link_says_that_nothing_follows_again_until_it_closes() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
     let (link, _, now) = retired(&mut node, &mut peering)?;
-    assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
-    assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
+    let round = drained(&taken(&mut node, now, link)?).ok_or("not drained")?;
+    assert_eq!(drained(&taken(&mut node, now, link)?), None);
     let later = now.plus_millis(Config::default().hello_interval_ms);
     hears(&mut node, later, true);
-    assert_eq!(taken(&mut node, later, link)?.last(), Some(&Frame::Drained));
-    node.receive(later, link, &Frame::Drained.encode());
+    assert_eq!(drained(&taken(&mut node, later, link)?), Some(round));
+    node.receive(later, link, &Frame::Drained(round).encode());
     assert!(is_closed(&mut node, link));
     Ok(())
 }
@@ -575,17 +634,26 @@ fn higher_id_answers(early: bool) -> TestResult {
     node.link_up(Time::ZERO, link, up);
     let now = Time::from_millis(2_000);
     hears(&mut node, now, !early);
-    node.offer_release(link, true);
+    node.offer_release(now, link, true);
+    let offers = taken(&mut node, now, link)?;
+    let mine = offers.iter().find_map(|frame| match frame {
+        Frame::Hello(hello) => hello.release,
+        _ => None,
+    });
+    let round = Round {
+        lower: OFFER_OF_A_PEER,
+        higher: mine.ok_or("nothing offered")?,
+    };
     if early {
-        node.receive(now, link, &Frame::Drained.encode());
+        node.receive(now, link, &Frame::Drained(round).encode());
         hears(&mut node, now, true);
         node.retire(now, link);
     } else {
         node.retire(now, link);
-        assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
-        node.receive(now, link, &Frame::Drained.encode());
+        assert_eq!(drained(&taken(&mut node, now, link)?), None);
+        node.receive(now, link, &Frame::Drained(round).encode());
     }
-    assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
+    assert_eq!(drained(&taken(&mut node, now, link)?), Some(round));
     assert!(!is_closed(&mut node, link), "the higher id closed");
     Ok(())
 }

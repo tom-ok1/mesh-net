@@ -11,8 +11,8 @@ use std::ops::Range;
 
 use messaging_proto::Topology;
 use messaging_sim::{
-    Config, Event, MediumKind, Network, NetworkName, Path, PeeringConfig, Sim, SplitMix64, Time,
-    Violation,
+    ChannelId, Config, Diagnostic, Event, MediumKind, Network, NetworkName, Path, PeeringConfig,
+    Sim, SplitMix64, Time, Violation,
 };
 use messaging_wire::Topic;
 
@@ -944,6 +944,111 @@ fn a_loss_is_stated_before_messages_go_round_unless_it_is_the_second_in_a_hold_d
     Ok(())
 }
 
+/// Two nodes with the same two seeds on a routed network, and the one with the higher id
+/// `head_start_ms` before the other. Both dial the other as a seed, and the lower id closes
+/// the link the higher dialed before the dial is through there. The higher has its answer:
+/// it dials that seed no more while the two are linked.
+#[test]
+fn a_seed_whose_node_is_linked_already_is_not_dialed_again() -> TestResult {
+    let mut again = Vec::new();
+    for topology in [Topology::Adaptive, Topology::Fixed] {
+        for head_start_ms in [0, 100, 5_000, 30_000] {
+            for seed in 0..10 {
+                let wan = Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1]);
+                let peering = PeeringConfig {
+                    topology,
+                    ..PeeringConfig::default()
+                };
+                let mut sim = Sim::with_fleet(seed, 2, Config::default(), peering, &[wan])?;
+                sim.set_path(0, Path::new(40, 5, 0)?);
+                let higher = usize::from(sim.id(0) < sim.id(1));
+                sim.attach(higher, 0);
+                sim.run_for(head_start_ms)?;
+                sim.attach(1 - higher, 0);
+                sim.run_for(60_000)?;
+                assert_eq!(sim.links_between(0, 1).len(), 1);
+                let before = sim.dial_attempts(0, 1);
+                sim.run_for(300_000)?;
+                let dials = sim.dial_attempts(0, 1) - before;
+                if dials > 0 {
+                    again.push((topology, head_start_ms, seed, dials));
+                }
+            }
+        }
+    }
+    assert_eq!(again, [], "dials in five minutes at rest");
+    Ok(())
+}
+
+/// Six nodes come onto a routed network `apart_ms` after one another, `latency_ms` one
+/// way, and dial its two seeds and each other, so that some pairs end up with a link from
+/// either side. From the start every node sends to every other it has a route to, every
+/// 20 ms. Gives the links made, the messages sent and how many of them were lost.
+fn sent_while_joining(
+    seed: u64,
+    latency_ms: u64,
+    apart_ms: u64,
+    topology: Topology,
+) -> TestResult<(u64, usize, usize)> {
+    const NODES: usize = 6;
+    let networks = [Network::new("wan", 50, MediumKind::Routed)?.seeded_by([0, 1])];
+    let mut sim = fleet(seed, NODES, false, topology, &networks)?;
+    sim.set_path(0, Path::new(latency_ms, 0, 0)?);
+    let mut sent = 0;
+    for ms in (0..30_000).step_by(20) {
+        for node in 0..NODES {
+            if ms == u64::try_from(node)? * apart_ms {
+                sim.attach(node, 0);
+            }
+        }
+        for (from, to) in pairs(NODES) {
+            sent += usize::from(sim.notify(from, to, None, b"x").is_ok());
+        }
+        sim.run_for(20)?;
+    }
+    sim.run_for(3_000)?;
+    for (a, b) in pairs(NODES) {
+        assert_eq!(sim.links_between(a, b).len(), 1, "{a} and {b}, seed {seed}");
+    }
+    let heard: usize = (0..NODES)
+        .map(|node| {
+            let events = sim.events(node).iter();
+            events
+                .filter(|(_, event)| matches!(event, Event::Notification { .. }))
+                .count()
+        })
+        .sum();
+    Ok((sim.links_created(), sent, sent - heard))
+}
+
+/// Every ordered pair of `n` nodes.
+fn pairs(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n).flat_map(move |a| (0..n).filter(move |b| *b != a).map(move |b| (a, b)))
+}
+
+/// Of two links between a pair one gives way, and it may have carried for a while by the
+/// time the other is up. No message is lost with it, and one link stays.
+#[test]
+fn of_two_links_between_a_pair_the_one_that_gives_way_loses_no_message() -> TestResult {
+    for topology in [Topology::Adaptive, Topology::Fixed] {
+        for latency_ms in [40, 300] {
+            let (mut spare, mut lost) = (0, 0);
+            for (seed, apart_ms) in (0..6).flat_map(|seed| [(seed, 20), (seed, 200), (seed, 1_000)])
+            {
+                let (links, _, missing) = sent_while_joining(seed, latency_ms, apart_ms, topology)?;
+                spare += links - 15;
+                lost += missing;
+            }
+            assert!(spare > 5, "only {spare} pairs had two links");
+            assert_eq!(
+                lost, 0,
+                "at {latency_ms} ms, {topology:?}, {spare} links gave way"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Eleven nodes at rest on a routed network, `latency_ms` one way, and a twelfth that
 /// joins: the links that become redundant are released while every node sends to
 /// another every 50 ms for a minute. Gives the links released and what was lost.
@@ -1003,6 +1108,178 @@ fn a_released_link_loses_none_of_the_messages_on_it() -> TestResult {
             lost.len(),
             lost.first()
         );
+    }
+    Ok(())
+}
+
+const CHANNEL: ChannelId = ChannelId::from_bytes([7; 16]);
+/// How often a node sends to another on the channel, in the tests of what overtakes what.
+const SENT_EVERY_MS: u64 = 20;
+
+/// What became of the notifications sent on a channel. Each was handed over, dropped as
+/// stale since a newer one came first, or lost.
+#[derive(Debug, Default)]
+struct OnChannel {
+    sent: usize,
+    stale: usize,
+    lost: usize,
+}
+
+impl OnChannel {
+    /// Of `sent` notifications, on the channel and nowhere else.
+    fn of(sim: &Sim, sent: usize) -> Self {
+        let handed_over = |node: usize| {
+            let events = sim.events(node).iter();
+            events
+                .filter(|(_, event)| matches!(event, Event::Notification { .. }))
+                .count()
+        };
+        let stale = |node: usize| {
+            let dropped = sim.diagnostics(node).iter();
+            dropped
+                .filter(|(_, why)| matches!(why, Diagnostic::StaleNotification { .. }))
+                .count()
+        };
+        let heard: usize = (0..sim.len()).map(handed_over).sum();
+        let stale = (0..sim.len()).map(stale).sum();
+        Self {
+            sent,
+            stale,
+            lost: sent - heard - stale,
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.sent += other.sent;
+        self.stale += other.stale;
+        self.lost += other.lost;
+    }
+}
+
+fn open_channels(sim: &mut Sim) -> TestResult {
+    for (a, b) in pairs(sim.len()) {
+        sim.open_channel(a, b, CHANNEL)?;
+    }
+    Ok(())
+}
+
+/// Two nodes send to each other over a dear network, `old_ms` one way, when a cheaper one,
+/// `new_ms` one way, comes up and takes over.
+fn a_cheaper_network_takes_over(seed: u64, old_ms: u64, new_ms: u64) -> TestResult<OnChannel> {
+    let networks = [
+        Network::new("dear", 50, MediumKind::Routed)?.seeded_by([0, 1]),
+        Network::new("cheap", 10, MediumKind::Routed)?.seeded_by([0, 1]),
+    ];
+    let mut sim = fleet(seed, 2, false, Topology::Adaptive, &networks)?;
+    for (medium, latency_ms) in [old_ms, new_ms].into_iter().enumerate() {
+        sim.set_path(medium, Path::new(latency_ms, 0, 0)?);
+    }
+    attach(&mut sim, 0..2, 0);
+    open_channels(&mut sim)?;
+    settled(&mut sim, 30_000)?;
+    let mut sent = 0;
+    for ms in (0..10_000).step_by(usize::try_from(SENT_EVERY_MS)?) {
+        if ms == 2_000 {
+            attach(&mut sim, 0..2, 1);
+        }
+        for (from, to) in pairs(2) {
+            sim.notify(from, to, Some(CHANNEL), b"x")?;
+            sent += 1;
+        }
+        sim.run_for(SENT_EVERY_MS)?;
+    }
+    sim.run_for(3_000)?;
+    assert_eq!(crossed_last(&sim), Some(networks[1].name));
+    Ok(OnChannel::of(&sim, sent))
+}
+
+/// The network the last notification crossed.
+fn crossed_last(sim: &Sim) -> Option<NetworkName> {
+    sim.crossings().last().map(|crossing| crossing.network)
+}
+
+/// A cheaper network carries as soon as its link is two-way. What the old link still
+/// carries then arrives after newer messages if the new network is faster by more than the
+/// time between two messages. It is that much each way and no more, and none is lost.
+#[test]
+fn a_cheaper_network_that_takes_over_overtakes_only_what_the_old_one_still_carried() -> TestResult {
+    for (old_ms, new_ms) in [(300, 5), (150, 5), (40, 5), (5, 300)] {
+        let mut on_channel = OnChannel::default();
+        for seed in SEEDS {
+            on_channel.add(&a_cheaper_network_takes_over(seed, old_ms, new_ms)?);
+        }
+        report!("{old_ms} ms, then a cheaper {new_ms} ms: {on_channel:?}");
+        let ahead = u64::saturating_sub(old_ms, new_ms) / SENT_EVERY_MS;
+        let switches = 2 * (SEEDS.end - SEEDS.start);
+        assert_eq!(on_channel.lost, 0);
+        assert!(
+            (ahead * switches..=(ahead + 1) * switches).contains(&u64::try_from(on_channel.stale)?)
+                && (ahead > 0 || on_channel.stale == 0),
+            "{old_ms} ms, then {new_ms} ms: {on_channel:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Eleven nodes at rest on two networks, each of a latency and a cost, and a twelfth that
+/// joins, so that links are released on both. Each node sends to the next three all along.
+fn released_on_two_networks(seed: u64, of: [(u64, u16); 2]) -> TestResult<(usize, OnChannel)> {
+    let [(_, first), (_, second)] = of;
+    let networks = [
+        Network::new("one", first, MediumKind::Routed)?.seeded_by([0, 1]),
+        Network::new("two", second, MediumKind::Routed)?.seeded_by([0, 1]),
+    ];
+    let mut sim = fleet(seed, 12, false, Topology::Adaptive, &networks)?;
+    for (medium, (latency_ms, _)) in of.into_iter().enumerate() {
+        sim.set_path(medium, Path::new(latency_ms, 0, 0)?);
+        attach(&mut sim, 0..11, medium);
+    }
+    open_channels(&mut sim)?;
+    settled(&mut sim, 60_000)?;
+    for medium in 0..2 {
+        sim.attach(11, medium);
+    }
+    let (mut links, mut released, mut sent) = (sim.up_links(), 0, 0);
+    for _ in 0..60_000 / SENT_EVERY_MS {
+        for (from, next) in (0..11).flat_map(|from| (1..=3).map(move |next| (from, next))) {
+            sim.notify(from, (from + next) % 11, Some(CHANNEL), b"x")?;
+            sent += 1;
+        }
+        sim.run_for(SENT_EVERY_MS)?;
+        let up = sim.up_links();
+        released += links.iter().filter(|link| !up.contains(link)).count();
+        links = up;
+    }
+    sim.run_for(3_000)?;
+    Ok((released, OnChannel::of(&sim, sent)))
+}
+
+/// A link that is released is drained, so no message is lost with it. Those that follow
+/// may take a faster way and overtake it, on this link or further along, and then a channel
+/// drops the older one as stale, as whenever a route changes. Between networks where the
+/// ways that are left are no faster nothing is dropped.
+#[test]
+fn links_released_on_two_networks_lose_no_message_that_no_newer_one_overtook() -> TestResult {
+    for (of, may_overtake) in [
+        ([(300, 10), (5, 15)], true),
+        ([(150, 10), (5, 50)], true),
+        ([(5, 10), (150, 50)], false),
+    ] {
+        let (mut released, mut on_channel) = (0, OnChannel::default());
+        for seed in 0..4 {
+            let (links, messages) = released_on_two_networks(seed, of)?;
+            released += links;
+            on_channel.add(&messages);
+        }
+        report!("(ms, cost) {of:?}: {released} links released, {on_channel:?}");
+        assert!(released > 50, "only {released} links were released");
+        assert_eq!(on_channel.lost, 0, "{of:?}");
+        let most = if may_overtake {
+            on_channel.sent / 100
+        } else {
+            0
+        };
+        assert!(on_channel.stale <= most, "{of:?}: {on_channel:?}");
     }
     Ok(())
 }

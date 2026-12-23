@@ -525,8 +525,8 @@ impl Sim {
             }
             None => {
                 let target = dialing.dial.target();
-                let why = DialFailure::Unreachable;
-                self.after(back, Datagram::DialFailed { from, target, why });
+                let by = to;
+                self.after(back, Datagram::DialClosed { from, target, by });
             }
         }
         self.drain(to);
@@ -544,7 +544,7 @@ impl Sim {
         if !self.carried(medium, from, to) {
             self.ring_again(dialing);
         } else if !accepted {
-            self.dial_failed(from, target, DialFailure::Unreachable);
+            self.dial_closed(from, target, to);
         } else if let Some(local) = self.meet(from, to, medium, LinkKind::Dialed(target)) {
             self.links_opened += 1;
             self.begin(link, from, local);

@@ -244,6 +244,25 @@ impl Core {
         self.settle(now);
     }
 
+    pub fn dial_closed(&mut self, now: Time, target: DialTarget, key: &[u8; 32]) {
+        let me = self.node.node_id();
+        match (target, self.node.membership().node_of(key)) {
+            (DialTarget::Static(id), Some(peer)) if peer == me => {
+                self.peering.reached_itself(now, id);
+            }
+            (DialTarget::Static(id), Some(peer)) => {
+                self.peering
+                    .seed_closed(now, id, peer, &self.node.surroundings());
+            }
+            (_, peer) => {
+                let why = peer.map_or(DialFailure::Untrusted, |_| DialFailure::Unreachable);
+                self.peering
+                    .dial_failed(now, target, why, self.node.links());
+            }
+        }
+        self.settle(now);
+    }
+
     pub fn handle_timeout(&mut self, now: Time) {
         self.node.handle_timeout(now);
         if self.peering.review_due(now) {
@@ -478,9 +497,8 @@ impl Core {
                     ended.push(link);
                     self.outputs.push_back(CoreOutput::Close { link, reason });
                 }
-                node::Output::Stated { origin, networks } => {
-                    self.peering
-                        .stated(now, origin, networks, self.node.links());
+                node::Output::Stated(statement) => {
+                    self.peering.stated(now, statement, self.node.links());
                 }
                 node::Output::Event(event) => self.events.push_back(event),
                 node::Output::Diagnostic(diagnostic) => {
@@ -501,9 +519,10 @@ impl Core {
                     self.end(now, link);
                 }
                 PeeringOutput::OfferRelease { link, release } => {
-                    self.node.offer_release(link, release);
+                    self.node.offer_release(now, link, release);
                 }
                 PeeringOutput::Retire { link } => self.node.retire(now, link),
+                PeeringOutput::GiveWay { link } => self.node.give_way(now, link),
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),

@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -7,11 +8,13 @@ use messaging_wire::{AddrList, Announce, MAX_ANNOUNCE_ADDRS, NodeId};
 use model::{AttachmentId, NetworkName};
 
 use super::{PeerOn, PeeringConfig, PeeringOutput};
+use crate::node::Statement;
 use crate::rng::SplitMix64;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;
 
 const STATED_EXPIRY_MS: u64 = 24 * 60 * 60 * 1_000;
+const PAST_RUNS: usize = 8;
 
 type PerAttachment = (NodeId, AttachmentId);
 
@@ -383,6 +386,45 @@ pub(super) enum Found {
     Again,
 }
 
+#[derive(Debug)]
+struct Latest {
+    run: u64,
+    seq: u64,
+    past_runs: VecDeque<u64>,
+    at: Time,
+}
+
+impl Latest {
+    fn new(now: Time, statement: &Statement) -> Self {
+        Self {
+            run: statement.run,
+            seq: statement.seq,
+            past_runs: VecDeque::new(),
+            at: now,
+        }
+    }
+
+    fn is_before(&self, statement: &Statement) -> bool {
+        if statement.run == self.run {
+            statement.seq > self.seq
+        } else {
+            !self.past_runs.contains(&statement.run)
+        }
+    }
+
+    fn advance(&mut self, now: Time, statement: &Statement) {
+        if statement.run != self.run {
+            self.past_runs.push_back(self.run);
+            if self.past_runs.len() > PAST_RUNS {
+                self.past_runs.pop_front();
+            }
+        }
+        self.run = statement.run;
+        self.seq = statement.seq;
+        self.at = now;
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Stated {
     pub(super) found: Vec<(PeerOn, Found)>,
@@ -398,6 +440,7 @@ pub(super) struct Announcements {
     sent: BTreeMap<AttachmentId, Vec<u8>>,
     announced_full: BTreeSet<NetworkName>,
     known: Known,
+    latest: BTreeMap<NodeId, Latest>,
     seen: BTreeMap<PerAttachment, Seen>,
     pacing: Pacing,
     signature_checks: u64,
@@ -421,6 +464,7 @@ impl Announcements {
             sent: BTreeMap::new(),
             announced_full: BTreeSet::new(),
             known: Known::default(),
+            latest: BTreeMap::new(),
             seen: BTreeMap::new(),
             pacing: Pacing::new(now),
             signature_checks: 0,
@@ -584,13 +628,22 @@ impl Announcements {
         Some((peer, self.known.hold_finding(now, source, peer, addrs)))
     }
 
-    pub(super) fn stated(
-        &mut self,
-        now: Time,
-        peer: NodeId,
-        networks: BTreeMap<NetworkName, AddrList>,
-    ) -> Stated {
+    pub(super) fn stated(&mut self, now: Time, statement: Statement) -> Stated {
         let mut stated = Stated::default();
+        match self.latest.entry(statement.origin) {
+            Entry::Vacant(unheard) => {
+                unheard.insert(Latest::new(now, &statement));
+            }
+            Entry::Occupied(mut latest) if latest.get().is_before(&statement) => {
+                latest.get_mut().advance(now, &statement);
+            }
+            Entry::Occupied(_) => return stated,
+        }
+        let Statement {
+            origin: peer,
+            networks,
+            ..
+        } = statement;
         let held: Vec<PeerOn> = self
             .known
             .found
@@ -682,6 +735,8 @@ impl Announcements {
     #[must_use]
     pub(super) fn expire(&mut self, now: Time, linked: impl Fn(PeerOn) -> bool) -> bool {
         let config = self.config;
+        self.latest
+            .retain(|_, latest| now.millis_since(latest.at) < STATED_EXPIRY_MS);
         let before = (self.known.announced.len(), self.known.found.len());
         self.known.announced.retain(|peer, on| {
             let fresh = |heard: &Heard| now.millis_since(heard.last) < config.expiry_ms;

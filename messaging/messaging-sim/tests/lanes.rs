@@ -48,7 +48,7 @@ fn hello_len() -> TestResult<u64> {
     Ok(u64::try_from(
         Frame::Hello(Hello {
             heard: true,
-            release: false,
+            release: None,
         })
         .encode()
         .len(),

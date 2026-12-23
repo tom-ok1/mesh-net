@@ -81,17 +81,22 @@ pub(super) async fn dial_target<T: Transport>(
             }
         }
     };
-    match connecting.instrument(dial.clone()).await {
-        Ok(link) => {
-            if let (DialTarget::Static(_), Some(reached)) =
-                (target, members.node_of(link.peer.as_bytes()))
-            {
-                dial.record("peer", display(reached));
-            }
-            drop(dial);
-            let kind = LinkKind::Dialed(target);
-            drop(events.send(Input::Up { link, kind }).await);
-        }
+    let connected = connecting.instrument(dial.clone()).await;
+    let reached = match &connected {
+        Ok(link) => Some(link.peer),
+        Err(error) => error.reached(),
+    };
+    if let (DialTarget::Static(_), Some(reached)) = (
+        target,
+        reached.and_then(|key| members.node_of(key.as_bytes())),
+    ) {
+        dial.record("peer", display(reached));
+    }
+    let input = match connected {
+        Ok(link) => Input::Up {
+            link,
+            kind: LinkKind::Dialed(target),
+        },
         Err(error) => {
             warn!(
                 target: TARGET,
@@ -100,15 +105,21 @@ pub(super) async fn dial_target<T: Transport>(
                 error = %error,
                 "dial failed"
             );
-            drop(dial);
-            let why = if error.kind() == LinkErrorKind::Untrusted {
-                DialFailure::Untrusted
-            } else {
-                DialFailure::Unreachable
-            };
-            drop(events.send(Input::DialFailed { target, why }).await);
+            match (error.kind(), reached) {
+                (LinkErrorKind::Untrusted, _) => Input::DialFailed {
+                    target,
+                    why: DialFailure::Untrusted,
+                },
+                (_, Some(by)) => Input::DialClosed { target, by },
+                (_, None) => Input::DialFailed {
+                    target,
+                    why: DialFailure::Unreachable,
+                },
+            }
         }
-    }
+    };
+    drop(dial);
+    drop(events.send(input).await);
 }
 
 pub(super) async fn beacon_send_loop<B: Beacon>(

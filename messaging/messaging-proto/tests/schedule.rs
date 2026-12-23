@@ -146,7 +146,7 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
             Frame::Data(_) => "data",
             Frame::Publish(_) => "publish",
             Frame::LsaRequest(_) => "lsa-request",
-            Frame::Drained => "drained",
+            Frame::Drained(_) => "drained",
         })
         .collect();
     assert_eq!(kinds, ["hello", "lsa", "publish"]);
@@ -165,7 +165,7 @@ fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
         frames,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     Ok(())
@@ -1073,7 +1073,7 @@ fn kind(frame: &Frame) -> &'static str {
         Frame::Data(_) => "data",
         Frame::Publish(_) => "publish",
         Frame::LsaRequest(_) => "lsa-request",
-        Frame::Drained => "drained",
+        Frame::Drained(_) => "drained",
     }
 }
 
@@ -1195,7 +1195,7 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     assert_eq!(
@@ -1240,7 +1240,7 @@ fn a_link_on_a_cheaper_network_takes_what_waits_for_the_peer_once_it_is_two_way(
         h.take_all(1)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     let frames = h.take_all(5)?;
@@ -1280,7 +1280,7 @@ fn a_link_on_a_cheaper_network_takes_over_while_the_one_it_replaces_is_still_sen
         h.take_all(1)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     assert_eq!(message_payloads(&h.take_all(5)?), ["later"]);
@@ -1306,7 +1306,7 @@ fn a_link_that_costs_the_same_and_becomes_two_way_leaves_the_selection_where_it_
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     assert_eq!(
@@ -1336,14 +1336,14 @@ fn when_the_selected_link_ends_the_cheapest_two_way_link_left_takes_over() -> Te
         h.take_all(1)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     assert_eq!(
         h.take_all(7)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
     assert_eq!(
@@ -1693,7 +1693,7 @@ fn the_lsdb_goes_to_a_peer_once_when_it_becomes_adjacent_not_for_each_link() -> 
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            release: None
         })]
     );
 

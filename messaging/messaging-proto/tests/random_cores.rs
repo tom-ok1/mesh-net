@@ -13,8 +13,8 @@
 //! after every step, what a core promises its driver: on each network, it dials no peer
 //! a link is up to there and, holding `max_neighbors` neighbours there, no discovered
 //! peer; it admits no new neighbour past that limit but on a static dial; it dials
-//! nothing on a network it is not on, and keeps at most one link to a peer on each and
-//! none to itself; it leaves no timer due once
+//! nothing on a network it is not on, and keeps at most one link to a peer on each, or a
+//! second for as long as the first takes to hand over to it, and none to itself; it leaves no timer due once
 //! `handle_timeout` returns; the `Reachable` and `Unreachable` it hands over for a peer
 //! alternate; and every peer it is adjacent to has a link up. A failure names the
 //! seed, the step and the node. The ignored tests print the digests. Two
@@ -102,8 +102,9 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-const STATES: [&str; 19] = [
+const STATES: [&str; 20] = [
     "parallel_two_way",
+    "links_handed_over",
     "refused_untrusted",
     "refused_limit",
     "closed_dead",
@@ -244,7 +245,13 @@ struct World {
     channels: Vec<(usize, NodeId, ChannelId)>,
     step: u64,
     broken: Vec<String>,
+    /// By node, the two links it has to one peer on one network, and since when.
+    pairs: BTreeMap<(usize, u64, u64), Time>,
 }
+
+/// The longest a second link to a peer on a network stays beside the one that takes over
+/// from it: the dead interval here is 2 s at most, and the two may each take one.
+const HANDED_OVER_IN_MS: u64 = 5_000;
 
 /// Where a link runs: the attachment its transport names, if any, and its network.
 type Way = (Option<AttachmentId>, NetworkName);
@@ -398,6 +405,7 @@ impl World {
             channels: Vec::new(),
             step: 0,
             broken: Vec::new(),
+            pairs: BTreeMap::new(),
         };
         for i in 0..n {
             for attachment in ATTACHMENTS {
@@ -1197,26 +1205,39 @@ impl World {
     }
 
     fn check_one_link_per_network(&mut self) {
+        let mut pairs = BTreeMap::new();
         for i in 0..self.nodes.len() {
             let Some(node) = self.nodes.get(i) else {
                 return;
             };
             let me = node.core.node_id();
-            let links = node.core.links(self.now);
-            let mut seen: BTreeMap<NodeId, BTreeSet<NetworkName>> = BTreeMap::new();
-            let mut twice = Vec::new();
-            for link in links {
-                if !seen.entry(link.peer).or_default().insert(link.network) {
-                    twice.push((link.peer, link.network));
-                }
+            let mut seen: BTreeMap<NodeId, BTreeMap<NetworkName, Vec<u64>>> = BTreeMap::new();
+            for link in node.core.links(self.now) {
+                let on = seen.entry(link.peer).or_default();
+                on.entry(link.network).or_default().push(link.link);
             }
             if seen.values().any(|networks| networks.len() > 1) {
                 self.tally.count("links_on_both");
             }
-            if !twice.is_empty() || seen.contains_key(&me) {
-                self.broke(i, &format!("links twice to {twice:?}, linked to {seen:?}"));
+            let mut wrong = seen.contains_key(&me);
+            for links in seen.values().flat_map(BTreeMap::values) {
+                match links[..] {
+                    [_] => {}
+                    [older, newer] => {
+                        let since = self.pairs.get(&(i, older, newer)).copied();
+                        let since = since.unwrap_or(self.now);
+                        pairs.insert((i, older, newer), since);
+                        self.tally.count("links_handed_over");
+                        wrong |= self.now.millis_since(since) > HANDED_OVER_IN_MS;
+                    }
+                    _ => wrong = true,
+                }
+            }
+            if wrong {
+                self.broke(i, &format!("linked to {seen:?}"));
             }
         }
+        self.pairs = pairs;
     }
 
     fn open_end(&mut self) -> Option<(usize, usize)> {

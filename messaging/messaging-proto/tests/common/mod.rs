@@ -124,7 +124,7 @@ impl Harness {
             link,
             &Frame::Hello(Hello {
                 heard,
-                release: false,
+                release: None,
             }),
         );
     }
