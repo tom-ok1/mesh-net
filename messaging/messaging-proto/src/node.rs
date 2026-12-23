@@ -451,15 +451,21 @@ impl Node {
         self.at(now);
         self.burst = 0;
         let dead_ms = self.config.dead_interval_ms;
-        let dead: Vec<LinkId> = self
+        let dead: BTreeMap<LinkId, CloseReason> = self
             .links
-            .last_heard()
-            .filter(|(_, last_heard)| now.millis_since(*last_heard) >= dead_ms)
-            .map(|(id, _)| id)
+            .handovers()
+            .filter(|(_, ends_at)| *ends_at <= now)
+            .map(|(id, _)| (id, CloseReason::Replaced))
+            .chain(
+                self.links
+                    .last_heard()
+                    .filter(|(_, last_heard)| now.millis_since(*last_heard) >= dead_ms)
+                    .map(|(id, _)| (id, CloseReason::Dead)),
+            )
             .collect();
         let mut peers = Peers::Same;
         let mut ended_peers = BTreeSet::new();
-        for link in dead {
+        for (link, reason) in dead {
             if let Some((removed, changed)) = self.links.end(link) {
                 if removed.carried_lsa {
                     ended_peers.insert(removed.peer);
@@ -467,10 +473,7 @@ impl Node {
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
-            self.outputs.push_back(Output::Close {
-                link,
-                reason: CloseReason::Dead,
-            });
+            self.outputs.push_back(Output::Close { link, reason });
         }
         if now >= self.next_hello {
             let period = self.config.heartbeat_ms();
@@ -626,7 +629,9 @@ impl Node {
             .map(|(_, entry)| entry.expires_at);
         let holddown = self.restating.pending.then(|| self.holddown_ends());
         let forget = self.seen.values().map(SeenWindow::expires_at);
-        dead.chain(expiry)
+        let handover = self.links.handovers().map(|(_, ends_at)| ends_at);
+        dead.chain(handover)
+            .chain(expiry)
             .chain(holddown)
             .chain(forget)
             .chain(self.requests.next_timer())

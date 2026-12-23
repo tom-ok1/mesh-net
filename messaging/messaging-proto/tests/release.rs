@@ -62,6 +62,12 @@ struct Net {
     last: BTreeMap<(usize, usize), Time>,
     /// What was on a released link when an end closed it.
     abandoned: Vec<String>,
+    /// Whether an end that offers its link to a neighbour is dialed by it meanwhile.
+    dials_what_is_offered: bool,
+    /// The wires whose last Hello offered them.
+    offered: BTreeSet<usize>,
+    /// How many second links came up on a pair whose first was offered.
+    coincided: usize,
 }
 
 impl Net {
@@ -97,6 +103,9 @@ impl Net {
             slow_ms: 0,
             last: BTreeMap::new(),
             abandoned: Vec::new(),
+            dials_what_is_offered: false,
+            offered: BTreeSet::new(),
+            coincided: 0,
         })
     }
 
@@ -161,6 +170,7 @@ impl Net {
                 {
                     let crossing_ms = self.crossing_ms(wire, to, &sending);
                     self.after(1, Arrival::Sent { at: i, sending });
+                    self.watch_offer(wire, (from, to), &bytes);
                     let link = far;
                     self.after(
                         crossing_ms,
@@ -177,6 +187,46 @@ impl Net {
         Ok(())
     }
 
+    /// Has one of the two dial the other within 2 s of the first Hello that offers `wire`,
+    /// their only one.
+    fn watch_offer(&mut self, wire: usize, (from, to): (usize, usize), bytes: &[u8]) {
+        let Ok(Frame::Hello(hello)) = Frame::decode(bytes) else {
+            return;
+        };
+        if hello.release.is_none() {
+            self.offered.remove(&wire);
+        } else if self.offered.insert(wire)
+            && self.dials_what_is_offered
+            && self.wires_of(from, to) == 1
+        {
+            let (from, to) = if self.rng.below(2) == 0 {
+                (from, to)
+            } else {
+                (to, from)
+            };
+            let Some(peer) = self.cores.get(to).map(Core::node_id) else {
+                return;
+            };
+            let dial = Dial::Peer {
+                peer,
+                network: NetworkName::DEFAULT,
+                attachment: SEGMENT,
+                addr: Vec::new(),
+            };
+            let ms = self.rng.below(2_000);
+            self.after(ms, Arrival::Connected { from, to, dial });
+        }
+    }
+
+    /// How many wires the two nodes have between them.
+    fn wires_of(&self, a: usize, b: usize) -> usize {
+        let joins = |ends: &&Wire| {
+            let on = |node| ends.iter().flatten().any(|(at, _)| *at == node);
+            on(a) && on(b)
+        };
+        self.wires.iter().filter(joins).count()
+    }
+
     fn crossing_ms(&mut self, wire: usize, to: usize, sending: &Sending) -> u64 {
         if sending.lane() != ORDERED || self.slow_ms == 0 {
             return self.latency_ms;
@@ -191,19 +241,16 @@ impl Net {
         last.millis_since(self.now)
     }
 
-    /// Notes the messages on the wire of `link`, which node `i` closes, unless the two have
-    /// another one: the core gives up the second of two links on a network at once.
+    /// Notes the messages on the wire of `link`, which node `i` closes.
     fn audit(&mut self, i: usize, link: LinkId) {
-        let nodes = |ends: &Wire| ends.map(|end| end.map(|(node, _)| node));
-        let ours = |(_, ends): &(usize, &Wire)| ends.contains(&Some((i, link)));
-        let Some((wire, ends)) = self.wires.iter().enumerate().find(ours) else {
+        let ours = |ends: &Wire| ends.contains(&Some((i, link)));
+        let Some(wire) = self.wires.iter().position(ours) else {
             return;
         };
-        let pair = nodes(ends);
-        let has_another = self.wires.iter().enumerate().any(|(other, ends)| {
-            let [a, b] = nodes(ends);
-            other != wire && (pair == [a, b] || pair == [b, a])
-        });
+        let pair = self
+            .wires
+            .get(wire)
+            .map(|ends| ends.map(|end| end.map(|(node, _)| node)));
         let messages = self
             .on_the_way
             .values()
@@ -214,7 +261,7 @@ impl Net {
                 _ => false,
             })
             .count();
-        if messages > 0 && !has_another {
+        if messages > 0 {
             self.abandoned.push(format!(
                 "{messages} messages on the link of {pair:?} that {i} closed at {:?}",
                 self.now
@@ -268,9 +315,16 @@ impl Net {
                     .link_up(now, &key, Some(SEGMENT), NetworkName::DEFAULT, kind);
             *end = taken.ok().map(|(link, _)| (at, link));
         }
+        let is_offered = |(wire, ends): (usize, &Wire)| {
+            let on = |node| ends.iter().flatten().any(|(at, _)| *at == node);
+            on(from) && on(to) && self.offered.contains(&wire)
+        };
+        let was_offered = self.wires.iter().enumerate().any(is_offered);
         self.wires.push(ends);
         self.drain(from)?;
-        self.drain(to)
+        self.drain(to)?;
+        self.coincided += usize::from(was_offered && self.wires_of(from, to) == 2);
+        Ok(())
     }
 
     fn run_until(&mut self, until: Time) -> TestResult {
@@ -421,5 +475,53 @@ fn a_link_that_is_offered_again_is_not_closed_for_what_was_said_of_an_earlier_of
             );
         }
     }
+    Ok(())
+}
+
+/// While links are released for the topology, the two ends of one that is offered get a
+/// second link, up to 2 s later: the release of the first and the handover to the second
+/// run at once, and the topology may offer the second too. Each notification arrives, no
+/// link closes with one on the way, and no pair is left with two links.
+#[test]
+fn a_release_that_coincides_with_a_handover_loses_no_message() -> TestResult {
+    let mut coincided = 0;
+    for latency_ms in [5, 40, 150, 300] {
+        for (fast_contacts, salt) in [(false, 0), (false, 1_000), (true, 0), (true, 1_000)] {
+            let mut net = Net::new(12, latency_ms, fast_contacts, salt)?;
+            net.dials_what_is_offered = true;
+            for i in 0..12 {
+                net.join(i)?;
+            }
+            net.run_until(Time::from_millis(5_000))?;
+            let mut sent = BTreeSet::new();
+            for round in 0..1_800_u16 {
+                for from in 0..12_usize {
+                    let to = (from + 1 + usize::from(round) % 11) % 12;
+                    let payload = [&round.to_be_bytes()[..], &[u8::try_from(from)?]].concat();
+                    let (now, dst) = (net.now, net.id(to)?);
+                    let body = Payload::new(payload.clone())?;
+                    if net.core(from)?.notify(now, dst, None, body).is_ok() {
+                        sent.insert(payload);
+                    }
+                    net.drain(from)?;
+                }
+                net.run_until(net.now.plus_millis(50))?;
+            }
+            net.dials_what_is_offered = false;
+            net.run_until(net.now.plus_millis(20_000))?;
+            let at = format!("{latency_ms} ms one way, fast {fast_contacts}, salt {salt}");
+            assert!(sent.len() > 20_000, "{} were sent, {at}", sent.len());
+            let lost = sent.iter().filter(|sent| !net.heard.contains_key(*sent));
+            assert_eq!(lost.count(), 0, "lost at {at}");
+            assert_eq!(net.abandoned, Vec::<String>::new(), "{at}");
+            for a in 0..12 {
+                for b in 0..a {
+                    assert!(net.wires_of(a, b) < 2, "{a} and {b} have two links, {at}");
+                }
+            }
+            coincided += net.coincided;
+        }
+    }
+    assert!(coincided > 1_000, "only {coincided} coincided");
     Ok(())
 }

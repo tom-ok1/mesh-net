@@ -12,6 +12,8 @@ use crate::peering::{DialTarget, LinkKind, PeerOn};
 use crate::spf::edge_cost;
 use crate::time::Time;
 
+const HANDOVER_MS: u64 = 240_000;
+
 #[derive(Debug)]
 pub(crate) struct Link {
     pub(crate) peer: NodeId,
@@ -22,6 +24,7 @@ pub(crate) struct Link {
     pub(crate) network: NetworkName,
     cost: Cost,
     hello: Option<Hello>,
+    was_heard: bool,
     release: Release,
     listing: Listing,
     gives_way: bool,
@@ -65,6 +68,7 @@ impl Link {
             network,
             cost: Cost::DEFAULT,
             hello: None,
+            was_heard: false,
             release: Release::new(me, peer),
             listing: Listing::NotYet,
             gives_way: false,
@@ -80,9 +84,8 @@ impl Link {
         }
     }
 
-    pub(crate) fn is_heard(&self) -> bool {
-        let hello = self.hello.as_ref();
-        hello.is_some_and(|hello| hello.state != HelloState::Unheard)
+    pub(crate) fn was_heard(&self) -> bool {
+        self.was_heard
     }
 
     pub(crate) fn gives_way(&self) -> bool {
@@ -412,6 +415,7 @@ impl Links {
                 return;
             };
             hello.window.observe();
+            link.was_heard = true;
             if hello.state == HelloState::Unheard {
                 hello.owed = true;
             }
@@ -562,6 +566,20 @@ impl Links {
             .filter(|(_, link)| link.peer_on() == on && !link.gives_way && link.hello.is_some())
             .map(|(rival, _)| *rival)
             .find(|rival| *rival != id)
+    }
+
+    pub(super) fn handovers(&self) -> impl Iterator<Item = (LinkId, Time)> {
+        let yielding = self
+            .by_id
+            .iter()
+            .filter(|(_, link)| link.gives_way && link.hello.is_some());
+        yielding.filter_map(|(id, link)| {
+            let rival_id = self.rival_of(*id)?;
+            let rival = self.by_id.get(&rival_id)?;
+            let takes_over = rival.quality().is_some() || link.quality().is_none();
+            let ends_at = link.up_at.max(rival.up_at).plus_millis(HANDOVER_MS);
+            Some((if takes_over { *id } else { rival_id }, ends_at))
+        })
     }
 
     fn quality(&self, peer: NodeId, network: NetworkName) -> Option<Quality> {
@@ -815,6 +833,27 @@ mod tests {
 
             assert!(links.hear(later, id, says(true, false)).is_some());
             assert_eq!(seen(&links), Some((Some(later), false, false)));
+        }
+    }
+
+    #[test]
+    fn a_link_gives_way_only_while_another_to_the_same_peer_is_up() {
+        let (old, new) = (LinkId::from_raw(1), LinkId::from_raw(2));
+        let yields = |links: &Links| {
+            let yielding = links.iter().filter(|(_, link)| link.gives_way());
+            yielding.map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        for closed in [old, new] {
+            let mut links = Links::default();
+            links.insert(old, accepted(), Cost::DEFAULT, Some(Time::ZERO));
+            assert!(links.give_way(old).is_some());
+            assert_eq!(yields(&links), []);
+
+            links.insert(new, accepted(), Cost::DEFAULT, Some(Time::ZERO));
+            assert!(links.give_way(old).is_some());
+            assert_eq!(yields(&links), [old]);
+            assert!(links.remove(closed).is_some());
+            assert_eq!(yields(&links), []);
         }
     }
 

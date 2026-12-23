@@ -2,10 +2,10 @@
 //! it carried already it goes on until the other does, and closes empty.
 
 use crate::{
-    ATTACHMENT, PeeringOutput, PeeringSide, TestResult, drain, id, link, on, peering_side,
-    two_seeds_low_first,
+    ATTACHMENT, CONFIG, PeeringOutput, PeeringSide, TestResult, drain, id, key, link, on,
+    peering_side, run, trusted, two_seeds_low_first,
 };
-use messaging_proto::{DialTarget, LinkKind, NetworkName, Time};
+use messaging_proto::{Config, Dial, DialTarget, LinkKind, NetworkName, Time};
 use messaging_testkit::on_default;
 use messaging_wire::{Frame, Hello, Offer, Round};
 
@@ -85,6 +85,31 @@ fn the_lower_id_offers_the_old_link_and_closes_it_once_the_new_one_carries_and_i
     Ok(())
 }
 
+/// The neighbour has read all that was on a link that closes empty, so the link state that
+/// crossed it is not sent once more.
+#[test]
+fn link_state_that_crossed_the_old_link_is_not_sent_again_on_the_new_one() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = with_two_links(low, high)?;
+    let is_lsa = |frame: &Frame| matches!(frame, Frame::Lsa(_));
+    let on_old = d.says(at(20), link(OLD))?;
+    assert!(on_old.iter().any(is_lsa), "{on_old:?}");
+    let lower = offer(&on_old).ok_or("not offered")?;
+    d.hears(at(30), link(OLD), &hello(Some(THEIRS)));
+    d.hears(at(40), link(NEW), &hello(None));
+    let round = Round {
+        lower,
+        higher: THEIRS,
+    };
+    assert_eq!(drained(&d.says(at(40), link(OLD))?), Some(round));
+    d.says(at(40), link(NEW))?;
+    d.hears(at(50), link(OLD), &Frame::Drained(round));
+    assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(OLD) }]);
+    let after = d.says(at(50), link(NEW))?;
+    assert!(!after.iter().any(is_lsa), "{after:?}");
+    Ok(())
+}
+
 /// The higher id sends on the new link as soon as it can, and lets go of the one the lower
 /// id offers, be it the other one: the two may have come up in another order there.
 #[test]
@@ -129,20 +154,177 @@ fn the_old_link_carries_on_when_the_new_one_ends_first() -> TestResult {
     Ok(())
 }
 
-/// Two links to a neighbour on a network are the most: when a third comes, the one that
-/// gave way to the second closes.
+/// Two links to a neighbour on a network are the most. The first may have messages on it
+/// and the second may too, so a third is the one to go: it has carried nothing.
 #[test]
-fn a_third_link_closes_the_first() -> TestResult {
+fn a_third_link_is_closed_and_the_two_before_it_go_on() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for new_is_heard in [false, true] {
+        for dialed_here in [false, true] {
+            let mut d = with_two_links(low, high)?;
+            if new_is_heard {
+                d.hears(at(20), link(NEW), &hello(None));
+            }
+            let carries = d.sends_on(id(high));
+            let kind = if dialed_here {
+                LinkKind::Dialed(DialTarget::Peer(on(id(high))))
+            } else {
+                LinkKind::Accepted
+            };
+            assert!(d.link_up(at(30), link(3), id(high), Some(ATTACHMENT), kind));
+            let closed = PeeringOutput::Close { link: link(3) };
+            assert_eq!(drain(&mut d), [closed]);
+            assert_eq!(d.sends_on(id(high)), carries);
+            assert_eq!(d.core.links(at(30)).len(), 2);
+        }
+    }
+    Ok(())
+}
+
+/// A seed whose link is closed as the third has reached a neighbour, and waits until it is
+/// one no more.
+#[test]
+fn a_seed_that_brought_a_third_link_is_not_dialed_while_the_pair_is_linked() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = with_two_links(low, high)?;
-    d.hears(at(20), link(NEW), &hello(None));
-    drain(&mut d);
+    let seed = d.add_static(at(20));
+    assert_eq!(
+        drain(&mut d),
+        [PeeringOutput::Dial(Dial::Static(seed))],
+        "the seed is not known to reach a neighbour yet"
+    );
+    let dialed = LinkKind::Dialed(DialTarget::Static(seed));
+    assert!(d.link_up(at(30), link(3), id(high), Some(ATTACHMENT), dialed));
+    assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(3) }]);
+    d.link_down(at(40), link(NEW));
+    let dialed = run(&mut d, at(50), at(60_000), 50);
+    let dialed = dialed
+        .into_iter()
+        .filter(|output| matches!(output, PeeringOutput::Dial(_)));
+    assert_eq!(dialed.collect::<Vec<_>>(), []);
+    d.link_down(at(60_010), link(OLD));
+    let dials = run(&mut d, at(60_020), at(60_100), 10);
+    assert!(
+        dials.contains(&PeeringOutput::Dial(Dial::Static(seed))),
+        "{dials:?}"
+    );
+    Ok(())
+}
+
+/// With fast contacts a link is silent after four short periods, long before it is dead,
+/// and what the peer sent on it may still arrive.
+#[test]
+fn a_link_that_went_silent_is_not_closed_when_another_comes() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let protocol = Config {
+        fast_contacts: true,
+        ..Config::default()
+    };
+    let mut d = PeeringSide::with(protocol, key(low)?, trusted(&[1, 2])?, CONFIG, 1, 1, at(0))?;
     let there = Some(ATTACHMENT);
-    let again = LinkKind::Dialed(DialTarget::Peer(on(id(high))));
-    assert!(d.link_up(at(30), link(3), id(high), there, again));
-    let closed = PeeringOutput::Close { link: link(OLD) };
-    assert_eq!(drain(&mut d), [closed]);
-    assert_eq!(d.sends_on(id(high)), Some(link(NEW)));
+    assert!(d.link_up(at(0), link(OLD), id(high), there, LinkKind::Accepted));
+    d.link_adjacent(at(0), link(OLD));
+    for ms in (0..=1_000).step_by(50) {
+        d.handle_timeout(at(ms));
+    }
+    let heard = |d: &PeeringSide| d.core.links(at(1_000)).first().map(|link| link.heard);
+    assert_eq!(heard(&d), Some(false), "not silent");
+    drain(&mut d);
+    let dialed = LinkKind::Dialed(DialTarget::Peer(on(id(high))));
+    assert!(d.link_up(at(1_000), link(NEW), id(high), there, dialed));
+    assert_eq!(drain(&mut d), [], "a link that carried was closed");
+    Ok(())
+}
+
+/// What the peer of a node with two links keeps from happening, whatever it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stalls {
+    /// It never hears the node on the new link, so that the old one has to go on.
+    NewIsOneWay,
+    /// It never offers the old link.
+    Offer,
+    /// It offers the old link and says no more.
+    Drained,
+    /// The lower id says all it has to and does not close.
+    Close,
+}
+
+/// The handover ends 240 s after the second link came up, though the peer greets on both
+/// links all along. The link that closes is not the one the pair has left to use.
+#[test]
+fn a_peer_that_never_finishes_a_handover_has_one_link_after_240_s() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for (me, peer) in [(low, high), (high, low)] {
+        for stalls in [
+            Stalls::NewIsOneWay,
+            Stalls::Offer,
+            Stalls::Drained,
+            Stalls::Close,
+        ] {
+            let mut d = with_two_links(me, peer)?;
+            let theirs = (stalls != Stalls::Offer).then_some(THEIRS);
+            let on_new = Frame::Hello(Hello {
+                heard: stalls != Stalls::NewIsOneWay,
+                release: None,
+            });
+            d.hears(at(20), link(NEW), &on_new);
+            d.hears(at(30), link(OLD), &hello(theirs));
+            let mine = offer(&d.says(at(30), link(OLD))?);
+            if stalls == Stalls::Close
+                && me == high
+                && let Some(higher) = mine
+            {
+                let round = Round {
+                    lower: THEIRS,
+                    higher,
+                };
+                d.hears(at(40), link(OLD), &Frame::Drained(round));
+                assert_eq!(drained(&d.says(at(40), link(OLD))?), Some(round));
+            }
+            let mut last = 0;
+            for ms in (1_000..240_000).step_by(1_000) {
+                d.hears(at(ms), link(NEW), &on_new);
+                d.hears(at(ms), link(OLD), &hello(theirs));
+                last = ms;
+                d.handle_timeout(at(ms));
+            }
+            let closes = |d: &mut PeeringSide| {
+                let outputs = drain(d).into_iter();
+                let closes = outputs.filter(|o| matches!(o, PeeringOutput::Close { .. }));
+                closes.collect::<Vec<_>>()
+            };
+            assert_eq!(closes(&mut d), [], "{stalls:?} at {me}, by {last} ms");
+            d.handle_timeout(at(240_009));
+            assert_eq!(closes(&mut d), [], "{stalls:?} at {me}");
+            d.handle_timeout(at(240_010));
+            let (gives_up, left) = if stalls == Stalls::NewIsOneWay {
+                (NEW, OLD)
+            } else {
+                (OLD, NEW)
+            };
+            let ended = PeeringOutput::Close {
+                link: link(gives_up),
+            };
+            assert_eq!(closes(&mut d), [ended], "{stalls:?} at {me}");
+            assert_eq!(d.sends_on(id(peer)), Some(link(left)));
+            assert_eq!(d.core.links(at(240_010)).len(), 1);
+        }
+    }
+    Ok(())
+}
+
+/// The node wakes for the end of a handover by itself.
+#[test]
+fn a_handover_ends_on_its_own_timer() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = with_two_links(low, high)?;
+    let mut woken = 0;
+    while let Some(next) = d.poll_timeout().filter(|next| *next <= at(240_010)) {
+        d.handle_timeout(next);
+        woken += 1;
+        assert!(woken < 1_000, "it wakes all the time");
+    }
+    assert_eq!(d.core.links(at(240_010)).len(), 1);
     Ok(())
 }
 
