@@ -14,9 +14,10 @@ use crate::run::cargo;
 use crate::{Failure, Outcome};
 
 /// Each package, and the test targets of it whose ignored tests need the interface.
-const TARGETS: [(&str, &[&str]); 2] = [
+const TARGETS: [(&str, &[&str]); 3] = [
     ("messaging-link-quinn", &["beacon", "loopback", "devices"]),
     ("messaging-node", &["networks"]),
+    ("coordination-node", &["trace"]),
 ];
 
 /// What runs in the fresh namespace before the test binary, whose path and arguments

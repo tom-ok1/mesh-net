@@ -1067,12 +1067,14 @@ mod networks {
     use std::time::Duration;
 
     use coordination_node::{
-        Discovery, ListedNetwork, MeshConfig, NetworkName, Networks, QuicConfig, RuntimeError, Seed,
+        Discoveries, Discovery, ListedNetwork, MeshConfig, NetworkName, Networks, QuicConfig,
+        RuntimeError, Seed,
     };
 
     use super::{TestResult, members, node_id, node_in, pass};
     use model_testkit::capture::{Capture, Seen};
 
+    const BEACON_PORT: u16 = 47_727;
     const SL: [u8; 32] = [81; 32];
     const SH: [u8; 32] = [82; 32];
 
@@ -1161,6 +1163,52 @@ mod networks {
         let on = Some("this-host");
         assert_eq!(links(&seen, SL, SH), [(Some("static"), on, false)]);
         assert_eq!(links(&seen, SH, SL), [(Some("accepted"), on, false)]);
+        Ok(())
+    }
+    /// Two nodes that know no address of each other link on the network whose discovery is
+    /// multicast, over the interface that carries it.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "needs an interface with fe80::1 that carries multicast: cargo xtask link-local"]
+    async fn nodes_started_from_a_list_of_networks_find_each_other_by_multicast() -> TestResult {
+        let interface = std::env::var("MESH_LINK_LOCAL_INTERFACE").map_err(
+            |_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local",
+        )?;
+        let (capture, _guard) = Capture::install();
+        let records = members::records(&[SL, SH]);
+        let radio = NetworkName::new("radio")?;
+        let start = |seed| -> TestResult<_> {
+            let mut network = ListedNetwork::new(radio);
+            network.interfaces = vec![interface.parse()?];
+            let mut quic = QuicConfig::new(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
+            quic.networks = Networks::Listed(vec![network]);
+            let config = MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
+            let by_multicast = Discovery::LinkLocal { port: BEACON_PORT };
+            let discovery = Discoveries::from(Discovery::None).with(radio, by_multicast);
+            Ok(coordination_node::start(
+                &config,
+                quic,
+                Vec::new(),
+                discovery,
+            )?)
+        };
+        let (h, l) = (start(SH)?, start(SL)?);
+        let runners = async {
+            let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
+            h.and(l)
+        };
+        let seen = beside(
+            runners,
+            until(&capture, |seen| {
+                !links(seen, SL, SH).is_empty() && !links(seen, SH, SL).is_empty()
+            }),
+        )
+        .await?;
+        let mut ends = links(&seen, SL, SH);
+        ends.extend(links(&seen, SH, SL));
+        let on_radio = |(_, network, _): &LinkFields<'_>| *network == Some("radio");
+        assert!(ends.iter().all(on_radio), "{ends:?}");
+        let found = |(source, ..): &LinkFields<'_>| *source == Some("discovered");
+        assert!(ends.iter().any(found), "{ends:?}");
         Ok(())
     }
 }
