@@ -15,7 +15,7 @@ use crate::node::{CloseReason, Link, LinkId, Links, Surroundings};
 use crate::rng::SplitMix64;
 use crate::time::Time;
 
-const STATED_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
+const UNPROVEN_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
 const MAX_LINKS_TO_A_PEER: usize = 2 * messaging_wire::MAX_ATTACHMENTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +284,7 @@ impl Connections {
             }
             if let Some(schedule) = self.targets.get_mut(&target) {
                 schedule.failed = None;
+                schedule.has_linked = true;
             }
         }
         if let Some(target) = dialed.filter(|target| self.targets.contains_key(target)) {
@@ -378,14 +379,35 @@ impl Connections {
         }
         if let DialTarget::Static { id, attachment } = target
             && let Some(seed) = self.seeds.get_mut(&(id, attachment))
+            && seed.reached.take().is_some()
+            && !self.answers(id)
         {
-            seed.reached = None;
+            self.retry_seed(now, id);
         }
         self.back_off(now, target, Some(why), known);
         if let DialTarget::Peer(peer) = target
             && !is_linked(links, peer)
         {
             self.bring_untried_forward(now, peer, known);
+        }
+    }
+
+    fn answers(&self, seed: StaticId) -> bool {
+        self.seeds
+            .iter()
+            .any(|((id, _), on)| *id == seed && on.reached.is_some())
+    }
+
+    fn retry_seed(&mut self, now: Time, seed: StaticId) {
+        let backoff_ms = self.config.backoff_min_ms;
+        for (target, schedule) in &mut self.targets {
+            if let DialTarget::Static { id, .. } = target
+                && *id == seed
+                && schedule.failed == Some(DialFailure::Unreachable)
+            {
+                schedule.next_attempt = now.max(schedule.not_before);
+                schedule.backoff_ms = backoff_ms;
+            }
         }
     }
 
@@ -629,8 +651,14 @@ impl Connections {
             probe_max_ms,
             ..
         } = self.config;
+        let answers_elsewhere = matches!(target, DialTarget::Static { id, .. } if self.answers(id));
         if let Some(schedule) = self.targets.get_mut(&target) {
             let (floor, cap) = match (target, failed) {
+                (DialTarget::Static { .. }, Some(DialFailure::Unreachable))
+                    if answers_elsewhere && !schedule.has_linked =>
+                {
+                    (backoff_min_ms, backoff_max_ms.max(UNPROVEN_BACKOFF_MAX_MS))
+                }
                 (DialTarget::Static { .. }, Some(DialFailure::Unreachable)) => {
                     (backoff_min_ms, probe_max_ms)
                 }
@@ -638,7 +666,7 @@ impl Connections {
                     (backoff_max_ms, backoff_max_ms)
                 }
                 (DialTarget::Peer(peer), _) if is_unproven(peer, schedule, known) => {
-                    (backoff_min_ms, backoff_max_ms.max(STATED_BACKOFF_MAX_MS))
+                    (backoff_min_ms, backoff_max_ms.max(UNPROVEN_BACKOFF_MAX_MS))
                 }
                 (DialTarget::Static { .. }, None) | (DialTarget::Peer(_), _) => {
                     (backoff_min_ms, backoff_max_ms)

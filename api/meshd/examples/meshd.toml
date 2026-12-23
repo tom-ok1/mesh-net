@@ -85,7 +85,8 @@ enabled = true
 # Addresses of nodes to start from, for what multicast does not cross: a cellular or a
 # satellite network, a tunnel, another segment. One node that answers is enough, since the
 # others are learnt from it; more keep the way in while one is down. Each is dialed from
-# every interface while the node has no path to it there, and this node may be among them:
+# every interface while the node has no path to it there, down to once in ten minutes where
+# it never answered while it does from another. This node may be among them:
 #   seeds = ["10.20.0.1:7300", "[2001:db8::1]:7300"]
 seeds = []
 # Which neighbours the node links to. "fixed" links to the first max_neighbors.
