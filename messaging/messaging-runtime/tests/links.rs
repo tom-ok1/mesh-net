@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use messaging_link::{LinkSample, MAX_MESSAGE_LEN};
 use messaging_wire::MAX_FRAME_LEN;
-use model::{CandidateSource, CandidateState, LinkOrigin, NetworkName, PeerCandidate, Route};
+use model::{AttachmentId, CandidateSource, CandidateState, LinkOrigin, PeerCandidate, Route};
 use model_testkit::running::Running;
 
 use crate::mesh::{Mesh, mesh, mesh_peering};
@@ -130,7 +130,7 @@ async fn two_runtimes_list_their_link_two_way_and_the_survivor_drops_it_once_one
         running.nodes[0].peering(),
         vec![PeerCandidate {
             peer: Some(acceptor),
-            network: NetworkName::DEFAULT,
+            attachment: AttachmentId::ONLY,
             source: CandidateSource::Static { index: 0 },
             state: CandidateState::Linked,
             last_failure: None,
@@ -311,30 +311,23 @@ async fn a_static_address_whose_node_is_linked_and_closes_the_dial_is_not_dialed
     Ok(())
 }
 
-/// F: two static addresses that reach one peer on one network leave one link to it, the
-/// newer, whether or not the transport names an attachment.
+/// F: two static addresses that reach one peer on one attachment leave one link to it, the
+/// newer.
 #[tokio::test(start_paused = true)]
 async fn two_links_to_a_peer_on_one_attachment_leave_one() -> TestResult {
-    for attachment in [Some(1), None] {
-        let Mesh {
-            mut running,
-            ids,
-            net,
-            ..
-        } = mesh(2, &[(0, 1), (0, 1)])?;
-        net.lock().map_err(|_| "poisoned")?.attachment = attachment;
-        assert!(
-            running
-                .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
-                .await?
-        );
-        running.advance(2_000).await?;
-        assert_eq!(
-            live_links(&net, 0, 1)?,
-            1,
-            "attachment {attachment:?}: links to one peer"
-        );
-        assert!(running.nodes[0].status().adjacent.contains(&ids[1]));
-    }
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1), (0, 1)])?;
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
+            .await?
+    );
+    running.advance(2_000).await?;
+    assert_eq!(live_links(&net, 0, 1)?, 1, "links to one peer");
+    assert!(running.nodes[0].status().adjacent.contains(&ids[1]));
     Ok(())
 }

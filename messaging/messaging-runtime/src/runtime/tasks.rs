@@ -57,12 +57,18 @@ pub(super) fn dial_span(target: DialTarget) -> Span {
                 target: TARGET,
                 "dial",
                 peer = %peer.peer,
-                network = %peer.network,
+                attachment = peer.attachment.as_raw(),
                 source = source(kind)
             )
         }
-        DialTarget::Static(_) => {
-            info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
+        DialTarget::Static { attachment, .. } => {
+            info_span!(
+                target: TARGET,
+                "dial",
+                peer = Empty,
+                attachment = attachment.as_raw(),
+                source = source(kind)
+            )
         }
     }
 }
@@ -77,7 +83,7 @@ pub(super) async fn dial_target<T: Transport>(
     let dial = dial_span(target);
     let connecting = async {
         match target {
-            DialTarget::Static(_) => transport.connect(&addr).await,
+            DialTarget::Static { .. } => transport.connect(&addr).await,
             DialTarget::Peer(peer) => {
                 let key = members
                     .key_of(peer.peer)
@@ -92,7 +98,7 @@ pub(super) async fn dial_target<T: Transport>(
         Ok(link) => Some(link.peer),
         Err(error) => error.reached(),
     };
-    if let (DialTarget::Static(_), Some(reached)) = (
+    if let (DialTarget::Static { .. }, Some(reached)) = (
         target,
         reached.and_then(|key| members.node_of(key.as_bytes())),
     ) {

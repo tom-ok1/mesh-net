@@ -9,7 +9,7 @@ pub mod net;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use messaging_link::{LaneSender, NoBeacon, Transport};
+use messaging_link::{AttachmentId, LaneSender, NoBeacon, Transport};
 use messaging_proto::{Config, Core, MAX_PENDING_REQUESTS, PeeringConfig};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Payload, Publish, PublishBody, Signature};
@@ -19,7 +19,7 @@ use model_testkit::running::Running;
 use tracing::Level;
 
 use crate::net::{
-    FAST_PEERING, MESH_PROTO, MemTransport, Nodes, QUIET_PROTO, TestResult, cut, data_len,
+    FAST_PEERING, MESH_PROTO, MemTransport, Nodes, Place, QUIET_PROTO, TestResult, cut, data_len,
     fail_dialed_sends_over, hold_messages_over, seeds, stall_dialed_links_of,
 };
 
@@ -66,7 +66,7 @@ impl Plan {
         &self,
         i: usize,
         dial: Vec<usize>,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         self.plain_with(i, dial, self.config)
     }
 
@@ -75,7 +75,7 @@ impl Plan {
         i: usize,
         dial: Vec<usize>,
         config: Config,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         let (runtime, _) = LinkRuntime::new(
             self.core(i, config, FAST_PEERING)?,
             self.nodes.transport(i)?,
@@ -91,7 +91,7 @@ impl Plan {
         &self,
         i: usize,
         max_neighbors: usize,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         let config = PeeringConfig {
             max_neighbors,
             ..FAST_PEERING
@@ -495,7 +495,11 @@ async fn a_frame_that_does_not_decode_warns_inside_the_span_of_its_link() -> Tes
     let mut running = Running::default();
     running.start(Box::new(plan.plain(0, Vec::new())?));
     let impostor = plan.nodes.transport(1)?;
-    let mut link = impostor.connect(&0).await?;
+    let here = Place {
+        over: AttachmentId::ONLY,
+        node: 0,
+    };
+    let mut link = impostor.connect(&here).await?;
     running.advance(100).await?;
     link.sender.send(vec![0xff, 0x00]).await?;
     running.advance(100).await?;

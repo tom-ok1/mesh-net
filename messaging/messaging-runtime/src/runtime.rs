@@ -19,8 +19,8 @@ use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
 use model::{
-    LinkInfo, LinkStateRecord, Messaging, NetworkName, NextEvent, PeerCandidate, RequestError,
-    Route, RuntimeError, Status,
+    LinkInfo, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
+    RuntimeError, Status,
 };
 use tokio::sync::mpsc;
 use tracing::field::{Empty, display};
@@ -168,7 +168,7 @@ pub struct LinkRuntime<T: Transport, B> {
     core: Core,
     transport: Arc<T>,
     beacon: Arc<B>,
-    dial: BTreeMap<StaticId, T::Addr>,
+    seeds: BTreeMap<StaticId, T::Addr>,
     phase: Phase,
     config: RuntimeConfig,
     clock: Clock,
@@ -411,7 +411,7 @@ impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkRuntime")
             .field("node", &self.core.node_id())
-            .field("dial", &self.dial)
+            .field("seeds", &self.seeds)
             .finish_non_exhaustive()
     }
 }
@@ -422,15 +422,15 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         mut core: Core,
         transport: T,
         beacon: B,
-        dial: Vec<(NetworkName, T::Addr)>,
+        seeds: Vec<T::Addr>,
         config: RuntimeConfig,
     ) -> (Self, Notices) {
         let (events, inbox) = mpsc::channel(EVENT_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
         let clock = Clock::start();
-        let dial = dial
+        let seeds = seeds
             .into_iter()
-            .map(|(network, addr)| (core.add_static(clock.now(), network), addr))
+            .map(|addr| (core.add_static(clock.now()), addr))
             .collect();
         let span = info_span!(
             target: TARGET,
@@ -442,7 +442,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             core,
             transport: Arc::new(transport),
             beacon: Arc::new(beacon),
-            dial,
+            seeds,
             phase: Phase::Idle,
             config,
             clock,
@@ -597,13 +597,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let now = self.clock.now();
         match event {
             Input::Up { link, kind } => {
-                match self.core.link_up(
-                    now,
-                    link.peer.as_bytes(),
-                    link.attachment,
-                    link.network,
-                    kind,
-                ) {
+                match self
+                    .core
+                    .link_up(now, link.peer.as_bytes(), link.attachment, kind)
+                {
                     Ok((id, peer)) => self.attach(id, peer, link, kind),
                     Err(Refused::Untrusted) => {
                         drop(link);
@@ -618,13 +615,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                         drop(link);
                         debug!(target: TARGET, source = source(kind), "reached itself");
                     }
-                    Err(Refused::OtherNetwork { peer }) => {
+                    Err(Refused::OtherAttachment { peer }) => {
                         warn!(
                             target: TARGET,
                             peer = %peer,
-                            network = %link.network,
+                            attachment = link.attachment.as_raw(),
                             source = source(kind),
-                            reason = Reason::OtherNetwork.as_str(),
+                            reason = Reason::OtherAttachment.as_str(),
                             "link refused"
                         );
                         drop(link);
@@ -686,14 +683,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             BeaconEvent::AttachmentUp {
                 attachment,
-                network,
                 addrs,
                 routable,
+                extra_cost,
             } => {
                 let addrs = self.usable(attachment, Reported::Announced, addrs);
                 let routable = self.usable(attachment, Reported::Routable, routable);
                 self.core
-                    .attachment_up(now, attachment, network, addrs, routable);
+                    .attachment_up(now, attachment, addrs, routable, extra_cost);
             }
             BeaconEvent::AttachmentDown { attachment } => {
                 self.left_out_said.retain(|(on, _)| *on != attachment);
@@ -775,7 +772,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     fn dial(&mut self, dial: Dial) {
         let target = dial.target();
         let decoded = match dial {
-            Dial::Static(id) => self.dial.get(&id).cloned(),
+            Dial::Static { id, attachment } => self
+                .seeds
+                .get(&id)
+                .map(|addr| self.transport.over(attachment, addr)),
             Dial::Peer {
                 attachment, addr, ..
             } => self.beacon.decode_addr(attachment, &addr),

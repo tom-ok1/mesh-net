@@ -6,20 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use messaging_link::{
-    AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NetworkName, NoBeacon,
+    AttachmentId, Beacon, BeaconEvent, ExtraCost, LinkError, LinkErrorKind, NoBeacon,
 };
 use messaging_proto::{Core, PeeringConfig};
 use messaging_runtime::{LinkRuntime, Notices, RuntimeConfig};
 use tokio::sync::mpsc;
 
-use crate::net::{FAST_PEERING, MESH_PROTO, MemTransport, Nodes, TestResult, seeds};
+use crate::net::{FAST_PEERING, MESH_PROTO, MemTransport, Nodes, Place, TestResult, seeds};
 
 #[derive(Debug)]
 pub struct Member {
     pub events: mpsc::UnboundedSender<BeaconEvent>,
     pub wanted: BTreeSet<u32>,
     pub reported: BTreeSet<u32>,
-    pub networks: BTreeMap<u32, NetworkName>,
+    pub extra_costs: BTreeMap<u32, ExtraCost>,
     pub dialable: bool,
     pub spare_addrs: usize,
     pub spare_routable: usize,
@@ -52,14 +52,17 @@ fn addr_on(attachment: u32, node: usize) -> Vec<u8> {
 }
 
 impl Beacon for MemBeacon {
-    type Addr = usize;
+    type Addr = Place;
 
-    fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<usize> {
+    fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<Place> {
         let (scope, node) = bytes.split_at_checked(4)?;
         if scope != attachment.as_raw().to_be_bytes() {
             return None;
         }
-        Some(usize::from_be_bytes(node.try_into().ok()?))
+        Some(Place {
+            over: attachment,
+            node: usize::from_be_bytes(node.try_into().ok()?),
+        })
     }
 
     async fn send(&self, attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
@@ -115,18 +118,12 @@ impl Beacon for MemBeacon {
                 Vec::new()
             };
             addrs.extend(spare(me.spare_addrs));
-            drop(
-                me.events.send(BeaconEvent::AttachmentUp {
-                    attachment: AttachmentId::from_raw(*index),
-                    network: me
-                        .networks
-                        .get(index)
-                        .copied()
-                        .unwrap_or(NetworkName::DEFAULT),
-                    addrs,
-                    routable: spare(me.spare_routable).collect(),
-                }),
-            );
+            drop(me.events.send(BeaconEvent::AttachmentUp {
+                attachment: AttachmentId::from_raw(*index),
+                addrs,
+                routable: spare(me.spare_routable).collect(),
+                extra_cost: me.extra_costs.get(index).copied().unwrap_or_default(),
+            }));
         }
         for index in me.reported.difference(&me.wanted) {
             drop(me.events.send(BeaconEvent::AttachmentDown {
@@ -158,12 +155,12 @@ impl Beacon for MemBeacon {
 pub struct Spec {
     pub start_seq: u64,
     pub attachments: Vec<u32>,
-    /// The network the beacon reports each attachment on, the default if absent.
-    pub networks: BTreeMap<u32, NetworkName>,
+    /// What the beacon adds to the cost of the links on each attachment, 0 if absent.
+    pub extra_costs: BTreeMap<u32, ExtraCost>,
     pub dialable: bool,
     /// How many addresses the beacon reports beside the one the node is dialed at.
     pub spare_addrs: usize,
-    /// How many addresses the beacon reports that any node on the network can dial.
+    /// How many addresses the beacon reports that any node can dial from any attachment.
     pub spare_routable: usize,
     pub max_neighbors: usize,
     pub dial: Vec<usize>,
@@ -178,7 +175,7 @@ impl Spec {
         Self {
             start_seq,
             attachments: vec![1],
-            networks: BTreeMap::new(),
+            extra_costs: BTreeMap::new(),
             dialable: true,
             spare_addrs: 0,
             spare_routable: 0,
@@ -230,7 +227,7 @@ impl Segment {
                 events,
                 wanted: spec.attachments.into_iter().collect(),
                 reported: BTreeSet::new(),
-                networks: spec.networks,
+                extra_costs: spec.extra_costs,
                 dialable: spec.dialable,
                 spare_addrs: spec.spare_addrs,
                 spare_routable: spec.spare_routable,
@@ -263,7 +260,7 @@ impl Segment {
         &self,
         i: usize,
         dial: Vec<usize>,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         let (runtime, _) = LinkRuntime::new(
             self.core(i, PeeringConfig::default(), 1)?,
             self.nodes.transport(i)?,
