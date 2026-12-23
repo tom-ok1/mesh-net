@@ -1,7 +1,7 @@
 # meshd's configuration file: `meshd run --config <this file>`.
 #
 # Every key is optional and is written here at its default, so removing a line
-# changes nothing, but for the group of each socket and the networks, which have
+# changes nothing, but for the group of each socket and the interfaces, which have
 # none and are shown in comments. The five under [node] that have no default (seed_file, listen,
 # socket, mesh, issuer) and the socket under [admin] must be given here or as a
 # flag, and the two written here for mesh and issuer are examples. A flag wins over this file;
@@ -15,8 +15,10 @@
 # meshd runs as should be able to read. `meshd keygen --out <file>` makes one and
 # prints its public key; `meshd public-key --seed-file <file>` prints it again.
 seed_file = "/var/lib/meshd/seed"
-# The QUIC address other nodes link to. [::] takes IPv4 as well; on an IPv4 address the
-# node finds no one by link-local multicast.
+# The QUIC address other nodes link to. [::] is every address of every interface, IPv4 as
+# well; on an IPv4 address the node finds no one by multicast. Each interface gets a
+# socket of its own on the port, bound to it, also when this is one address of one
+# interface: on Linux that needs 5.7 or later, or the capability CAP_NET_RAW.
 listen = "[::]:7300"
 # The Unix domain socket applications call the node on, for its entities and
 # tasks (mesh.v1.Mesh in mesh.proto). It must not exist when meshd starts;
@@ -41,39 +43,28 @@ issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 members = []
 members_files = []
 
-# The networks this mesh may use.
-# The list is the same on every machine: each node looks at its own interfaces to see
-# which of the networks it is on, links by itself to the nodes it reaches on each of
-# them, and routes over all of them as one mesh. A network none of its interfaces is
-# on stays unused until one is; interfaces may come and go while meshd runs.
-#   [[network]]
-#   name = "radio"
-#   interfaces = ["wlan*", "wlp*"]
-#   discovery = "link-local"
-#   cost = 10
-#   [[network]]
-#   name = "wan-a"
-#   addresses = ["10.20.0.0/16"]
-#   discovery = "none"
-#   seeds = ["10.20.0.1:7300", "10.20.0.2:7300"]
-#   cost = 50
-# name: 1 to 15 of a-z, 0-9 and -. `meshd links` and `peers` show it.
-# interfaces, addresses: an interface is on the network when its name matches one of
-# `interfaces`, where * stands for any part of a name, or when it holds an address
-# in one of `addresses`. One of the two is needed. Loopback is on a network only
-# when `interfaces` names it in full. An interface on two networks is an error.
-# discovery: "link-local", the default, finds the nodes on the same segment by IPv6
-# multicast; "none" finds no one, so the node starts from the seeds and learns
-# the other nodes of the network from them.
-# seeds: addresses of some nodes of the network, dialed over an interface of it while
-# the node has no path to them on the network. This node may be among them.
-# cost: 1 to 1000, 10 when left out. A route takes the links whose costs add up to
-# the least, so a high cost keeps a network for when the others do not reach.
-# With networks listed, `listen` is [::]:<port>, which takes IPv4 as well. A machine
-# without IPv6 may listen on 0.0.0.0:<port>, but link-local discovery finds no one there:
-# write "none" and seeds. Each interface on a network gets a socket of its own on that
-# port, bound to the interface: on Linux that needs 5.7 or later. With none listed, every
-# interface but loopback is on one network, "default", found by link-local multicast.
+# The interfaces of the machine. The node uses every one, as they come and go: it finds
+# the nodes near each by IPv6 multicast, holds a link to a node over each interface the
+# two share, and sends over the links whose costs add up to the least. An entry is only
+# for an interface to leave out or to use less:
+#   [[interface]]
+#   name = "docker*"
+#   use = false
+#   [[interface]]
+#   name = "veth*"
+#   use = false
+#   [[interface]]
+#   name = "wwan*"
+#   extra_cost = 50
+# name: the interface, where * stands for any part of a name. The first entry that
+# matches an interface counts, so one list may serve every machine.
+# use: true when left out. false for an interface that leads to no other node, such as
+# those of containers: no socket, no multicast and no link on it.
+# extra_cost: 0 to 1000, added to the cost of each link on the interface, for one to use
+# only when others are worse, such as a metered one. The cost itself is measured from the
+# round trip of the link: 10 up to 8 ms, 24 around 50 ms, 40 around 100 ms, 520 above a
+# second. It does not know how much more a link could carry.
+# Loopback is used, but the node looks for no one there unless an entry names it in full.
 
 [admin]
 # The Unix domain socket the operator calls the node on (mesh.admin.v1.Admin in
@@ -87,21 +78,29 @@ socket = "/run/meshd/admin.sock"
 #   group = "mesh-admin"
 
 [discovery]
-# With false no network is discovered, whatever its `discovery` says: the node links
-# only to its seeds and to whoever dials it. --discover and --no-discover win over it.
+# Whether the node finds the nodes near each interface by IPv6 link-local multicast. With
+# false it starts from its seeds and from whoever dials it. --discover and --no-discover
+# win over it.
 enabled = true
+# Addresses of nodes to start from, for what multicast does not cross: a cellular or a
+# satellite network, a tunnel, another segment. One node that answers is enough, since the
+# others are learnt from it; more keep the way in while one is down. Each is dialed from
+# every interface while the node has no path to it there, down to once in ten minutes where
+# it never answered while it does from another. This node may be among them:
+#   seeds = ["10.20.0.1:7300", "[2001:db8::1]:7300"]
+seeds = []
 # Which neighbours the node links to. "fixed" links to the first max_neighbors.
 # "adaptive" links to everyone while at most 7 nodes are in reach. Among more it
 # dials nodes it has not tried yet first, those without a route before the rest,
 # and gives up a link when both ends agree that short detours remain even if any
-# one node on them fails. It ignores max_neighbors. A detour counts only within one
-# network, so each network stays connected by its own links.
-# A network without multicast tells every node of every other at once: with "fixed"
-# the first nodes fill each other's max_neighbors and the rest stay alone, so keep
-# "adaptive" where a network has more nodes than that.
+# one node on them fails. It ignores max_neighbors. A detour counts only when it changes
+# interface inside no node, so the nodes of a radio stay connected by radio links.
+# Nodes that start from seeds learn of every other at once: with "fixed" the first ones
+# fill each other's max_neighbors and the rest stay alone, so keep "adaptive" where there
+# are more nodes than that.
 topology = "adaptive"
-# With "fixed": the most nodes this one keeps a link to on each network, whether or not
-# it is discovered. Links beyond it are refused, first come first served; seeds are
+# With "fixed": the most nodes this one keeps a link to on each interface, whether or not
+# it found them there. Links beyond it are refused, first come first served; seeds are
 # counted and never refused.
 max_neighbors = 10
 # How often the node announces itself on each interface.
@@ -115,7 +114,8 @@ expiry_ms = 15000
 # The shortest and the longest delay before a neighbour or a seed is dialed
 # again. A link that goes down young doubles the delay, up to the
 # longest, so a flapping link is dialed ever more rarely. A neighbour that could
-# not be reached doubles it and is tried again at once when it announces itself.
+# not be reached doubles it and is tried again at once when it announces itself; one
+# known only from what the others say is tried ever more rarely, up to every 10 minutes.
 # A seed whose handshake failed for a key, its own or this node's,
 # waits the longest each time. The first must be positive and the second no
 # shorter.
@@ -171,7 +171,7 @@ link_publish_bytes = 1048576
 # A route keeps its next hop while no shorter one exists, and unchanged
 # statements are renewed at moments spread between the nodes. It costs more
 # traffic. Set it alike on every node: until both ends of a link have it on, that
-# link goes up and down. Leave it off where a network loses packets over a long
+# link goes up and down. Leave it off where a link loses packets over a long
 # path, such as a cellular or a satellite one: a packet sent again reads as silence,
 # routes keep moving, and messages are lost meanwhile.
 fast_contacts = false

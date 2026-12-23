@@ -417,7 +417,7 @@ async fn play_on(path: Path, send_window: u64) -> TestResult<Seen> {
     let a = messaging_node::start(
         &MeshConfig::new(seeds[0], MESH, issuer(), members),
         quic_a,
-        vec![dial.into()],
+        vec![dial],
         no_beacon,
     )?;
     let mut running = Running::default();

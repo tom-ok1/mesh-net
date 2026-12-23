@@ -168,7 +168,6 @@ fn ends() -> impl Iterator<Item = End> {
     })
 }
 
-/// What each end states about a link to each other end: its cost, or that there is none.
 type Mesh = BTreeMap<(End, End), u16>;
 
 fn mesh() -> impl Strategy<Value = Mesh> {
@@ -194,7 +193,6 @@ fn statements(mesh: &Mesh) -> TestResult<BTreeMap<NodeId, LsaBody>> {
         .collect()
 }
 
-/// The links both ends state, each at the larger cost of the two.
 fn joined(mesh: &Mesh) -> BTreeMap<(End, End), u32> {
     let both = mesh.iter().filter_map(|((a, b), cost)| {
         let larger = (*cost).max(*mesh.get(&(*b, *a))?);
@@ -302,8 +300,6 @@ proptest! {
     }
 }
 
-/// Two links between a pair, each stated by both ends, but the one of 0 names the attachment
-/// that is the other's there: a table read by the peer alone would pair them.
 #[test]
 fn an_edge_needs_the_same_two_ends_at_both() -> TestResult {
     let (a, b) = (NodeId::from_raw(0), NodeId::from_raw(1));

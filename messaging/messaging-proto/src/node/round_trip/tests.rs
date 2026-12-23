@@ -8,7 +8,6 @@ fn at(ms: u64) -> Time {
     Time::from_millis(ms)
 }
 
-/// Says Hello at `sent` and hears it answered `rtt` later, held for no time.
 fn measures(link: &mut RoundTrip, sent: u64, rtt: u64) -> u16 {
     let (echoed, _) = link.send(at(sent));
     let echo = Echo {
@@ -52,8 +51,6 @@ fn a_link_without_a_sample_costs_what_a_hop_does() {
     assert_eq!(link.smallest_ms(), None);
 }
 
-/// The two ends of a link that takes 40 ms one way: each measures 80 ms, however long the
-/// other kept its Hello.
 #[test]
 fn the_time_a_hello_was_held_is_no_part_of_the_round_trip() {
     let (mut near, mut far) = (RoundTrip::default(), RoundTrip::default());
@@ -86,7 +83,6 @@ fn a_step_changes_only_a_quarter_beyond_its_edge() {
     }
 }
 
-/// A queue raises every sample but the first. The cost rises 30 s after that one.
 #[test]
 fn the_value_is_the_smallest_of_the_last_30_s() {
     let mut link = RoundTrip::default();
@@ -146,8 +142,6 @@ proptest! {
         rng_seed: proptest::test_runner::RngSeed::Fixed(480),
         ..ProptestConfig::default()
     })]
-    /// Whatever a peer says, no sample is longer than the time since the first Hello, the
-    /// memory of a link is bounded, and the cost is one of the nine.
     #[test]
     fn no_peer_makes_a_link_hold_more_or_cost_something_else(
         said in prop::collection::vec(

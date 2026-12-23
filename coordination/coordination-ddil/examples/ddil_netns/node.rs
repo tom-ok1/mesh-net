@@ -106,7 +106,7 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
     let me = args.members.get(args.index).map(|record| record.node);
     let config = MeshConfig::new(seed, MESH, issuer(), args.members.clone());
     let quic = QuicConfig::new(args.listen);
-    let dial = args.dial.iter().copied().map(Into::into).collect();
+    let dial = args.dial.clone();
     let discovery = if args.discover {
         Discovery::default()
     } else {

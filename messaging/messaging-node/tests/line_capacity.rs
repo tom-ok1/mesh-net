@@ -143,7 +143,7 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     for (node, seed) in seeds.iter().enumerate() {
         let quic = QuicConfig::new("127.0.0.1:0".parse()?);
         let dial = match relays.get(node) {
-            Some(relay) => vec![relay.addr()?.into()],
+            Some(relay) => vec![relay.addr()?],
             None => Vec::new(),
         };
         let started = messaging_node::start(

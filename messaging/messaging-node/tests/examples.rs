@@ -1,6 +1,6 @@
 use messaging_link_memory::{RadioBeacon, RadioTransport};
 use messaging_node::{
-    DEFAULT_BEACON_PORT, Issuer, LinkBeacon, MeshConfig, MeshId, Networks, NodeId, QuicConfig, Raw,
+    DEFAULT_BEACON_PORT, Issuer, LinkBeacon, MeshConfig, MeshId, NodeId, QuicConfig, Raw,
     RawTransport, StartError, Topic, link_local, no_beacon, public_key, start,
 };
 
@@ -71,7 +71,7 @@ async fn a_new_quic_config_dials_no_one() -> Result<(), Box<dyn std::error::Erro
     let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
     let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
     let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    assert_eq!(quic.networks, Networks::Unlisted);
+    assert_eq!(quic.interfaces, []);
     let started = start(&config, quic, Vec::new(), no_beacon)?;
     assert!(started.node.peering().is_empty());
     Ok(())

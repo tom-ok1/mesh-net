@@ -191,7 +191,7 @@ async fn play(load: Load) -> TestResult<Seen> {
     let a = messaging_node::start(
         &MeshConfig::new(seeds[0], MESH, issuer(), members),
         quic_a,
-        vec![relay.addr()?.into()],
+        vec![relay.addr()?],
         no_beacon,
     )?;
 

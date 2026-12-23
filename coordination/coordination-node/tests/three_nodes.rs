@@ -411,7 +411,7 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     let a = coordination_node::start(
         &MeshConfig::new(sa, members::MESH, members::issuer(), records),
         quic,
-        vec![b.local_addr.into()],
+        vec![b.local_addr],
         Discovery::None,
     )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));

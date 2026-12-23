@@ -5,10 +5,10 @@ use messaging_link::{Beacon, LinkError, LinkErrorKind, PeerKey, Transport};
 use messaging_proto::{AttachmentId, DialFailure, DialTarget, LinkKind};
 use tokio::sync::mpsc;
 use tracing::field::{Empty, display};
-use tracing::{Instrument, Span, info_span, warn};
+use tracing::{Instrument, Span, debug, info_span, warn};
 
-use super::Input;
 use super::log::{Reason, source};
+use super::{DialEnd, Input};
 use crate::TARGET;
 use crate::sys::Clock;
 
@@ -57,13 +57,28 @@ pub(super) fn dial_span(target: DialTarget) -> Span {
                 target: TARGET,
                 "dial",
                 peer = %peer.peer,
-                network = %peer.network,
+                attachment = peer.attachment.as_raw(),
                 source = source(kind)
             )
         }
-        DialTarget::Static(_) => {
-            info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
+        DialTarget::Static { attachment, .. } => {
+            info_span!(
+                target: TARGET,
+                "dial",
+                peer = Empty,
+                attachment = attachment.as_raw(),
+                source = source(kind)
+            )
         }
+    }
+}
+
+pub(super) fn say_dial_failed(dial: &Span, reason: Reason, error: Option<&str>, again: bool) {
+    let (reason, error) = (reason.as_str(), error.map(display));
+    if again {
+        debug!(target: TARGET, parent: dial, reason, error, "dial failed");
+    } else {
+        warn!(target: TARGET, parent: dial, reason, error, "dial failed");
     }
 }
 
@@ -71,13 +86,14 @@ pub(super) async fn dial_target<T: Transport>(
     transport: Arc<T>,
     target: DialTarget,
     addr: T::Addr,
+    said: Option<String>,
     members: Membership,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     let dial = dial_span(target);
     let connecting = async {
         match target {
-            DialTarget::Static(_) => transport.connect(&addr).await,
+            DialTarget::Static { .. } => transport.connect(&addr).await,
             DialTarget::Peer(peer) => {
                 let key = members
                     .key_of(peer.peer)
@@ -92,7 +108,7 @@ pub(super) async fn dial_target<T: Transport>(
         Ok(link) => Some(link.peer),
         Err(error) => error.reached(),
     };
-    if let (DialTarget::Static(_), Some(reached)) = (
+    if let (DialTarget::Static { .. }, Some(reached)) = (
         target,
         reached.and_then(|key| members.node_of(key.as_bytes())),
     ) {
@@ -104,23 +120,18 @@ pub(super) async fn dial_target<T: Transport>(
             kind: LinkKind::Dialed(target),
         },
         Err(error) => {
-            warn!(
-                target: TARGET,
-                parent: &dial,
-                reason = Reason::Link(error.kind()).as_str(),
-                error = %error,
-                "dial failed"
-            );
-            match (error.kind(), reached) {
-                (LinkErrorKind::Untrusted, _) => Input::DialFailed {
-                    target,
-                    why: DialFailure::Untrusted,
-                },
-                (_, Some(by)) => Input::DialClosed { target, by },
-                (_, None) => Input::DialFailed {
-                    target,
-                    why: DialFailure::Unreachable,
-                },
+            let say = error.to_string();
+            let again = said.as_ref() == Some(&say);
+            say_dial_failed(&dial, Reason::Link(error.kind()), Some(&say), again);
+            let ended = match (error.kind(), reached) {
+                (LinkErrorKind::Untrusted, _) => DialEnd::Failed(DialFailure::Untrusted),
+                (_, Some(by)) => DialEnd::Closed(by),
+                (_, None) => DialEnd::Failed(DialFailure::Unreachable),
+            };
+            Input::DialEnded {
+                target,
+                ended,
+                said: say,
             }
         }
     };

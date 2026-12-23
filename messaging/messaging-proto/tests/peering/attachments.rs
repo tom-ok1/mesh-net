@@ -1067,6 +1067,78 @@ fn a_seed_is_dialed_from_each_attachment_while_it_is_up() -> TestResult {
     Ok(())
 }
 
+/// Fails each dial from `from` until `to`. When the seed was dialed from `attachment`.
+fn fails_seeds(d: &mut PeeringSide, from: u64, to: u64, attachment: AttachmentId) -> Vec<u64> {
+    let mut dialed = Vec::new();
+    for ms in (from..=to).step_by(100) {
+        d.handle_timeout(at(ms));
+        for target in static_dials(&drain(d)) {
+            d.dial_failed(at(ms), target);
+            dialed.extend((target.attachment() == attachment).then_some(ms));
+        }
+    }
+    dialed
+}
+
+fn longest_gap(dialed: &[u64]) -> Option<u64> {
+    dialed.windows(2).map(|pair| pair[1] - pair[0]).max()
+}
+
+/// A seed that answers from one attachment is dialed less and less from another where it
+/// never did. Once it answers from nowhere, it is dialed from both as often as at the start.
+#[test]
+fn a_seed_that_answers_elsewhere_is_dialed_less_and_less_where_it_never_did() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    d.dial_failed(Time::ZERO, seed_there(seed));
+    d.dial_failed(Time::ZERO, at_seed(seed));
+    let nowhere = fails_seeds(&mut d, 0, 600_000, ATTACHMENT2);
+    let often = Some(CONFIG.probe_max_ms + 100);
+    assert!(longest_gap(&nowhere) <= often, "{nowhere:?}");
+
+    let kind = LinkKind::Dialed(at_seed(seed));
+    assert!(d.link_up(at(600_000), link(1), id(2), ATTACHMENT, kind));
+    d.link_adjacent(at(600_000), link(1));
+    let lost = 600_000 + 2 * 60 * 60 * 1_000;
+    let elsewhere = fails_seeds(&mut d, 600_000, lost, ATTACHMENT2);
+    assert!(elsewhere.len() < 40, "{} dials", elsewhere.len());
+    let longest = longest_gap(&elsewhere);
+    assert!(longest <= Some(LONGEST_MS + 100), "{longest:?}");
+
+    d.link_down(at(lost), link(1));
+    let again = fails_seeds(&mut d, lost, lost + 60_000, ATTACHMENT2);
+    let soon = lost + CONFIG.probe_max_ms;
+    assert!(again.first().is_some_and(|at| *at <= soon), "{again:?}");
+    assert!(longest_gap(&again) <= often, "{again:?}");
+    Ok(())
+}
+
+/// Where a seed answered before, it is dialed as often as ever, though it still answers from
+/// the other attachment: this is how the second link comes back after an outage.
+#[test]
+fn a_seed_is_dialed_often_where_it_answered_before() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    let dialed = [
+        (1, ATTACHMENT, at_seed(seed)),
+        (2, ATTACHMENT2, seed_there(seed)),
+    ];
+    for (raw, attachment, target) in dialed {
+        let kind = LinkKind::Dialed(target);
+        assert!(d.link_up(Time::ZERO, link(raw), id(2), attachment, kind));
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    d.link_down(at(60_000), link(2));
+    let dialed = fails_seeds(&mut d, 60_000, 60 * 60 * 1_000, ATTACHMENT2);
+    let longest = longest_gap(&dialed);
+    assert!(longest <= Some(CONFIG.probe_max_ms + 100), "{longest:?}");
+    Ok(())
+}
+
 /// Node 1 reached 2 at a seed from [`ATTACHMENT2`], and that link ended. While 3 links the two
 /// in the plane of that attachment, the seed is held there; a way in the plane of the other,
 /// from which the seed never answers, does not hold it.
