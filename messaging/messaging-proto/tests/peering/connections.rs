@@ -1807,3 +1807,36 @@ fn a_link_that_took_over_a_static_address_is_kept_beside_the_one_the_lower_id_di
     assert_eq!(static_dials(&after), vec![]);
     Ok(())
 }
+
+/// The higher id gives up a crossed link of a discovered dial it really made, which
+/// serves that peer, and does not dial the peer again while the other link is up.
+#[test]
+fn a_crossed_link_of_a_discovered_dial_the_node_made_is_closed_and_not_dialed_again() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let peer = id(low);
+    let mut d = two_attachments(high, &[1, 2], config, Preference::default())?;
+    d.receive(Time::ZERO, ATTACHMENT, &announcement(low, 1, "eth0")?);
+    let up = Time::from_millis(2_000);
+    let dialed = run(&mut d, Time::ZERO, up, 10);
+    assert_eq!(dialed_at(&dialed, peer), [(ATTACHMENT, b"eth0".to_vec())]);
+
+    let (own, theirs) = (link(1), link(2));
+    let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+    assert!(d.link_up(up, own, peer, Some(ATTACHMENT), kind));
+    assert!(d.link_up(up, theirs, peer, Some(ATTACHMENT2), LinkKind::Accepted));
+    d.link_adjacent(up, own);
+    d.link_adjacent(up, theirs);
+    let after = run(&mut d, up, up.plus_millis(5_000), 10);
+    let closed: Vec<_> = after
+        .iter()
+        .filter(|output| matches!(output, PeeringOutput::Close { .. }))
+        .collect();
+    assert_eq!(closed, [&PeeringOutput::Close { link: own }]);
+    assert_eq!(dialed_at(&after, peer), []);
+    Ok(())
+}
