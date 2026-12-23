@@ -115,16 +115,16 @@ struct Entry {
 
 #[derive(Debug)]
 struct Restating {
-    last_originated: Time,
+    last_originated: Option<Time>,
     pending: bool,
     changed: bool,
     hastened: bool,
 }
 
 impl Restating {
-    fn new(now: Time) -> Self {
+    fn new() -> Self {
         Self {
-            last_originated: now,
+            last_originated: None,
             pending: false,
             changed: false,
             hastened: false,
@@ -256,11 +256,11 @@ impl Node {
             run,
             links: Links::default(),
             lsdb: BTreeMap::new(),
-            seq: OwnSeq::starting_at(0),
+            seq: OwnSeq::starting_at(started_ms),
             routes: BTreeMap::new(),
             next_hello: now.plus_millis(config.heartbeat_ms()),
             next_refresh: now,
-            restating: Restating::new(now),
+            restating: Restating::new(),
             publish_seq: started_ms.saturating_mul(1000),
             held: BTreeSet::new(),
             seen: BTreeMap::new(),
@@ -574,6 +574,7 @@ impl Node {
 
     pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
+        let run = self.run;
         let mut sender = self.links.sending(link)?;
         let mut report = self.tally.report(&mut self.outputs);
         LANES
@@ -581,7 +582,7 @@ impl Node {
             .filter(|lane| !sender.in_flight.contains_key(lane))
             .find_map(|lane| {
                 let hello = (lane == Rank::Hello.lane())
-                    .then(|| sender.hello.take_owed(sender.release.offer()))
+                    .then(|| sender.hello.take_owed(run, sender.release.offer()))
                     .flatten()
                     .map(Frame::Hello);
                 let queue = sender.queue.as_deref_mut();
@@ -699,7 +700,31 @@ impl Node {
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
         let change = self.links.hear(now, link, hello);
-        self.after_change(now, change);
+        let left = self.links.left_by_an_earlier_run(link);
+        let started_again = self.links.peer(link).filter(|_| !left.is_empty());
+        let ended = self.end_links(left, CloseReason::Replaced);
+        if let Some(peer) = started_again {
+            self.lose_copies_over(peer);
+        }
+        self.after_change(
+            now,
+            change.map(|change| Change {
+                came_up: change.came_up.or(started_again),
+                peers: change.peers.max(ended),
+            }),
+        );
+    }
+
+    fn end_links(&mut self, links: Vec<LinkId>, reason: CloseReason) -> Peers {
+        let mut peers = Peers::Same;
+        for link in links {
+            if let Some((ended, changed)) = self.links.end(link) {
+                self.forget_link(ended);
+                peers = peers.max(changed);
+            }
+            self.outputs.push_back(Output::Close { link, reason });
+        }
+        peers
     }
 
     fn after_change(&mut self, now: Time, change: Option<Change>) {
@@ -923,7 +948,7 @@ impl Node {
     fn holddown_ends(&self) -> Time {
         self.restating
             .last_originated
-            .plus_millis(self.config.lsa_holddown_ms)
+            .map_or(Time::ZERO, |at| at.plus_millis(self.config.lsa_holddown_ms))
     }
 
     fn statement_changed(&self) -> bool {
@@ -972,7 +997,7 @@ impl Node {
 
     fn originate(&mut self, now: Time) {
         if self.links.up_peers().next().is_some() {
-            self.restating.last_originated = now;
+            self.restating.last_originated = Some(now);
         }
         self.restating.hastened = false;
         self.state(now);

@@ -1293,6 +1293,7 @@ fn meshed(me: u8, online: &[u8], trust: &[u8]) -> TestResult<PeeringSide> {
     let mut d = peering_side_with(me, trust, config)?;
     let offer = Frame::Hello(Hello {
         heard: true,
+        run: None,
         release: Some(THEIR_OFFER),
     });
     for peer in online.iter().copied().filter(|peer| *peer != me) {

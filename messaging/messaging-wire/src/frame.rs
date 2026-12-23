@@ -19,9 +19,9 @@ pub(crate) const MAX_DATA_HEADER_LEN: usize =
 pub(crate) const PUBLISH_HEADER_LEN: usize =
     FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 1 + MAX_TOPIC_LEN + Signature::LEN;
 
-const HELLO_UNHEARD: u8 = 0;
 const HELLO_HEARD: u8 = 1;
-const HELLO_HEARD_AND_RELEASES: u8 = 3;
+const HELLO_RELEASES: u8 = 2;
+const HELLO_NAMES_RUN: u8 = 4;
 const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
@@ -57,7 +57,39 @@ pub struct LsaRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     pub heard: bool,
+    pub run: Option<u64>,
     pub release: Option<Offer>,
+}
+
+impl Hello {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        let release = self.release.filter(|_| self.heard);
+        let flags = [
+            (self.heard, HELLO_HEARD),
+            (release.is_some(), HELLO_RELEASES),
+            (self.run.is_some(), HELLO_NAMES_RUN),
+        ];
+        let set = flags.into_iter().filter(|(is_set, _)| *is_set);
+        out.push(set.fold(0, |all, (_, flag)| all | flag));
+        out.extend(self.run.into_iter().flat_map(u64::to_be_bytes));
+        out.extend(release.into_iter().flat_map(|offer| offer.0.to_be_bytes()));
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let flags = r.u8()?;
+        let has = |flag| flags & flag != 0;
+        let is_known = flags & !(HELLO_HEARD | HELLO_RELEASES | HELLO_NAMES_RUN) == 0;
+        if !is_known || (has(HELLO_RELEASES) && !has(HELLO_HEARD)) {
+            return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flags)));
+        }
+        let run = has(HELLO_NAMES_RUN).then(|| r.u64()).transpose()?;
+        let release = has(HELLO_RELEASES).then(|| r.u32()).transpose()?;
+        Ok(Self {
+            heard: has(HELLO_HEARD),
+            run,
+            release: release.map(Offer),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -363,15 +395,8 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + Offer::LEN);
-                match (hello.heard, hello.release) {
-                    (false, _) => out.push(HELLO_UNHEARD),
-                    (true, None) => out.push(HELLO_HEARD),
-                    (true, Some(offer)) => {
-                        out.push(HELLO_HEARD_AND_RELEASES);
-                        out.extend_from_slice(&offer.0.to_be_bytes());
-                    }
-                }
+                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + 8 + Offer::LEN);
+                hello.encode_into(&mut out);
                 out
             }
             Frame::Lsa(lsa) => {
@@ -435,15 +460,7 @@ impl Frame {
             )));
         }
         let frame = match r.u8()? {
-            KIND_HELLO => {
-                let (heard, release) = match r.u8()? {
-                    HELLO_UNHEARD => (false, None),
-                    HELLO_HEARD => (true, None),
-                    HELLO_HEARD_AND_RELEASES => (true, Some(Offer(r.u32()?))),
-                    flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
-                };
-                Frame::Hello(Hello { heard, release })
-            }
+            KIND_HELLO => Frame::Hello(Hello::decode_from(&mut r)?),
             KIND_LSA => {
                 let lifetime_ms = r.u32()?;
                 let body = LsaBody::decode_from(&mut r)?;

@@ -141,6 +141,7 @@ fn an_announce_is_not_a_link_frame_and_a_frame_is_not_an_announce() {
     );
     let hello = Frame::Hello(messaging_wire::Hello {
         heard: false,
+        run: None,
         release: None,
     });
     assert_eq!(

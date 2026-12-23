@@ -8,7 +8,7 @@ mod net;
 
 use messaging_proto::SplitMix64;
 
-use net::{Pair, Play};
+use net::{CLOCK_AT_ZERO_MS, Pair, Play, Started};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -96,5 +96,88 @@ fn a_handover_waits_for_a_long_message_on_a_slow_path() -> TestResult {
         (200_000..240_000).contains(&longest_ms),
         "a pair had two links for {longest_ms} ms"
     );
+    Ok(())
+}
+
+/// How long a pair took after one of the two was back until each could send to the other, and
+/// what was asked of the one that was away was answered.
+#[derive(Debug, Default)]
+struct BackAfter {
+    linked_ms: Vec<u64>,
+    answered_ms: Vec<u64>,
+}
+
+/// One node dials the other at `seeds` seeds, loses its power up to 3 s after they linked, and
+/// is back 1.5 s later with its clock at `clock_ms`, or right without one. The other asks
+/// it something as it goes, and by itself asks again 1 s and 3 s later.
+fn back_after_a_blip(
+    salts: u64,
+    seeds: usize,
+    clock_ms: Option<u64>,
+    fast_contacts: bool,
+) -> TestResult<BackAfter> {
+    let mut back = BackAfter::default();
+    for salt in 0..salts {
+        let dies = usize::from(salt % 2 == 1);
+        let play = Play {
+            seeds: [0, 1].map(|i| if i == dies { seeds } else { 0 }),
+            latency_ms: 5,
+            late_ms: 0,
+            apart_ms: 0,
+            fixed: [salt % 4 < 2; 2],
+            fast_contacts,
+            starts_first: dies,
+            bits_per_s: None,
+        };
+        let mut pair = Pair::new(play, salt)?;
+        pair.start(dies)?;
+        pair.start(1 - dies)?;
+        while !pair.is_linked() {
+            pair.run_for(10)?;
+        }
+        pair.run_for(SplitMix64::new(salt).below(3_000))?;
+        pair.lose_power(dies);
+        pair.ask(1 - dies, 20_000)?;
+        pair.run_for(1_500)?;
+        let from = pair.now;
+        let started = Started {
+            run: 2,
+            clock_ms: clock_ms.unwrap_or(CLOCK_AT_ZERO_MS + from.as_millis()),
+        };
+        pair.come_back(dies, salt + 1_000, started)?;
+        while !pair.is_linked() {
+            pair.run_for(1)?;
+            assert!(pair.now < from.plus_millis(60_000), "salt {salt}, {play:?}");
+        }
+        back.linked_ms.push(pair.now.millis_since(from));
+        pair.run_for(20_000)?;
+        assert_eq!(pair.answered_after_ms.len(), 1, "salt {salt}, {play:?}");
+        back.answered_ms.append(&mut pair.answered_after_ms);
+        let [low, high] = pair.up_on();
+        assert_eq!((low.len(), &low), (1, &high), "salt {salt}, {play:?}");
+    }
+    back.linked_ms.sort_unstable();
+    back.answered_ms.sort_unstable();
+    Ok(back)
+}
+
+/// The other end still holds a link of the run before, which stays up at it for up to 4 s and
+/// carries nothing. The first link of the new run brings the routes all the same, whether the
+/// clock of the node went on, was set back or is far ahead, and what was lost on the dead
+/// link is asked again at once.
+#[test]
+fn a_node_that_lost_its_power_has_its_routes_soon_after_it_is_back() -> TestResult {
+    for clock_ms in [None, Some(1), Some(1 << 50)] {
+        for (seeds, fast_contacts) in [(1, false), (1, true), (2, false)] {
+            let back = back_after_a_blip(60, seeds, clock_ms, fast_contacts)?;
+            let median = back.linked_ms.get(30).copied();
+            let longest = back.linked_ms.last().copied();
+            let answered = back.answered_ms.last().copied();
+            let case = format!("{seeds} seeds, {clock_ms:?}, {fast_contacts}: {back:?}");
+            assert!(median < Some(200), "{case}");
+            assert!(longest < Some(1_200), "{case}");
+            assert!(answered < Some(2_500), "{case}");
+        }
+    }
     Ok(())
 }

@@ -372,6 +372,7 @@ fn a_copy_sent_through_a_peer_that_stopped_being_adjacent_is_sent_again_at_once(
     h.advance(200);
     let unheard = Frame::Hello(Hello {
         heard: false,
+        run: None,
         release: None,
     });
     h.node.receive(h.now, first, &unheard.encode());

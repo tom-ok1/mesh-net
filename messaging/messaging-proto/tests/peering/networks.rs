@@ -7,15 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
     dialed_at, dials, drain, elsewhere, id, key, link, on, other_network, peering_side,
-    peering_side_with, run, seeds_ascending, two_seeds_low_first,
+    peering_side_with, run, seeds_ascending, trusted, two_seeds_low_first,
 };
 use messaging_identity::public_key;
 use messaging_proto::{
-    CandidateSource, CandidateState, Dial, DialTarget, LinkKind, NetworkName, PeeringConfig,
-    Refused, Run, StaticId, Time, Topology,
+    CandidateSource, CandidateState, Config, Dial, DialTarget, LinkKind, NetworkName,
+    PeeringConfig, Refused, Run, StaticId, Time, Topology,
 };
 use messaging_wire::{
-    AddrList, Announce, Cost, NeighborList, NetworkStatement, NetworkTable, NodeId,
+    AddrList, Announce, Cost, Frame, NeighborList, NetworkStatement, NetworkTable, NodeId, Pattern,
 };
 
 const DEFAULT: NetworkName = NetworkName::DEFAULT;
@@ -29,7 +29,7 @@ fn at(ms: u64) -> Time {
 }
 
 /// A table of `networks`, each with the addresses and neighbours beside it.
-fn table(networks: &[(NetworkName, &[&str], &[u8])]) -> TestResult<NetworkTable> {
+pub(crate) fn table(networks: &[(NetworkName, &[&str], &[u8])]) -> TestResult<NetworkTable> {
     let networks = networks.iter().map(|(name, addrs, neighbors)| {
         let network = NetworkStatement {
             cost: Cost::DEFAULT,
@@ -601,9 +601,9 @@ fn an_older_statement_played_again_does_not_replace_the_addresses_remembered() -
     Ok(())
 }
 
-/// The numbers of a node start over in each run, so what a new run states counts with a
-/// lower number than the last one had. Nothing tells it from an old run played again, so
-/// the address of the last run stays dialed too; within a run the older address goes.
+/// The clock of a node was set back, so what its new run states has a lower number than the
+/// last one had. Nothing tells it from an old run played again, so the address of the last
+/// run stays dialed too; within a run the older address goes.
 #[test]
 fn a_node_that_started_again_is_dialed_where_it_says_now() -> TestResult {
     let both_runs = set(&["first run", "moved", "new"]);
@@ -677,6 +677,86 @@ fn a_run_with_a_clock_set_back_stays_dialed_through_two_runs_played_again() -> T
         d.wait(1_000)?;
     }
     assert_eq!(d.dials()?, set(&["d", "e", "f", "new"]));
+    Ok(())
+}
+
+/// That run has the lowest number of all, so the third run heard after it takes its place.
+/// Until its node starts again with a clock that is right, or states something here, it is
+/// dialed no more.
+#[test]
+fn a_run_with_a_clock_set_back_is_forgotten_when_three_others_were_heard() -> TestResult {
+    let mut d = Listener::new()?;
+    d.hears((1, 100, "old"), 1)?;
+    d.hears((9, 1, "new"), 1)?;
+    for said in [(2, 20, "a"), (3, 30, "b")] {
+        d.hears(said, 1)?;
+    }
+    assert_eq!(d.dials()?, set(&["a", "b", "new", "old"]));
+    d.hears((4, 40, "c"), 1)?;
+    assert_eq!(d.dials()?, set(&["a", "b", "c", "old"]));
+    Ok(())
+}
+
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+
+/// The last statement of run `run` of node 3, which started when its clock showed the hour
+/// `run`, was at `addr` on the other network and stated something new each second for half
+/// an hour.
+fn last_said_in_run(run: u64, addr: &str) -> TestResult<Frame> {
+    let mut d = PeeringSide::with(
+        Config::default(),
+        key(3)?,
+        trusted(&[2, 3])?,
+        CONFIG,
+        1,
+        1,
+        at(0),
+    )?;
+    d.core.restart(at(0), run * HOUR_MS, Run::from_raw(run));
+    d.routed_up(at(0), ATTACHMENT2, other_network(), addrs(addr)?);
+    for second in 1..=1_800 {
+        let now = at(second * 1_000);
+        let pattern: Pattern = "a".parse()?;
+        if second % 2 == 0 {
+            d.core.subscribe(now, pattern)?;
+        } else {
+            d.core.unsubscribe(now, &pattern);
+        }
+        d.handle_timeout(now);
+    }
+    assert!(d.link_up(at(1_801_000), link(1), id(2), None, LinkKind::Accepted));
+    d.link_adjacent(at(1_801_000), link(1));
+    let mut said = d.says(at(1_801_000), link(1))?.into_iter();
+    let statement = said.rfind(|frame| matches!(frame, Frame::Lsa(_)));
+    Ok(statement.ok_or("it stated nothing")?)
+}
+
+/// A node is off for longer than its statements live, and its clock is right each time it
+/// starts. Its last run has the highest number, so its address is dialed first and stays,
+/// whatever older run is played again.
+#[test]
+fn the_address_after_a_long_outage_is_dialed_first_whatever_run_is_played_again() -> TestResult {
+    let mut d = Listener::new()?;
+    d.side.hears(at(0), link(1), &last_said_in_run(1, "home")?);
+    d.wait(200_000)?;
+    assert!(d.side.core.lsdb().all(|body| body.origin != id(3)));
+    d.side
+        .hears(at(d.now), link(1), &last_said_in_run(6, "new")?);
+    for (run, addr) in (2..).zip(["a", "b", "c", "d"]) {
+        d.wait(200_000)?;
+        let old = last_said_in_run(run, addr)?;
+        d.side.hears(at(d.now), link(1), &old);
+        d.wait(60_000)?;
+        d.dialed.clear();
+        d.wait(60_000)?;
+        let rounds = d.rounds();
+        assert!(rounds.len() > 2, "{rounds:?}");
+        assert!(
+            rounds.iter().all(|(_, first)| *first == "new"),
+            "{rounds:?} after run {run}"
+        );
+    }
+    assert_eq!(d.dials()?, set(&["b", "c", "d", "new"]));
     Ok(())
 }
 
@@ -927,6 +1007,35 @@ fn a_seed_is_held_while_a_path_on_its_own_network_leads_to_the_node_it_reached()
         [seed],
         "held by the way over the default network"
     );
+    Ok(())
+}
+
+/// 3 still states its link to 2, which has lost it and says so. A link that one end states is
+/// none, so nothing leads to the node of the seed any more and it is dialed.
+#[test]
+fn a_seed_is_not_held_by_a_link_that_only_one_end_states() -> TestResult {
+    let mut d = peering_side(1, &[1, 2, 3])?;
+    let seed = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
+    let there = Some(ATTACHMENT);
+    let kind = LinkKind::Dialed(DialTarget::Static(seed));
+    assert!(d.link_up(Time::ZERO, link(2), id(2), there, kind));
+    assert!(d.link_up(Time::ZERO, link(3), id(3), there, LinkKind::Accepted));
+    for raw in [2, 3] {
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    for (origin, peers) in [(2, [1, 3]), (3, [1, 2])] {
+        let networks = table(&[(DEFAULT, &[], &peers)])?;
+        d.states(at(10), link(3), (origin, 1, u32::MAX), networks)?;
+    }
+    let lost_at = CONFIG.stable_link_ms;
+    d.link_down(at(lost_at), link(2));
+    let held = run(&mut d, at(lost_at), at(3 * lost_at), 100);
+    assert_eq!(static_dials(&held), [], "dialed though 3 leads there");
+
+    let networks = table(&[(DEFAULT, &[], &[])])?;
+    d.states(at(3 * lost_at), link(3), (2, 2, u32::MAX), networks)?;
+    assert_eq!(static_dials(&drain(&mut d)), [seed]);
     Ok(())
 }
 

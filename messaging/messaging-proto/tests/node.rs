@@ -83,6 +83,7 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
 
     let not_heard = Frame::Hello(Hello {
         heard: false,
+        run: None,
         release: None,
     });
     h.node
@@ -91,6 +92,7 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
 
     let heard = Frame::Hello(Hello {
         heard: true,
+        run: None,
         release: None,
     });
     h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
@@ -107,15 +109,17 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     let peer = h.id(1);
     h.node.link_up(h.now, link, peer);
     let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(first, [7, 1, 0]);
+    let run = RUN.to_be_bytes();
+    assert_eq!(first, [&[7, 1, 4][..], &run].concat());
 
     let hello = Frame::Hello(Hello {
         heard: false,
+        run: None,
         release: None,
     });
     h.node.receive(h.now, link, &hello.encode());
     let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(second, [7, 1, 1]);
+    assert_eq!(second, [&[7, 1, 5][..], &run].concat());
 }
 
 #[test]
@@ -223,6 +227,30 @@ fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() ->
         .map(|b| b.networks.neighbors().len())
         .ok_or("no own LSA")?;
     assert_eq!(neighbors, 3);
+    Ok(())
+}
+
+/// What a node said before it had a neighbour reached nobody, so it holds nothing down: the
+/// first neighbour is stated as it comes, and the next a hold-down after that.
+#[test]
+fn a_node_that_just_started_states_its_first_neighbour_at_once() -> TestResult {
+    let mut h = harness(3)?;
+    let holddown = Config::default().lsa_holddown_ms;
+    let stated = |h: &Harness| {
+        let me = h.node.node_id();
+        let own = h.node.lsdb().find(|body| body.origin == me);
+        own.map(|body| body.networks.neighbors().len())
+    };
+    h.now = Time::from_millis(5);
+    h.adjacent(1, 1);
+    assert_eq!(stated(&h), Some(1));
+    h.now = Time::from_millis(10);
+    h.adjacent(2, 2);
+    assert_eq!(stated(&h), Some(1));
+    assert!(h.node.poll_timeout() <= Time::from_millis(5 + holddown));
+    h.now = Time::from_millis(5 + holddown);
+    h.node.handle_timeout(h.now);
+    assert_eq!(stated(&h), Some(2));
     Ok(())
 }
 

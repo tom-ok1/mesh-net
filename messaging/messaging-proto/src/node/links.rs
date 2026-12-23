@@ -4,10 +4,10 @@ use std::time::Duration;
 use messaging_wire::{LsaBody, NodeId, Offer, Round};
 use model::{AttachmentId, Cost, LinkInfo, LinkOrigin, NetworkName};
 
-use super::LinkId;
 use super::lane::LaneIndex;
 use super::queue::Queue;
 use super::release::Release;
+use super::{LinkId, Run};
 use crate::peering::{DialTarget, LinkKind, PeerOn};
 use crate::spf::edge_cost;
 use crate::time::Time;
@@ -24,6 +24,7 @@ pub(crate) struct Link {
     pub(crate) network: NetworkName,
     cost: Cost,
     hello: Option<Hello>,
+    run: Option<u64>,
     was_heard: bool,
     release: Release,
     listing: Listing,
@@ -68,6 +69,7 @@ impl Link {
             network,
             cost: Cost::DEFAULT,
             hello: None,
+            run: None,
             was_heard: false,
             release: Release::new(me, peer),
             listing: Listing::NotYet,
@@ -228,10 +230,16 @@ impl Hello {
         }
     }
 
-    pub(super) fn take_owed(&mut self, offer: Option<Offer>) -> Option<messaging_wire::Hello> {
+    pub(super) fn take_owed(
+        &mut self,
+        run: Run,
+        offer: Option<Offer>,
+    ) -> Option<messaging_wire::Hello> {
         let heard = self.state != HelloState::Unheard;
+        let is_heard = self.state == HelloState::TwoWay;
         std::mem::take(&mut self.owed).then_some(messaging_wire::Hello {
             heard,
+            run: (!is_heard).then_some(run.as_raw()),
             release: offer.filter(|_| heard),
         })
     }
@@ -416,6 +424,7 @@ impl Links {
             };
             hello.window.observe();
             link.was_heard = true;
+            link.run = said.run.or(link.run);
             if hello.state == HelloState::Unheard {
                 hello.owed = true;
             }
@@ -427,6 +436,22 @@ impl Links {
                 link.lose_two_way(HelloState::OneWay);
             }
         })
+    }
+
+    pub(super) fn left_by_an_earlier_run(&self, id: LinkId) -> Vec<LinkId> {
+        let new = self.by_id.get(&id);
+        let Some((new, run)) = new
+            .filter(|link| link.is_two_way() && link.adjacent_at.is_none())
+            .and_then(|link| Some((link, link.run?)))
+        else {
+            return Vec::new();
+        };
+        self.by_id
+            .range(..id)
+            .filter(|(_, old)| old.peer == new.peer && old.hello.is_some())
+            .filter(|(_, old)| old.run.is_some_and(|old| old != run))
+            .map(|(old, _)| *old)
+            .collect()
     }
 
     pub(super) fn adjacent_since(&mut self, now: Time, id: LinkId) {
@@ -748,8 +773,10 @@ mod tests {
 
     use super::{
         Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Offer, PeerOn,
-        Peers, Quality, Time,
+        Peers, Quality, Run, Time,
     };
+
+    const RUN: Run = Run::from_raw(1);
 
     #[test]
     fn paired_arrivals_across_tick_boundaries_do_not_look_like_loss() {
@@ -785,6 +812,7 @@ mod tests {
     fn says(heard: bool, release: bool) -> Hello {
         Hello {
             heard,
+            run: None,
             release: release.then_some(Offer::from_raw(1)),
         }
     }
@@ -879,7 +907,7 @@ mod tests {
         assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
         let owed = |links: &mut Links| {
             let sender = links.sending(id)?;
-            sender.hello.take_owed(sender.release.offer())
+            sender.hello.take_owed(RUN, sender.release.offer())
         };
         assert_eq!(owed(&mut links), Some(says(true, false)));
         assert_eq!(owed(&mut links), None);

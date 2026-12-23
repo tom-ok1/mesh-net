@@ -236,6 +236,64 @@ fn s2_when_a_network_falls_silent_the_other_carries_on_without_a_dial() -> TestR
 
 const GATEWAYS: (usize, usize) = (4, 5);
 
+/// Twelve nodes at rest on both networks. The last loses its power and is back 300 ms later,
+/// with a clock that went on or was set back. How long until it has a route to each other
+/// node and each other one to it, over links that carry; what is sent then arrives.
+fn back_after_a_power_cut(seed: u64, clock_is_right: bool) -> TestResult<u64> {
+    let (mut sim, _) = twelve_on_both(seed, false)?;
+    let gone = 11;
+    sim.lose_power(gone);
+    sim.run_for(300)?;
+    if clock_is_right {
+        sim.revive(gone)?;
+    } else {
+        sim.revive_with_clock(gone, 1)?;
+    }
+    for medium in 0..2 {
+        sim.attach(gone, medium);
+    }
+    let from = sim.now();
+    let ways: Vec<(usize, usize)> = (0..gone).flat_map(|i| [(i, gone), (gone, i)]).collect();
+    let is_routed = |sim: &Sim| {
+        let up = sim.up_links();
+        ways.iter().all(|(src, dst)| {
+            let hop = sim.id(*dst).and_then(|dst| sim.next_hop(*src, &dst));
+            up.iter().any(|(link, _, _)| Some(*link) == hop)
+        })
+    };
+    while !is_routed(&sim) && sim.now() < from.plus_millis(60_000) {
+        sim.run_for(20)?;
+    }
+    let took = sim.now().millis_since(from);
+    let said = |src: usize, dst: usize| format!("{src} to {dst}").into_bytes();
+    for (src, dst) in &ways {
+        sim.notify(*src, *dst, None, &said(*src, *dst))?;
+    }
+    sim.run_for(2_000)?;
+    for (src, dst) in ways {
+        let times = heard(&sim, dst, &said(src, dst)).len();
+        assert_eq!(times, 1, "seed {seed}: {src} to {dst}");
+    }
+    Ok(took)
+}
+
+/// The neighbours still hold the links of the run that died, those on the cheaper network
+/// among them, for up to 4 s. One link of the new run on either network ends that.
+#[test]
+fn a_node_that_lost_its_power_has_its_routes_soon_after_it_is_back() -> TestResult {
+    for clock_is_right in [true, false] {
+        let mut took = Vec::new();
+        for seed in 0..20 {
+            took.push(back_after_a_power_cut(seed, clock_is_right)?);
+        }
+        took.sort_unstable();
+        report!("clock right {clock_is_right}: routed after {took:?} ms");
+        assert!(took.get(10) < Some(&600), "{took:?}");
+        assert!(took.last() < Some(&1_500), "{took:?}");
+    }
+    Ok(())
+}
+
 /// Four nodes on the radio, two on both networks, four on the cellular one.
 fn two_sides_and_two_gateways(seed: u64, topology: Topology) -> TestResult<(Sim, [Network; 2])> {
     let networks = [

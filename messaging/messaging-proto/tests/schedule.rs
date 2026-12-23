@@ -7,7 +7,7 @@ pub mod common;
 pub mod node_side;
 
 use common::{
-    HELLO_MS, Harness, LIFETIME_MS, Output, PEER_RUN, TestResult, config, diagnostics, link,
+    HELLO_MS, Harness, LIFETIME_MS, Output, PEER_RUN, RUN, TestResult, config, diagnostics, link,
     network, pattern, payload, second, topic,
 };
 use messaging_identity::NodeKey;
@@ -166,6 +166,7 @@ fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
         frames,
         [Frame::Hello(Hello {
             heard: true,
+            run: Some(RUN),
             release: None
         })]
     );
@@ -1196,6 +1197,7 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
@@ -1241,6 +1243,7 @@ fn a_link_on_a_cheaper_network_takes_what_waits_for_the_peer_once_it_is_two_way(
         h.take_all(1)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
@@ -1281,6 +1284,7 @@ fn a_link_on_a_cheaper_network_takes_over_while_the_one_it_replaces_is_still_sen
         h.take_all(1)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
@@ -1307,6 +1311,7 @@ fn a_link_that_costs_the_same_and_becomes_two_way_leaves_the_selection_where_it_
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
@@ -1337,6 +1342,7 @@ fn when_the_selected_link_ends_the_cheapest_two_way_link_left_takes_over() -> Te
         h.take_all(1)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
@@ -1344,6 +1350,7 @@ fn when_the_selected_link_ends_the_cheapest_two_way_link_left_takes_over() -> Te
         h.take_all(7)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
@@ -1734,6 +1741,7 @@ fn the_lsdb_goes_to_a_peer_once_when_it_becomes_adjacent_not_for_each_link() -> 
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
+            run: None,
             release: None
         })]
     );
