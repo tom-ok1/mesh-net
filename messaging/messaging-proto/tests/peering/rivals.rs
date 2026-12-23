@@ -1,13 +1,14 @@
-//! Two links between a pair on one network, one dialed from each side. One gives way. When
-//! it carried already it goes on until the other does, and closes empty.
+//! Two links between a pair with the same ends, one dialed from each side: rivals. The first
+//! Hello on the second says so, and one gives way. When it carried already it goes on until
+//! the other does, and closes empty.
 
 use crate::{
-    ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, drain, id, key, link,
-    networks::table, on, other_network, peering_side, run, trusted, two_seeds_low_first,
+    ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, at_seed,
+    attachments::table, drain, id, key, link, on, peering_side, run, trusted, two_seeds_low_first,
 };
-use messaging_proto::{AttachmentId, Config, Dial, DialTarget, LinkKind, NetworkName, Time};
-use messaging_testkit::on_default;
-use messaging_wire::{AddrList, Frame, Hello, Offer, Round};
+use messaging_proto::{AttachmentId, Config, Dial, DialTarget, LinkKind, Time};
+use messaging_testkit::linked_on;
+use messaging_wire::{AddrList, Frame, Hello, Offer, Origin, Round};
 
 const OLD: u64 = 1;
 const NEW: u64 = 2;
@@ -20,7 +21,9 @@ fn at(ms: u64) -> Time {
 fn hello(release: Option<Offer>) -> Frame {
     Frame::Hello(Hello {
         heard: true,
-        run: None,
+        sent: 0,
+        echo: None,
+        origin: None,
         release,
     })
 }
@@ -42,7 +45,7 @@ fn drained(frames: &[Frame]) -> Option<Round> {
 }
 
 /// Node `me` with a link to `peer` that carries, dialed by the higher of the two, and the
-/// link the lower dialed, which has just come up. The old one is the one that gives way.
+/// link the lower dialed, on which the first Hello has just come. The old one is the one that gives way.
 fn with_two_links(me: u8, peer: u8) -> TestResult<PeeringSide> {
     let mut d = peering_side(me, &[1, 2])?;
     let dialed = LinkKind::Dialed(DialTarget::Peer(on(id(peer))));
@@ -51,11 +54,16 @@ fn with_two_links(me: u8, peer: u8) -> TestResult<PeeringSide> {
     } else {
         (dialed, LinkKind::Accepted)
     };
-    let there = Some(ATTACHMENT);
-    assert!(d.link_up(at(0), link(OLD), id(peer), there, old));
+    assert!(d.link_up(at(0), link(OLD), id(peer), ATTACHMENT, old));
     d.link_adjacent(at(0), link(OLD));
-    d.states(at(0), link(OLD), (peer, 1, u32::MAX), on_default([id(me)])?)?;
-    assert!(d.link_up(at(10), link(NEW), id(peer), there, new));
+    d.states(
+        at(0),
+        link(OLD),
+        (peer, 1, u32::MAX),
+        linked_on(ATTACHMENT, [id(me)])?,
+    )?;
+    assert!(d.link_up(at(10), link(NEW), id(peer), ATTACHMENT, new));
+    d.link_met(at(10), link(NEW));
     assert_eq!(drain(&mut d), [], "a link that carries was closed");
     assert_eq!(d.sends_on(id(peer)), Some(link(OLD)));
     Ok(d)
@@ -148,15 +156,26 @@ fn the_old_link_carries_on_when_the_new_one_ends_first() -> TestResult {
     d.link_down(at(30), link(NEW));
     assert_eq!(drain(&mut d), []);
     let withdrawn = d.says(at(30), link(OLD))?;
-    assert!(withdrawn.contains(&hello(None)), "{withdrawn:?}");
+    let keeps = |frame: &Frame| {
+        matches!(
+            frame,
+            Frame::Hello(Hello {
+                heard: true,
+                release: None,
+                ..
+            })
+        )
+    };
+    assert!(withdrawn.iter().any(keeps), "{withdrawn:?}");
     d.hears(at(40), link(OLD), &hello(Some(THEIRS)));
     assert_eq!(drained(&d.says(at(40), link(OLD))?), None);
     assert_eq!(d.sends_on(id(high)), Some(link(OLD)));
     Ok(())
 }
 
-/// Two links to a neighbour on a network are the most. The first may have messages on it
-/// and the second may too, so a third is the one to go: it has carried nothing.
+/// Two links with the same ends are the most at the lower id. The first may have messages on it
+/// and the second may too, so a third is the one to go at its first Hello: it has carried
+/// nothing.
 #[test]
 fn a_third_link_is_closed_and_the_two_before_it_go_on() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -172,13 +191,56 @@ fn a_third_link_is_closed_and_the_two_before_it_go_on() -> TestResult {
             } else {
                 LinkKind::Accepted
             };
-            assert!(d.link_up(at(30), link(3), id(high), Some(ATTACHMENT), kind));
+            assert!(d.link_up(at(30), link(3), id(high), ATTACHMENT, kind));
+            assert_eq!(drain(&mut d), [], "its other end is not known yet");
+            d.link_met(at(30), link(3));
             let closed = PeeringOutput::Close { link: link(3) };
             assert_eq!(drain(&mut d), [closed]);
             assert_eq!(d.sends_on(id(high)), carries);
             assert_eq!(d.core.links(at(30)).len(), 2);
         }
     }
+    Ok(())
+}
+
+/// The two ends may meet several rivals in another order, so an end that closes one the other
+/// keeps could leave none. Only the lower id closes: the higher keeps what it has until then,
+/// goes on with whichever the lower leaves, and has one after the time of a handover though the
+/// lower never closes any.
+#[test]
+fn the_higher_id_closes_no_rival_and_goes_on_with_the_one_the_lower_left() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let all = [1, 2, 3, 4];
+    let with_four = || -> TestResult<PeeringSide> {
+        let mut d = peering_side(high, &[1, 2])?;
+        for raw in all {
+            let kind = if raw % 2 == 0 {
+                LinkKind::Dialed(DialTarget::Peer(on(id(low))))
+            } else {
+                LinkKind::Accepted
+            };
+            assert!(d.link_up(at(raw), link(raw), id(low), ATTACHMENT, kind));
+            d.link_met(at(raw), link(raw));
+        }
+        assert_eq!(drain(&mut d), [], "the higher id closed");
+        Ok(d)
+    };
+    for left in all {
+        let mut d = with_four()?;
+        for raw in all.into_iter().filter(|raw| *raw != left) {
+            d.link_down(at(10), link(raw));
+        }
+        d.link_adjacent(at(20), link(left));
+        let to_me = linked_on(ATTACHMENT, [id(high)])?;
+        d.states(at(20), link(left), (low, 1, u32::MAX), to_me)?;
+        assert_eq!(d.sends_on(id(low)), Some(link(left)));
+        assert_eq!(offer(&d.says(at(20), link(left))?), None, "offers {left}");
+        d.handle_timeout(at(300_000));
+        assert_eq!(d.left(at(300_000)), [link(left)]);
+    }
+    let mut d = with_four()?;
+    d.handle_timeout(at(240_010));
+    assert_eq!(d.left(at(240_010)).len(), 1);
     Ok(())
 }
 
@@ -189,13 +251,18 @@ fn a_seed_that_brought_a_third_link_is_not_dialed_while_the_pair_is_linked() -> 
     let (low, high) = two_seeds_low_first();
     let mut d = with_two_links(low, high)?;
     let seed = d.add_static(at(20));
+    let dial_of_seed = Dial::Static {
+        id: seed,
+        attachment: ATTACHMENT,
+    };
     assert_eq!(
         drain(&mut d),
-        [PeeringOutput::Dial(Dial::Static(seed))],
+        [PeeringOutput::Dial(dial_of_seed.clone())],
         "the seed is not known to reach a neighbour yet"
     );
-    let dialed = LinkKind::Dialed(DialTarget::Static(seed));
-    assert!(d.link_up(at(30), link(3), id(high), Some(ATTACHMENT), dialed));
+    let dialed = LinkKind::Dialed(at_seed(seed));
+    assert!(d.link_up(at(30), link(3), id(high), ATTACHMENT, dialed));
+    d.link_met(at(30), link(3));
     assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(3) }]);
     d.link_down(at(40), link(NEW));
     let dialed = run(&mut d, at(50), at(60_000), 50);
@@ -206,7 +273,7 @@ fn a_seed_that_brought_a_third_link_is_not_dialed_while_the_pair_is_linked() -> 
     d.link_down(at(60_010), link(OLD));
     let dials = run(&mut d, at(60_020), at(60_100), 10);
     assert!(
-        dials.contains(&PeeringOutput::Dial(Dial::Static(seed))),
+        dials.contains(&PeeringOutput::Dial(dial_of_seed)),
         "{dials:?}"
     );
     Ok(())
@@ -222,8 +289,8 @@ fn a_link_that_went_silent_is_not_closed_when_another_comes() -> TestResult {
         ..Config::default()
     };
     let mut d = PeeringSide::with(protocol, key(low)?, trusted(&[1, 2])?, CONFIG, 1, 1, at(0))?;
-    let there = Some(ATTACHMENT);
-    assert!(d.link_up(at(0), link(OLD), id(high), there, LinkKind::Accepted));
+    let accepted = LinkKind::Accepted;
+    assert!(d.link_up(at(0), link(OLD), id(high), ATTACHMENT, accepted));
     d.link_adjacent(at(0), link(OLD));
     for ms in (0..=1_000).step_by(50) {
         d.handle_timeout(at(ms));
@@ -232,7 +299,8 @@ fn a_link_that_went_silent_is_not_closed_when_another_comes() -> TestResult {
     assert_eq!(heard(&d), Some(false), "not silent");
     drain(&mut d);
     let dialed = LinkKind::Dialed(DialTarget::Peer(on(id(high))));
-    assert!(d.link_up(at(1_000), link(NEW), id(high), there, dialed));
+    assert!(d.link_up(at(1_000), link(NEW), id(high), ATTACHMENT, dialed));
+    d.link_met(at(1_000), link(NEW));
     assert_eq!(drain(&mut d), [], "a link that carried was closed");
     Ok(())
 }
@@ -266,7 +334,9 @@ fn a_peer_that_never_finishes_a_handover_has_one_link_after_240_s() -> TestResul
             let theirs = (stalls != Stalls::Offer).then_some(THEIRS);
             let on_new = Frame::Hello(Hello {
                 heard: stalls != Stalls::NewIsOneWay,
-                run: None,
+                sent: 0,
+                echo: None,
+                origin: None,
                 release: None,
             });
             d.hears(at(20), link(NEW), &on_new);
@@ -338,20 +408,25 @@ fn both_links_close_with_the_attachment_they_are_on() -> TestResult {
     let closed = [OLD, NEW].map(|raw| PeeringOutput::Close { link: link(raw) });
     assert_eq!(drain(&mut d), closed);
     let on_it = d.core.links(at(20)).into_iter();
-    assert_eq!(
-        on_it.filter(|l| l.network == NetworkName::DEFAULT).count(),
-        0
-    );
+    assert_eq!(on_it.filter(|l| l.attachment == ATTACHMENT).count(), 0);
     Ok(())
 }
 
-/// What the peer says first on a link of its run `run`, or once it hears this node.
-fn greets(heard: bool, run: u64) -> Frame {
+/// What the peer says first on `raw`, a link of its run `run`, or once it hears this node.
+fn greets(d: &PeeringSide, raw: u64, heard: bool, run: u64) -> Frame {
     Frame::Hello(Hello {
         heard,
-        run: Some(run),
+        sent: 0,
+        echo: None,
+        origin: d.far_end(link(raw), run),
         release: None,
     })
+}
+
+/// The peer says it on link `raw`.
+fn greeted(d: &mut PeeringSide, now: Time, raw: u64, heard: bool, run: u64) {
+    let greeting = greets(d, raw, heard, run);
+    d.hears(now, link(raw), &greeting);
 }
 
 fn link_states(frames: &[Frame]) -> usize {
@@ -367,29 +442,26 @@ fn with_a_link_of_run_1(
     is_on: AttachmentId,
 ) -> TestResult<PeeringSide> {
     let mut d = peering_side(me, &[1, 2])?;
-    d.attachment_up_on(at(0), ATTACHMENT2, other_network(), AddrList::default());
+    d.attachment_up(at(0), ATTACHMENT2, AddrList::default());
     let accepted = LinkKind::Accepted;
-    assert!(d.link_up(at(0), link(OLD), id(peer), Some(was_on), accepted));
-    d.hears(at(0), link(OLD), &greets(true, 1));
+    assert!(d.link_up(at(0), link(OLD), id(peer), was_on, accepted));
+    greeted(&mut d, at(0), OLD, true, 1);
     let to_me: &[u8] = &[me];
-    let networks = table(&[
-        (NetworkName::DEFAULT, &[], to_me),
-        (other_network(), &[], to_me),
-    ])?;
-    d.states(at(0), link(OLD), (peer, 5, u32::MAX), networks)?;
+    let both = table(&[(ATTACHMENT, &[], to_me), (ATTACHMENT2, &[], to_me)])?;
+    d.states(at(0), link(OLD), (peer, 5, u32::MAX), both)?;
     d.says(at(0), link(OLD))?;
     let kind = if me < peer && was_on == is_on {
         LinkKind::Dialed(DialTarget::Peer(on(id(peer))))
     } else {
         accepted
     };
-    assert!(d.link_up(at(10), link(NEW), id(peer), Some(is_on), kind));
+    assert!(d.link_up(at(10), link(NEW), id(peer), is_on, kind));
     drain(&mut d);
     Ok(d)
 }
 
 /// The first link of a new run shows that the one before it leads nowhere, on whichever
-/// network that is. It closes as soon as the new one carries, and what this node knows goes
+/// attachment that is. It closes as soon as the new one carries, and what this node knows goes
 /// to the peer, which knows nothing.
 #[test]
 fn a_link_of_an_earlier_run_closes_when_one_of_a_new_run_carries() -> TestResult {
@@ -401,10 +473,10 @@ fn a_link_of_an_earlier_run_closes_when_one_of_a_new_run_carries() -> TestResult
             (ATTACHMENT2, ATTACHMENT),
         ] {
             let mut d = with_a_link_of_run_1(pair, was_on, is_on)?;
-            d.hears(at(20), link(NEW), &greets(false, 2));
+            greeted(&mut d, at(20), NEW, false, 2);
             assert_eq!(drain(&mut d), [], "before the new link carries");
             assert_eq!(d.sends_on(id(pair.1)), Some(link(OLD)));
-            d.hears(at(30), link(NEW), &greets(true, 2));
+            greeted(&mut d, at(30), NEW, true, 2);
             assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(OLD) }]);
             assert_eq!(d.sends_on(id(pair.1)), Some(link(NEW)));
             assert_eq!(link_states(&d.says(at(30), link(NEW))?), 2);
@@ -419,8 +491,8 @@ fn a_link_of_the_same_run_closes_no_other() -> TestResult {
     let (low, high) = two_seeds_low_first();
     for is_on in [ATTACHMENT, ATTACHMENT2] {
         let mut d = with_a_link_of_run_1((low, high), ATTACHMENT, is_on)?;
-        d.hears(at(20), link(NEW), &greets(false, 1));
-        d.hears(at(30), link(NEW), &greets(true, 1));
+        greeted(&mut d, at(20), NEW, false, 1);
+        greeted(&mut d, at(30), NEW, true, 1);
         assert_eq!(drain(&mut d), []);
         assert_eq!(d.core.links(at(30)).len(), 2);
     }
@@ -436,9 +508,9 @@ fn the_link_state_goes_out_once_however_many_runs_a_link_names() -> TestResult {
     let mut sent = 0;
     for turn in 1..=200 {
         let now = at(20 + turn);
-        d.hears(now, link(NEW), &greets(true, 1 + turn));
+        greeted(&mut d, now, NEW, true, 1 + turn);
         let old = (high, 1 + turn % 4, u32::MAX);
-        d.states_in_run(turn, now, link(NEW), old, on_default([id(low)])?)?;
+        d.states_in_run(turn, now, link(NEW), old, linked_on(ATTACHMENT, [id(low)])?)?;
         sent += link_states(&d.says(now, link(NEW))?);
     }
     assert_eq!(sent, 2, "one statement of each node");
@@ -452,10 +524,10 @@ fn links_that_outlive_a_run_stay_up() -> TestResult {
     let (low, high) = two_seeds_low_first();
     for first in [OLD, NEW] {
         let mut d = with_a_link_of_run_1((low, high), ATTACHMENT, ATTACHMENT2)?;
-        d.hears(at(20), link(NEW), &greets(true, 1));
+        greeted(&mut d, at(20), NEW, true, 1);
         for (ms, raw) in [(1_000, first), (1_300, OLD + NEW - first)] {
-            d.hears(at(ms), link(raw), &greets(false, 2));
-            d.hears(at(ms + 10), link(raw), &greets(true, 2));
+            greeted(&mut d, at(ms), raw, false, 2);
+            greeted(&mut d, at(ms + 10), raw, true, 2);
         }
         assert_eq!(drain(&mut d), [], "{first} said it first");
         assert_eq!(d.core.links(at(1_400)).len(), 2);
@@ -463,22 +535,27 @@ fn links_that_outlive_a_run_stay_up() -> TestResult {
     Ok(())
 }
 
-/// The run is in each Hello until the peer hears this node, and in none after.
+/// Where the link ends, by the run and the attachment, is in each Hello until the peer hears
+/// this node, and in none after.
 #[test]
 fn a_node_names_its_run_until_it_is_heard() -> TestResult {
     let protocol = Config::default();
     let mut d = PeeringSide::with(protocol, key(1)?, trusted(&[1, 2])?, CONFIG, 1, 1, at(0))?;
-    assert!(d.link_up(at(0), link(OLD), id(2), None, LinkKind::Accepted));
+    assert!(d.link_up(at(0), link(OLD), id(2), ATTACHMENT, LinkKind::Accepted));
+    let here = Some(Origin {
+        run: 1,
+        attachment: ATTACHMENT,
+    });
     let greeting = |frames: Vec<Frame>| {
         frames.into_iter().find_map(|frame| match frame {
-            Frame::Hello(hello) => Some((hello.heard, hello.run)),
+            Frame::Hello(hello) => Some((hello.heard, hello.origin)),
             _ => None,
         })
     };
-    assert_eq!(greeting(d.says(at(0), link(OLD))?), Some((false, Some(1))));
-    d.hears(at(10), link(OLD), &greets(false, 7));
-    assert_eq!(greeting(d.says(at(10), link(OLD))?), Some((true, Some(1))));
-    d.hears(at(20), link(OLD), &greets(true, 7));
+    assert_eq!(greeting(d.says(at(0), link(OLD))?), Some((false, here)));
+    greeted(&mut d, at(10), OLD, false, 7);
+    assert_eq!(greeting(d.says(at(10), link(OLD))?), Some((true, here)));
+    greeted(&mut d, at(20), OLD, true, 7);
     for ms in (1_000..10_000).step_by(1_000) {
         d.hears(at(ms), link(OLD), &hello(None));
         d.handle_timeout(at(ms));
