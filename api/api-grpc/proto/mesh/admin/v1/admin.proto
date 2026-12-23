@@ -283,8 +283,8 @@ message LinkState {
   repeated LinkStateRecord records = 1;
 }
 
-// What one node advertised of itself: the nodes it is adjacent to and the
-// patterns it subscribes to.
+// What one node advertised of itself: the networks it is on, with the nodes it is
+// adjacent to on each, and the patterns it subscribes to.
 message LinkStateRecord {
   // The node that advertised it.
   uint32 origin = 1;
@@ -293,8 +293,8 @@ message LinkStateRecord {
   // The run of `origin` that advertised it: a node starts a new run each time it
   // starts.
   uint64 run = 3;
-  // The nodes `origin` had an up, two-way link to.
-  repeated uint32 neighbors = 4;
+  // The networks `origin` is on, by their names.
+  repeated StatedNetwork networks = 4;
   // The patterns `origin` subscribes to, written as mesh.v1.SubscribeRequest's
   // `pattern` is ("drone/7", "drone/**"); a byte that is not UTF-8 reads as
   // U+FFFD.
@@ -302,6 +302,22 @@ message LinkStateRecord {
   // How long ago this node took the record in, or made it if it is its own, in
   // milliseconds.
   uint64 age_ms = 6;
+}
+
+// What a node states of one network it is on. Routes are computed from it: a link
+// between two nodes costs the larger of the costs the two state for its network,
+// and five times that when either of them marks the other as degraded.
+message StatedNetwork {
+  // Its name, from the [[network]] of the node's configuration file; "default"
+  // when the file names none.
+  string name = 1;
+  // The cost the node gives a link on it, 1 to 1000; the lower is preferred.
+  uint32 cost = 2;
+  // The nodes it had an up, two-way link to on this network.
+  repeated uint32 neighbors = 3;
+  // Those of `neighbors` it marks as degraded, since the link to them loses what
+  // it carries.
+  repeated uint32 degraded = 4;
 }
 
 message ListPeerCandidatesRequest {}

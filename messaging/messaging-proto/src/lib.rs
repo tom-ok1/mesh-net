@@ -20,7 +20,7 @@ pub use message::{
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::{
     AttachmentId, CandidateSource, CandidateState, Cost, Counters, DialFailure, LinkInfo,
-    LinkOrigin, LinkStateRecord, NetworkName, PeerCandidate, RequestError, Route,
+    LinkOrigin, LinkStateRecord, NetworkName, PeerCandidate, RequestError, Route, StatedNetwork,
 };
 pub use node::{CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, Sending};
 pub use peering::{

@@ -6,8 +6,8 @@ use api_grpc::mesh::v1 as pb;
 use coordination_node::{
     CancelError, CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure,
     EntityId, EntityKind, EntityRecord, Error, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
-    MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError,
-    TaskId, TaskKind, TaskState, TaskView, UpdateError,
+    MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, StatedNetwork,
+    SubscribeError, TaskId, TaskKind, TaskState, TaskView, UpdateError,
 };
 use tonic::{Code, Status};
 
@@ -127,13 +127,22 @@ pub(crate) fn link_state_record(record: LinkStateRecord) -> admin::LinkStateReco
         origin: node(record.origin),
         sequence: record.seq,
         run: record.run,
-        neighbors: nodes(record.neighbors),
+        networks: record.networks.into_iter().map(stated_network).collect(),
         subscriptions: record
             .subscriptions
             .iter()
             .map(ToString::to_string)
             .collect(),
         age_ms: ms(record.age),
+    }
+}
+
+fn stated_network(network: StatedNetwork) -> admin::StatedNetwork {
+    admin::StatedNetwork {
+        name: network.name.to_string(),
+        cost: network.cost.as_raw().into(),
+        neighbors: nodes(network.neighbors),
+        degraded: nodes(network.degraded),
     }
 }
 
@@ -367,7 +376,7 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::NetworkName;
+    use coordination_node::{Cost, NetworkName};
 
     use super::*;
 
@@ -610,7 +619,12 @@ mod tests {
             origin: id(2),
             seq: 17,
             run: 1_700_000,
-            neighbors: vec![id(1), id(3)],
+            networks: vec![StatedNetwork {
+                name: NetworkName::new("wan-a").map_err(|e| format!("{e}"))?,
+                cost: Cost::new(50).map_err(|e| format!("{e}"))?,
+                neighbors: vec![id(1), id(3)],
+                degraded: vec![id(3)],
+            }],
             subscriptions: vec![exact, prefix],
             age: Duration::from_millis(4_500),
         };
@@ -620,7 +634,12 @@ mod tests {
                 origin: 2,
                 sequence: 17,
                 run: 1_700_000,
-                neighbors: vec![1, 3],
+                networks: vec![admin::StatedNetwork {
+                    name: "wan-a".to_owned(),
+                    cost: 50,
+                    neighbors: vec![1, 3],
+                    degraded: vec![3],
+                }],
                 subscriptions: vec!["drone/7".into(), "drone/**".into()],
                 age_ms: 4_500,
             }

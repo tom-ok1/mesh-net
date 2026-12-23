@@ -12,7 +12,8 @@ use common::{
 };
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Diagnostic, Event, LIVENESS, NetworkName, ORDERED, PublishDrop, Sending, Time, Timeout,
+    Config, Diagnostic, Event, LIVENESS, NetworkName, ORDERED, PublishDrop, Sending, StatedNetwork,
+    Time, Timeout,
 };
 use messaging_wire::{
     Class, Cost, Data, Frame, Hello, LsaRequest, NeighborList, NetworkStatement, NetworkTable,
@@ -1406,6 +1407,46 @@ fn the_link_to_a_peer_follows_what_the_peer_states_about_each_network() -> TestR
             "stated {cost}, degraded {degraded}"
         );
     }
+    Ok(())
+}
+
+/// The networks of a peer in the link state are those it stated last, a network without a
+/// neighbour among them.
+#[test]
+fn the_link_state_shows_each_network_of_an_origin_as_the_origin_stated_it() -> TestResult {
+    let wan = network(5, 'a');
+    let mut h = Harness::star(3, config(), &[])?;
+    let mut mixed = NeighborList::new([h.me(), h.id(2)])?;
+    mixed.mark_degraded(h.id(2));
+    let on_wan = NetworkStatement {
+        cost: Cost::new(50)?,
+        neighbors: mixed,
+        ..NetworkStatement::default()
+    };
+    let networks = [
+        (NetworkName::DEFAULT, NetworkStatement::default()),
+        (wan, on_wan),
+    ];
+    h.states(2, 1, NetworkTable::new(networks.into())?)?;
+    h.flush();
+    let mut stated = vec![
+        StatedNetwork {
+            name: NetworkName::DEFAULT,
+            cost: Cost::DEFAULT,
+            neighbors: Vec::new(),
+            degraded: Vec::new(),
+        },
+        StatedNetwork {
+            name: wan,
+            cost: Cost::new(50)?,
+            neighbors: vec![h.me(), h.id(2)],
+            degraded: vec![h.id(2)],
+        },
+    ];
+    stated.sort_by_key(|on| on.name);
+    let held = h.node.link_state(h.now);
+    let of_1 = held.iter().find(|record| record.origin == h.id(1));
+    assert_eq!(of_1.ok_or("no record")?.networks, stated);
     Ok(())
 }
 

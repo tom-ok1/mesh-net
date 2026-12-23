@@ -28,7 +28,7 @@ use model::Event as MessagingEvent;
 pub use model::{
     CandidateSource, CandidateState, Cost, Counters as MessagingCounters, DialFailure, LinkInfo,
     LinkOrigin, LinkSample, LinkStateRecord, Messaging, NetworkName, NetworkNameError, NodeId,
-    PeerCandidate, Route, RuntimeError, Status as MessagingStatus,
+    PeerCandidate, Route, RuntimeError, StatedNetwork, Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};

@@ -1150,6 +1150,15 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
         .collect();
     origins.sort_unstable();
     assert_eq!(origins, [1, 2], "{lsdb}");
+    let of_b = entries(&lsdb, "records")
+        .iter()
+        .find(|record| record["origin"] == 2)
+        .ok_or("no record of B")?;
+    assert_eq!(
+        of_b["networks"],
+        json!([{"name": "default", "cost": 10, "neighbors": [1], "degraded": []}]),
+        "{lsdb}"
+    );
 
     let peers = answer(&["peers", "--json", "--admin-socket", b_socket]).await?;
     assert_eq!(

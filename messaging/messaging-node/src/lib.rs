@@ -31,7 +31,7 @@ pub use model::{
     CandidateSource, CandidateState, ChannelId, Cost, Counters, DialFailure, Event, LinkInfo,
     LinkOrigin, LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
     Messaging, NetworkName, NetworkNameError, NextEvent, NodeId, Pattern, PeerCandidate,
-    RequestError, RequestId, ResponseToken, Route, RuntimeError, Status, Topic,
+    RequestError, RequestId, ResponseToken, Route, RuntimeError, StatedNetwork, Status, Topic,
 };
 pub use networks::{ListedNetwork, Networks, NetworksError, Seed};
 

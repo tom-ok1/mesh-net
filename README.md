@@ -93,9 +93,11 @@ node with whether it is adjacent and reachable, and every count of what was
 dropped, timed out or sent again that is not zero; a program reads the same from the
 rpc `GetStatus`. `meshd links`, `routes`, `lsdb` and `peers` print its links, the
 first hop toward each node, the link state it holds and the peers it may link to,
-with what holds each dial back; a link and a peer name their network. These four and `status` take `--json`, and then print
-the answer of their rpc as one JSON value, its fields named as in admin.proto, for a
-program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
+with what holds each dial back; a link and a peer name their network, and the link
+state says of each node on which networks it is, at what cost, and with which
+neighbours, the degraded ones marked. These four and `status` take `--json`, and then
+print the answer of their rpc as one JSON value, its fields named as in admin.proto, for
+a program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
 report.
 
 ### Several networks

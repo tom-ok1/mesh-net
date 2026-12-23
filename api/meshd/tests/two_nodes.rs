@@ -723,11 +723,20 @@ async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves
 {
     with_two_nodes("lsdb", |mesh| async move {
         let (mut a, mut b) = (mesh.a_admin().await?, mesh.b_admin().await?);
-        let neighbours = |records: &[admin::LinkStateRecord], origin| {
-            record(records, origin).map(|r| r.neighbors.clone())
+        let networks = |records: &[admin::LinkStateRecord], origin| {
+            record(records, origin).map(|r| r.networks.clone())
+        };
+        let on_default = |neighbour| {
+            vec![admin::StatedNetwork {
+                name: "default".to_owned(),
+                cost: 10,
+                neighbors: vec![neighbour],
+                degraded: Vec::new(),
+            }]
         };
         let (at_a, at_b) = agreed(&mut a, &mut b, |records| {
-            neighbours(records, 1) == Some(vec![2]) && neighbours(records, 2) == Some(vec![1])
+            networks(records, 1) == Some(on_default(2))
+                && networks(records, 2) == Some(on_default(1))
         })
         .await?;
         assert_eq!(at_a.digest, at_b.digest, "same versions, same digest");
@@ -759,7 +768,7 @@ async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves
             after.sequence > before.sequence,
             "{before:?} then {after:?}"
         );
-        assert_eq!(after.neighbors, [1]);
+        assert_eq!(after.networks, on_default(1));
         Ok(())
     })
     .await
