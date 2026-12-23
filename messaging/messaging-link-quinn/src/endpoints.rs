@@ -11,8 +11,8 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::closing::{self, Closes, Closing, QuicSocket};
 use crate::interfaces::{
-    self, Attachment, Interface, InterfaceAddress, InterfaceRule, Unheld, attach, canonical,
-    shared_bits,
+    self, Attachment, Interface, InterfaceAddress, InterfaceRule, Unheld, attach_keeping,
+    canonical, shared_bits,
 };
 use crate::problems::{About, Problem, said_as_one};
 use crate::{Links, SetupError};
@@ -271,7 +271,9 @@ impl Endpoints {
     pub(crate) fn follow(&self) -> io::Result<(BTreeMap<AttachmentId, Followed>, Vec<Problem>)> {
         let interfaces = self.host.interfaces()?;
         let mut state = self.state();
-        let present = attach(&self.rules, &interfaces, state.listen);
+        let in_use = state.on.iter();
+        let in_use = in_use.map(|(id, opened)| (*id, held(&opened.on).collect()));
+        let present = attach_keeping(&in_use.collect(), &self.rules, &interfaces, state.listen);
         state.interfaces.clear();
         for Interface {
             index, addresses, ..

@@ -149,7 +149,12 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    fn new(interface: Interface, rule: Option<&InterfaceRule>, listen: SocketAddr) -> Option<Self> {
+    fn new(
+        interface: Interface,
+        rule: Option<&InterfaceRule>,
+        listen: SocketAddr,
+        in_use: &[IpAddr],
+    ) -> Option<Self> {
         let held = || {
             let held = interface.addresses.iter().map(|held| held.ip);
             held.filter(|ip| is_listened_on(*ip, interface.index, listen))
@@ -159,13 +164,15 @@ impl Attachment {
                 IpAddr::V6(ip) if ip.is_unicast_link_local() => Some(ip),
                 _ => None,
             })
-            .min();
+            .min_by_key(|ip| (!in_use.contains(&IpAddr::V6(*ip)), *ip));
         let mut routable: Vec<IpAddr> = held()
             .filter(|ip| is_routable(*ip, interface.loopback))
             .collect();
         routable.sort_unstable();
         routable.dedup();
+        routable.sort_by_key(|ip| !in_use.contains(ip));
         routable.truncate(MOST_ROUTABLE);
+        routable.sort_unstable();
         let named = rule.is_some_and(|rule| rule.pattern.names(&interface.name));
         (link_local.is_some() || !routable.is_empty()).then(|| Self {
             announced: named || !interface.loopback,
@@ -227,6 +234,15 @@ pub fn attach(
     interfaces: &[Interface],
     listen: SocketAddr,
 ) -> BTreeMap<AttachmentId, Attachment> {
+    attach_keeping(&BTreeMap::new(), rules, interfaces, listen)
+}
+
+pub(crate) fn attach_keeping(
+    in_use: &BTreeMap<AttachmentId, Vec<IpAddr>>,
+    rules: &[InterfaceRule],
+    interfaces: &[Interface],
+    listen: SocketAddr,
+) -> BTreeMap<AttachmentId, Attachment> {
     let listen = canonical(listen);
     by_index(interfaces.iter().cloned())
         .into_iter()
@@ -237,8 +253,9 @@ pub fn attach(
             if rule.is_some_and(|rule| !rule.used) {
                 return None;
             }
-            let attachment = Attachment::new(interface, rule, listen)?;
-            Some((AttachmentId::from_raw(index), attachment))
+            let id = AttachmentId::from_raw(index);
+            let in_use = in_use.get(&id).map_or(&[][..], Vec::as_slice);
+            Some((id, Attachment::new(interface, rule, listen, in_use)?))
         })
         .collect()
 }

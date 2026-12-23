@@ -816,6 +816,63 @@ async fn an_interface_is_reported_again_when_its_address_changes_and_not_before(
     quiet(&node.attachments).await
 }
 
+/// An interface may hold more addresses than a node states. Those it used stay among the
+/// ones it does as long as the interface holds them, wherever the new ones sort, so the
+/// link at one goes on.
+#[tokio::test]
+async fn addresses_added_to_an_interface_end_no_link_at_one_it_had() -> TestResult {
+    let (host, elsewhere) = (FakeHost::default(), FakeHost::default());
+    host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+    elsewhere.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+    let (a, b) = (
+        on(1, &host, &[WLAN]).await?,
+        on(2, &elsewhere, &[WLAN]).await?,
+    );
+    let (dialed, mut accepted) =
+        linked(&a.transport, &over(WLAN, b.at(WLAN)?), &b.transport).await?;
+    let more: Vec<_> = (1..=8).map(|host| format!("10.0.0.{host}")).collect();
+    let mut held = vec![("127.0.0.1", 32)];
+    for added in &more {
+        held.push((added, 32));
+        elsewhere.hold_all("wlan0", WLAN, &held)?;
+        b.attachments.rescan().await?;
+        let_go(&b.transport).await?;
+        passes(&dialed, &mut accepted)
+            .await
+            .map_err(|error| format!("with {added}: {error}"))?;
+    }
+    while let Ok(event) = timeout(QUIET, b.attachments.recv()).await {
+        let BeaconEvent::AttachmentUp { routable, .. } = event? else {
+            return Err("the interface went".into());
+        };
+        assert!(routable.len() <= 7, "{routable:?}");
+    }
+    elsewhere.hold_all("wlan0", WLAN, held.get(1..).ok_or("none")?)?;
+    b.attachments.rescan().await?;
+    let mut dialed = dialed;
+    assert!(timeout(PATIENCE, dialed.receiver.recv()).await?.is_err());
+    Ok(())
+}
+
+/// The link-local address too: a second one that sorts before it takes nothing over.
+#[tokio::test]
+async fn a_link_local_address_stays_in_use_when_another_is_added() -> TestResult {
+    let host = FakeHost::default();
+    host.hold("eth0", WWAN, "fe80::5", 64)?;
+    let (_transport, attachments) = attached(1, &host, Discovery::None)?;
+    let _up = next(&attachments).await?;
+    host.hold_all("eth0", WWAN, &[("fe80::5", 64), ("fe80::1", 64)])?;
+    attachments.rescan().await?;
+    quiet(&attachments).await?;
+    host.hold("eth0", WWAN, "fe80::1", 64)?;
+    attachments.rescan().await?;
+    assert!(matches!(
+        next(&attachments).await?,
+        BeaconEvent::AttachmentUp { .. }
+    ));
+    Ok(())
+}
+
 /// The system may give the number of an interface that went to the next one: its links are
 /// of the one that went, so they end with it.
 #[tokio::test]
