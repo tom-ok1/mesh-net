@@ -6,7 +6,7 @@ use messaging_wire::{Class, Frame, NodeId};
 
 use super::network::Static;
 use super::{
-    DataArrival, DataClass, DataFault, Datagram, LinkId, LinkKind, NetworkName, Sim, Time,
+    DataArrival, DataClass, DataFault, Datagram, LinkId, LinkKind, MediumKind, Port, Sim, Time,
     Violation, pair,
 };
 
@@ -21,9 +21,8 @@ enum Origin {
 
 #[derive(Debug, Clone)]
 pub(super) struct SimLink {
-    pub(super) a: usize,
-    pub(super) b: usize,
-    pub(super) medium: usize,
+    pub(super) a: Port,
+    pub(super) b: Port,
     pub(super) opening: bool,
     pub(super) epoch: u64,
     pub(super) silent: bool,
@@ -52,8 +51,24 @@ impl SimLink {
         }
     }
 
+    pub(super) fn ends(&self) -> [Port; 2] {
+        [self.a, self.b]
+    }
+
+    pub(super) fn medium(&self) -> usize {
+        self.a.medium
+    }
+
+    pub(super) fn has_end(&self, port: Port) -> bool {
+        self.ends().contains(&port)
+    }
+
+    pub(super) fn port_at(&self, end: usize) -> Option<Port> {
+        self.ends().into_iter().find(|port| port.node == end)
+    }
+
     fn side(&self, end: usize) -> Option<usize> {
-        [self.a, self.b].iter().position(|node| *node == end)
+        self.ends().iter().position(|port| port.node == end)
     }
 
     pub(super) fn local_at(&self, end: usize) -> Option<LinkId> {
@@ -67,9 +82,13 @@ impl SimLink {
     }
 
     pub(super) fn other(&self, from: usize) -> Option<usize> {
-        if from == self.a {
+        self.port_facing(from).map(|port| port.node)
+    }
+
+    pub(super) fn port_facing(&self, from: usize) -> Option<Port> {
+        if from == self.a.node {
             Some(self.b)
-        } else if from == self.b {
+        } else if from == self.b.node {
             Some(self.a)
         } else {
             None
@@ -80,6 +99,7 @@ impl SimLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Uplink {
     Wire { link: WireId, from: usize },
+    Path { from: Port, to: Port },
     Shared { medium: usize, from: usize },
 }
 
@@ -87,16 +107,16 @@ impl Uplink {
     pub(super) fn from(self) -> usize {
         match self {
             Self::Wire { from, .. } | Self::Shared { from, .. } => from,
+            Self::Path { from, .. } => from.node,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct InFlight {
-    pub(super) from: usize,
-    pub(super) to: usize,
+    pub(super) from: Port,
+    pub(super) to: Port,
     pub(super) link: WireId,
-    pub(super) medium: usize,
     pub(super) bytes: Vec<u8>,
     pub(super) application: bool,
 }
@@ -151,8 +171,15 @@ impl Sender {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum Control {
+    Hello,
+    LinkState,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Cargo {
-    Control,
+    Control(Control),
     Publish(NodeId, u64),
     Data { originated: bool },
 }
@@ -164,45 +191,43 @@ pub struct Crossing {
     pub from: usize,
     pub to: usize,
     pub medium: usize,
-    pub network: NetworkName,
     pub payload: Vec<u8>,
 }
 
 impl Sim {
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
-        let used: BTreeSet<NetworkName> = self
+        let used: BTreeSet<usize> = self
             .links
             .values()
-            .filter(|l| l.is_by_hand() && pair(l.a, l.b) == pair(a, b))
-            .filter_map(|l| self.network_of(l.medium))
+            .filter(|l| l.is_by_hand() && pair(l.a.node, l.b.node) == pair(a, b))
+            .map(SimLink::medium)
             .collect();
-        let unused = (1..=used.len())
-            .filter_map(|k| NetworkName::new(&format!("cable-{k}")).ok())
-            .find(|name| !used.contains(name))
-            .filter(|_| used.contains(&NetworkName::DEFAULT));
-        self.connect_on(a, b, unused.unwrap_or(NetworkName::DEFAULT))
+        let mut cables = (0..self.media.len()).filter(|medium| {
+            let kind = self.media.get(*medium).map(|m| m.kind);
+            kind == Some(MediumKind::Cable) && !used.contains(medium)
+        });
+        let unused = cables.next();
+        let cable = unused.unwrap_or_else(|| self.add_medium(MediumKind::Cable));
+        self.connect_on(a, b, cable)
     }
 
-    pub fn connect_on(&mut self, a: usize, b: usize, network: NetworkName) -> LinkId {
-        let cable = self.cable(network);
+    pub fn connect_on(&mut self, a: usize, b: usize, cable: usize) -> LinkId {
+        let [a, b] = [a, b].map(|node| Port::new(node, cable));
         for end in [a, b] {
-            self.attach(end, cable);
+            self.attach_port(end);
         }
         self.links_opened += 1;
-        let link = self.new_link(a, b, true, cable);
+        let link = self.new_link(a, b, true);
         for end in [a, b] {
-            let now = self.now;
-            if let Some(id) = self.core_mut(end).map(|core| core.add_static(now, network))
-                && let Some(node) = self.nodes.get_mut(end)
-            {
-                node.statics.insert(id, Static::Wire(link));
+            if self.is_running(end.node) {
+                self.add_static(end.node, Static::Wire(link));
             }
         }
         self.set_up(link);
         link.0
     }
 
-    pub(super) fn new_link(&mut self, a: usize, b: usize, by_hand: bool, medium: usize) -> WireId {
+    pub(super) fn new_link(&mut self, a: Port, b: Port, by_hand: bool) -> WireId {
         let id = WireId(LinkId::from_raw(self.next_link));
         self.next_link += 1;
         let latency_ms = 1 + self.rng.below(10);
@@ -216,7 +241,6 @@ impl Sim {
             SimLink {
                 a,
                 b,
-                medium,
                 opening: false,
                 epoch: 0,
                 silent: false,
@@ -260,7 +284,7 @@ impl Sim {
     }
 
     pub(super) fn passes(&self, l: &SimLink) -> bool {
-        !l.silent && self.carried(l.medium, l.a, l.b)
+        !l.silent && self.carried(l.a, l.b)
     }
 
     pub(super) fn carries(&self, l: &SimLink) -> bool {
@@ -268,26 +292,27 @@ impl Sim {
     }
 
     pub(super) fn set_up(&mut self, link: WireId) {
-        let Some((a, b, medium)) = self.links.get(&link).map(|l| (l.a, l.b, l.medium)) else {
+        let Some([a, b]) = self.links.get(&link).map(SimLink::ends) else {
             return;
         };
-        if ![a, b].into_iter().all(|end| self.is_running(end)) || !self.carried(medium, a, b) {
+        if ![a, b].iter().all(|end| self.is_running(end.node)) || !self.carried(a, b) {
             return;
         }
         self.in_flight.retain(|_, frame| frame.link != link);
         let now = self.now;
-        let network = self.network_of(medium).unwrap_or(NetworkName::DEFAULT);
         let mut met = Vec::new();
         for (end, peer) in [(a, b), (b, a)] {
-            let (Some(index), Some(key)) = (self.static_for(end, link), self.key_of(peer)) else {
+            let id = self.static_for(end.node, link);
+            let (Some(id), Some(key)) = (id, self.key_of(peer.node)) else {
                 continue;
             };
-            let kind = LinkKind::Dialed(DialTarget::Static(index));
+            let attachment = end.attachment();
+            let kind = LinkKind::Dialed(DialTarget::Static { id, attachment });
             if let Some(Ok((local, _))) = self
-                .core_mut(end)
-                .map(|core| core.link_up(now, &key, None, network, kind))
+                .core_mut(end.node)
+                .map(|core| core.link_up(now, &key, attachment, kind))
             {
-                met.push((end, local));
+                met.push((end.node, local));
             }
         }
         if met.len() == 2 {
@@ -303,7 +328,7 @@ impl Sim {
             }
         }
         for end in [a, b] {
-            self.drain(end);
+            self.drain(end.node);
         }
     }
 
@@ -332,16 +357,16 @@ impl Sim {
         };
         l.epoch += 1;
         let epoch = l.epoch;
-        if let Some(ms) = self.lifetimes.get(&pair(l.a, l.b)).copied() {
+        if let Some(ms) = self.lifetimes.get(&pair(l.a.node, l.b.node)).copied() {
             self.after(ms, Datagram::Expire { link, epoch });
         }
     }
 
     pub(super) fn take_down(&mut self, link: WireId) {
-        let Some((a, b)) = self.links.get(&link).map(|l| (l.a, l.b)) else {
+        let Some(ends) = self.links.get(&link).map(SimLink::ends) else {
             return;
         };
-        let ends = [a, b].map(|end| (end, self.leave(link, end)));
+        let ends = ends.map(|end| (end.node, self.leave(link, end.node)));
         let now = self.now;
         for (end, local) in ends {
             if let (Some(core), Some(local)) = (self.core_mut(end), local) {
@@ -359,7 +384,7 @@ impl Sim {
             node.open_wires.remove(&link);
         }
         self.in_flight
-            .retain(|_, frame| frame.link != link || frame.to != end);
+            .retain(|_, frame| frame.link != link || frame.to.node != end);
         if let Some((uplink, rate)) = self.uplink_of(end, link)
             && self.senders.contains_key(&uplink)
         {
@@ -395,7 +420,8 @@ impl Sim {
         let Some(l) = self.links.get(&link) else {
             return;
         };
-        let (Some(local), Some(from)) = (l.local_at(to), l.other(to)) else {
+        let ends = (l.local_at(to), l.port_facing(to), l.port_at(to));
+        let (Some(local), Some(from), Some(at)) = ends else {
             return;
         };
         if !self.passes(l) {
@@ -403,8 +429,8 @@ impl Sim {
         }
         let crossing = self
             .media
-            .get(l.medium)
-            .map_or(0, |m| m.crossing_ms(from, to, l.latency_ms));
+            .get(at.medium)
+            .map_or(0, |m| m.crossing_ms(from, at, l.latency_ms));
         self.after(crossing, Datagram::Closed { to, link, local });
     }
 
@@ -426,31 +452,66 @@ impl Sim {
 
     pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
         let link = WireId(link);
-        let Some([a, b]) = self.links.get(&link).map(|l| [l.a, l.b]) else {
+        if !self.links.contains_key(&link) {
             return;
-        };
-        if let Some(old) = self.rates.get(&link).copied() {
-            let until_us = if bytes_per_second.is_some() {
-                self.now.as_millis().saturating_mul(1_000)
-            } else {
-                u64::MAX
+        }
+        self.change_rates(|sim| {
+            match bytes_per_second {
+                Some(rate) => sim.rates.insert(link, rate),
+                None => sim.rates.remove(&link),
             };
-            for from in [a, b] {
-                let uplink = Uplink::Wire { link, from };
-                if self.senders.contains_key(&uplink) {
-                    self.cross(uplink, old, until_us);
+        });
+    }
+
+    pub fn set_link_latency(&mut self, link: LinkId, latency_ms: u64) {
+        if let Some(l) = self.links.get_mut(&WireId(link)) {
+            l.latency_ms = latency_ms;
+        }
+    }
+
+    pub(super) fn change_rates(&mut self, change: impl FnOnce(&mut Self)) {
+        let now_us = self.now.as_millis().saturating_mul(1_000);
+        let before: Vec<(Uplink, NonZeroU64)> = self
+            .senders
+            .iter()
+            .filter_map(|(uplink, sender)| {
+                let (link, _) = sender.on_air.keys().next()?;
+                self.uplink_of(uplink.from(), *link)
+            })
+            .collect();
+        for (uplink, rate) in &before {
+            self.cross(*uplink, *rate, now_us);
+        }
+        change(self);
+        for (uplink, old_rate) in &before {
+            let from = uplink.from();
+            let on_air = self.senders.get_mut(uplink).map(|sender| {
+                sender.wake = None;
+                std::mem::take(&mut sender.on_air)
+            });
+            let mut unlimited = BTreeMap::new();
+            for (key, frame) in on_air.into_iter().flatten() {
+                match self.uplink_of(from, key.0) {
+                    Some((to, _)) => {
+                        let sender = self.senders.entry(to).or_default();
+                        sender.since_us = now_us;
+                        sender.on_air.insert(key, frame);
+                    }
+                    None => {
+                        unlimited.insert(key, frame);
+                    }
                 }
             }
-        }
-        if let Some(rate) = bytes_per_second {
-            self.rates.insert(link, rate);
-        } else {
-            self.rates.remove(&link);
-            for from in [a, b] {
-                self.senders.remove(&Uplink::Wire { link, from });
+            if !unlimited.is_empty() {
+                let sender = self.senders.entry(*uplink).or_default();
+                sender.since_us = now_us;
+                sender.on_air = unlimited;
+                self.cross(*uplink, *old_rate, u64::MAX);
+                self.senders.remove(uplink);
             }
         }
-        for end in [a, b] {
+        let ends: BTreeSet<usize> = before.iter().map(|(uplink, _)| uplink.from()).collect();
+        for end in ends {
             self.drain(end);
         }
     }
@@ -459,8 +520,14 @@ impl Sim {
         if let Some(rate) = self.rates.get(&link) {
             return Some((Uplink::Wire { link, from }, *rate));
         }
-        let medium = self.links.get(&link)?.medium;
-        let rate = self.uplink(medium, from)?;
+        let l = self.links.get(&link)?;
+        let medium = self.media.get(l.medium())?;
+        let (at, to) = (l.port_at(from)?, l.port_facing(from)?);
+        if let Some(rate) = medium.rate(at, to) {
+            return Some((Uplink::Path { from: at, to }, rate));
+        }
+        let medium = l.medium();
+        let rate = self.media.get(medium)?.uplink(from)?;
         Some((Uplink::Shared { medium, from }, rate))
     }
 
@@ -567,7 +634,9 @@ impl Sim {
             Some(Frame::Data(data)) => Cargo::Data {
                 originated: self.id(i) == Some(data.src),
             },
-            _ => Cargo::Control,
+            Some(Frame::Hello(_)) => Cargo::Control(Control::Hello),
+            Some(Frame::Lsa(_) | Frame::LsaRequest(_)) => Cargo::Control(Control::LinkState),
+            _ => Cargo::Control(Control::Other),
         };
         let seq = self.next_event;
         self.next_event += 1;
@@ -593,12 +662,17 @@ impl Sim {
             .links
             .get(&link)
             .filter(|l| (l.is_open() || l.opening) && self.passes(l))?;
-        let (to, medium) = (on.other(from)?, on.medium);
+        let (at, to) = (on.port_at(from)?, on.port_facing(from)?);
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let load = &mut self.media.get_mut(medium)?.load;
-        if matches!(cargo, Cargo::Control) {
+        let load = &mut self.media.get_mut(to.medium)?.load;
+        if let Cargo::Control(control) = cargo {
             load.control_frames += 1;
             load.control_bytes += len;
+            match control {
+                Control::Hello => load.hello_bytes += len,
+                Control::LinkState => load.link_state_bytes += len,
+                Control::Other => {}
+            }
         } else {
             load.message_frames += 1;
             load.message_bytes += len;
@@ -609,34 +683,36 @@ impl Sim {
                 self.transmissions
                     .entry((origin, seq))
                     .or_default()
-                    .push((from, to));
+                    .push((from, to.node));
             }
             Cargo::Data { originated } => {
                 self.data_transmissions += 1;
                 self.data_originations += u64::from(originated);
             }
-            Cargo::Control => {}
+            Cargo::Control(_) => {}
         }
         Some(InFlight {
-            from,
+            from: at,
             to,
             link,
-            medium,
             bytes,
-            application: !matches!(cargo, Cargo::Control),
+            application: !matches!(cargo, Cargo::Control(_)),
         })
     }
 
     fn launch(&mut self, seq: u64, frame: InFlight, sent: Time, lane: LaneIndex) {
         let (Some(l), Some(medium)) = (
             self.links.get_mut(&frame.link),
-            self.media.get_mut(frame.medium),
+            self.media.get_mut(frame.to.medium),
         ) else {
             return;
         };
         let (from, to) = (frame.from, frame.to);
         let earliest = match &mut medium.radio {
-            Some(radio) => radio.frame(sent, from, to, frame.bytes.len(), frame.application),
+            Some(radio) => {
+                let size = frame.bytes.len();
+                radio.frame(sent, from.node, to.node, size, frame.application)
+            }
             None => medium
                 .frame_ms(from, to, l.latency_ms)
                 .map(|ms| sent.plus_millis(ms)),
@@ -645,7 +721,7 @@ impl Sim {
             return;
         };
         let Some(last) = l
-            .side(to)
+            .side(to.node)
             .and_then(|side| l.last_arrivals.get_mut(side))
             .map(|lanes| lanes.entry(lane).or_insert(earliest))
         else {
@@ -663,7 +739,7 @@ impl Sim {
         if !self.arrives(&frame) {
             return;
         }
-        match self.data_fault_of(frame.to, &frame.bytes) {
+        match self.data_fault_of(frame.to.node, &frame.bytes) {
             DataFault::Deliver => {}
             DataFault::Drop => return,
             DataFault::Duplicate(ms) => self.after(ms, Datagram::Held(frame.clone())),
@@ -678,7 +754,7 @@ impl Sim {
     pub(super) fn arrives(&self, frame: &InFlight) -> bool {
         self.links
             .get(&frame.link)
-            .is_some_and(|l| l.local_at(frame.to).is_some() && self.passes(l))
+            .is_some_and(|l| l.local_at(frame.to.node).is_some() && self.passes(l))
     }
 
     pub(super) fn hand_over(&mut self, frame: &InFlight) {
@@ -687,53 +763,51 @@ impl Sim {
             return;
         }
         self.record(frame);
-        self.receive(frame.to, frame.link, &frame.bytes);
-        self.drain(frame.to);
+        self.receive(frame.to.node, frame.link, &frame.bytes);
+        self.drain(frame.to.node);
     }
 
     fn check_crossing(&self, frame: &InFlight) -> Result<(), String> {
-        let InFlight {
-            from, to, medium, ..
-        } = *frame;
+        let InFlight { from, to, .. } = *frame;
+        let (a, b) = (from.node, to.node);
         let link = self
             .links
             .get(&frame.link)
-            .ok_or_else(|| format!("a frame from {from} to {to} arrived over no link"))?;
-        if pair(link.a, link.b) != pair(from, to) {
+            .ok_or_else(|| format!("a frame from {a} to {b} arrived over no link"))?;
+        if pair(link.a.node, link.b.node) != pair(a, b) {
             return Err(format!(
-                "a frame from {from} to {to} arrived over the link of {} and {}",
+                "a frame from {a} to {b} arrived over the link of {} and {}",
+                link.a.node, link.b.node
+            ));
+        }
+        if !link.has_end(from) || !link.has_end(to) {
+            return Err(format!(
+                "a frame left {from:?} for {to:?} and arrived over a link of {:?} and {:?}",
                 link.a, link.b
             ));
         }
-        if link.medium != medium {
-            return Err(format!(
-                "a frame from {from} to {to} left on medium {medium} and arrived over a link on \
-                 medium {}",
-                link.medium
-            ));
-        }
-        self.check_reach(medium, from, to)
+        self.check_reach(from, to)
     }
 
-    pub(super) fn check_reach(&self, medium: usize, from: usize, to: usize) -> Result<(), String> {
+    pub(super) fn check_reach(&self, from: Port, to: Port) -> Result<(), String> {
+        let (a, b, medium) = (from.node, to.node, to.medium);
         let on = self
             .media
             .get(medium)
-            .ok_or_else(|| format!("a frame from {from} to {to} crossed no medium"))?;
+            .ok_or_else(|| format!("a frame from {a} to {b} crossed no medium"))?;
         for end in [from, to] {
             if !on.attached.contains(&end) {
                 return Err(format!(
-                    "a frame from {from} to {to} crossed medium {medium} ({}), to which {end} is \
-                     not attached at {:?}",
-                    on.network, self.now
+                    "a frame from {a} to {b} crossed medium {medium}, to which {} is not \
+                     attached at {:?}",
+                    end.node, self.now
                 ));
             }
         }
         if !on.carries(from, to) {
             return Err(format!(
-                "a frame from {from} to {to} crossed medium {medium} ({}), silent or out of \
-                 range at {:?}",
-                on.network, self.now
+                "a frame from {a} to {b} crossed medium {medium}, silent or out of range at {:?}",
+                self.now
             ));
         }
         Ok(())
@@ -761,15 +835,11 @@ impl Sim {
             Ok(Frame::Publish(publish)) => publish.body.payload.as_bytes().to_vec(),
             _ => return,
         };
-        let Some(network) = self.media.get(frame.medium).map(|m| m.network) else {
-            return;
-        };
         crossings.push(Crossing {
             at: self.now,
-            from: frame.from,
-            to: frame.to,
-            medium: frame.medium,
-            network,
+            from: frame.from.node,
+            to: frame.to.node,
+            medium: frame.to.medium,
             payload,
         });
     }
@@ -800,18 +870,16 @@ impl Sim {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Config, Event, MediumKind, Network, PeeringConfig, Violation};
+    use super::super::{Config, Event, MediumKind, PeeringConfig, Violation};
     use super::*;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    fn linked_on_the_first_of_two_networks() -> TestResult<(Sim, WireId)> {
-        let networks = [
-            Network::new("first", 10, MediumKind::Switched)?,
-            Network::new("second", 10, MediumKind::Switched)?,
-        ];
-        let peering = PeeringConfig::default();
-        let mut sim = Sim::with_fleet(1, 3, Config::default(), peering, &networks)?;
+    fn linked_on_the_first_of_two_media() -> TestResult<(Sim, WireId)> {
+        let mut sim = Sim::with_peering(1, 3, Config::default(), PeeringConfig::default())?;
+        for _ in 0..2 {
+            sim.add_medium(MediumKind::Switched);
+        }
         for node in [0, 1] {
             sim.attach(node, 0);
         }
@@ -835,7 +903,7 @@ mod tests {
 
     #[test]
     fn a_frame_between_nodes_attached_to_its_medium_breaks_no_rule() -> TestResult {
-        let (mut sim, _) = linked_on_the_first_of_two_networks()?;
+        let (mut sim, _) = linked_on_the_first_of_two_media()?;
         let frame = a_frame_in_flight(&mut sim)?;
         assert_eq!(broken_by(&mut sim, &frame), None);
         Ok(())
@@ -844,10 +912,10 @@ mod tests {
     #[test]
     fn a_frame_to_or_from_a_detached_node_stops_the_simulation() -> TestResult {
         for detached in [0, 1] {
-            let (mut sim, _) = linked_on_the_first_of_two_networks()?;
+            let (mut sim, _) = linked_on_the_first_of_two_media()?;
             let frame = a_frame_in_flight(&mut sim)?;
             if let Some(medium) = sim.media.get_mut(0) {
-                medium.attached.remove(&detached);
+                medium.attached.remove(&Port::new(detached, 0));
             }
             let said = broken_by(&mut sim, &frame).ok_or("no violation")?;
             let expected = format!("to which {detached} is not attached");
@@ -859,7 +927,7 @@ mod tests {
     #[test]
     fn what_is_on_a_link_when_an_end_closes_it_does_not_arrive() -> TestResult {
         for closes in [false, true] {
-            let (mut sim, link) = linked_on_the_first_of_two_networks()?;
+            let (mut sim, link) = linked_on_the_first_of_two_media()?;
             for (from, to) in [(0, 1), (1, 0)] {
                 sim.notify(from, to, None, b"x")?;
             }
@@ -881,20 +949,25 @@ mod tests {
 
     #[test]
     fn a_frame_that_changes_its_medium_or_its_ends_stops_the_simulation() -> TestResult {
-        let (mut sim, link) = linked_on_the_first_of_two_networks()?;
+        let (mut sim, link) = linked_on_the_first_of_two_media()?;
         for node in [0, 1] {
             sim.attach(node, 1);
         }
         let frame = a_frame_in_flight(&mut sim)?;
         if let Some(l) = sim.links.get_mut(&link) {
-            l.medium = 1;
+            for end in [&mut l.a, &mut l.b] {
+                end.medium = 1;
+            }
         }
         let said = broken_by(&mut sim, &frame).ok_or("no violation")?;
-        assert!(said.contains("left on medium 0"), "{said}");
+        assert!(
+            said.contains("left Port") && said.contains("medium: 1"),
+            "{said}"
+        );
 
-        let (mut sim, _) = linked_on_the_first_of_two_networks()?;
+        let (mut sim, _) = linked_on_the_first_of_two_media()?;
         let stray = InFlight {
-            to: 2,
+            to: Port::new(2, 0),
             ..a_frame_in_flight(&mut sim)?
         };
         let said = broken_by(&mut sim, &stray).ok_or("no violation")?;
@@ -904,7 +977,7 @@ mod tests {
 
     #[test]
     fn a_frame_over_a_silent_medium_stops_the_simulation() -> TestResult {
-        let (mut sim, _) = linked_on_the_first_of_two_networks()?;
+        let (mut sim, _) = linked_on_the_first_of_two_media()?;
         let frame = a_frame_in_flight(&mut sim)?;
         sim.silence_medium(0, true);
         let said = broken_by(&mut sim, &frame).ok_or("no violation")?;
@@ -915,14 +988,15 @@ mod tests {
     #[test]
     fn a_second_link_of_a_pair_is_flagged_on_one_network_and_not_on_two() -> TestResult {
         for (medium, flagged) in [(0, true), (1, false)] {
-            let (mut sim, _) = linked_on_the_first_of_two_networks()?;
+            let (mut sim, _) = linked_on_the_first_of_two_media()?;
             for node in [0, 1] {
                 sim.attach(node, 1);
             }
             sim.run_for(10_000)?;
             let on_second = sim.links_between(0, 1).iter().any(|(_, on)| *on == 1);
             if medium == 0 || !on_second {
-                let link = sim.new_link(0, 1, false, medium);
+                let [a, b] = [0, 1].map(|node| Port::new(node, medium));
+                let link = sim.new_link(a, b, false);
                 for end in [0, 1] {
                     sim.begin(link, end, LinkId::from_raw(1_000));
                 }
@@ -941,15 +1015,15 @@ mod tests {
 
     #[test]
     fn a_pair_that_hears_each_other_is_flagged_on_each_network_it_is_not_linked_on() -> TestResult {
-        let (mut sim, _) = linked_on_the_first_of_two_networks()?;
+        let (mut sim, _) = linked_on_the_first_of_two_media()?;
         sim.check_links_maximal()?;
         for node in [0, 1] {
             if let Some(medium) = sim.media.get_mut(1) {
-                medium.attached.insert(node);
+                medium.attached.insert(Port::new(node, 1));
             }
         }
         let said = sim.check_links_maximal().err().ok_or("no violation")?;
-        assert!(said.to_string().contains("(second)"), "{said}");
+        assert!(said.to_string().contains("medium: 1"), "{said}");
         Ok(())
     }
 }

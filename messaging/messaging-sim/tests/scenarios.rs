@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
-use messaging_sim::{Event, MediumKind, Network, PeeringConfig, Sim, SplitMix64, Violation};
-use messaging_wire::{Frame, NetworkTable, NodeId, Pattern, Subscriptions};
+use messaging_sim::{Event, Path, PeeringConfig, Sim, SplitMix64, Violation};
+use messaging_wire::{AttachmentTable, Frame, NodeId, Pattern, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -384,9 +384,9 @@ const NO_REFRESH: Config = Config {
     ..FAST
 };
 
-/// L13: of two links to one peer, each on its network, when the one that carries the
-/// traffic ends, the other takes over at once and each end states the loss once, since
-/// a statement says on which networks its origin reaches the peer.
+/// L13: of two links to one peer, each between attachments of its own, when the one that
+/// carries the traffic ends, the other takes over at once and each end states the loss once,
+/// since a statement says on which attachments its origin reaches the peer.
 #[test]
 fn losing_the_parallel_link_that_carries_traffic_is_stated_once_by_each_end() -> Result<(), String>
 {
@@ -877,6 +877,7 @@ fn ttl_equal_to_hop_count_delivers_and_one_less_drops() -> Result<(), String> {
 fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
     for seed in SEEDS {
         let mut sim = at(seed, Sim::new(seed, 4, FAST))?;
+        sim.add_cable(at(seed, Path::new(3, 0, 0))?);
         let via1 = sim.connect(0, 1);
         let via2 = sim.connect(0, 2);
         sim.connect(1, 3);
@@ -892,24 +893,25 @@ fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
     Ok(())
 }
 
-/// Two nodes and a network of cost 1 beside the default one of cost 10.
-fn beside_a_cheap_network(seed: u64) -> TestResult<(Sim, Network)> {
-    let cheap = Network::new("cheap", 1, MediumKind::Cable)?;
-    let peering = PeeringConfig::default();
-    let sim = Sim::with_fleet(seed, 2, FAST, peering, std::slice::from_ref(&cheap))?;
-    Ok((sim, cheap))
+/// Two nodes and two cables, the first of 12 ms one way and the second, which is given, of
+/// 1 ms: their links cost 16 and 10.
+fn beside_a_faster_cable(seed: u64) -> TestResult<(Sim, usize)> {
+    let mut sim = Sim::with_peering(seed, 2, FAST, PeeringConfig::default())?;
+    sim.add_cable(Path::new(12, 0, 0)?);
+    let faster = sim.add_cable(Path::new(1, 0, 0)?);
+    Ok((sim, faster))
 }
 
-/// Of two links between the same two nodes, the one on the cheaper network carries
+/// Of two links between the same two nodes, the one on the faster cable carries
 /// what each node sends the other, though it was connected second; when it is cut,
 /// the other carries it at once.
 #[test]
 fn of_two_links_between_two_nodes_the_one_on_the_cheaper_network_is_their_next_hop()
 -> Result<(), String> {
     for seed in SEEDS {
-        let (mut sim, cheap) = at(seed, beside_a_cheap_network(seed))?;
+        let (mut sim, faster) = at(seed, beside_a_faster_cable(seed))?;
         let plain = sim.connect(0, 1);
-        let preferred = sim.connect_on(0, 1, cheap.name);
+        let preferred = sim.connect_on(0, 1, faster);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let zero = sim.id(0).ok_or("no node 0")?;
         let one = sim.id(1).ok_or("no node 1")?;
@@ -929,14 +931,14 @@ fn of_two_links_between_two_nodes_the_one_on_the_cheaper_network_is_their_next_h
 }
 
 /// A node revived while both its links to its peer stay up, as one that restarts in
-/// place, dials each again: the link on the cheaper network carries what it sends,
+/// place, dials each again: the link on the faster cable carries what it sends,
 /// though it dials the other first.
 #[test]
 fn a_node_revived_while_its_links_are_up_takes_them_back_at_their_costs() -> Result<(), String> {
     for seed in SEEDS {
-        let (mut sim, cheap) = at(seed, beside_a_cheap_network(seed))?;
+        let (mut sim, faster) = at(seed, beside_a_faster_cable(seed))?;
         sim.connect(0, 1);
-        let preferred = sim.connect_on(0, 1, cheap.name);
+        let preferred = sim.connect_on(0, 1, faster);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         at(seed, sim.revive(1))?;
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
@@ -996,7 +998,7 @@ fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
         let poisoned = key.sign_lsa(
             u64::MAX,
             0,
-            NetworkTable::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             FAST.lsa_lifetime_ms,
         );
