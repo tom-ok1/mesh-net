@@ -260,19 +260,26 @@ fn a_pattern_matches_whole_names_and_its_star_any_part_of_one() -> TestResult {
 
 #[test]
 fn a_pattern_no_interface_can_have_is_refused() {
-    for text in [
-        "",
-        "eth0 ",
-        "en0:1",
-        "wl/an0",
-        "eth?",
-        "eth[01]",
-        "eth0,eth1",
-        "sixteen_bytes_00",
+    for (text, why) in [
+        ("", "it is empty"),
+        ("eth0 ", "no name has ' ' in it"),
+        ("eth\t0", "no name has '\\t' in it"),
+        ("en0:1", "no name has ':' in it"),
+        ("wl/an0", "no name has '/' in it"),
+        ("eth?", "no name has '?' in it"),
+        ("eth[01]", "no name has '[' or ']' in it"),
+        ("eth0,eth1,", "no name has ',' in it"),
+        (
+            "sixteen_bytes_0*0",
+            "it has 16 bytes beside *, and a name has 15 at most",
+        ),
     ] {
         let refused = text.parse::<InterfacePattern>();
         let said = refused.err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(said.contains(&format!("{text:?}")), "{text:?}: {said}");
+        assert_eq!(
+            said,
+            format!("{text:?} cannot name an interface: {why}; * stands for any part of a name")
+        );
     }
     assert!("fifteen_bytes_0*".parse::<InterfacePattern>().is_ok());
 }

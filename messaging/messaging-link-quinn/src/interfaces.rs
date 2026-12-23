@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -89,15 +89,57 @@ impl fmt::Display for InterfacePattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfacePatternError {
     text: String,
+    why: Unnameable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unnameable {
+    Empty,
+    TooLong(usize),
+    Has(BTreeSet<char>),
+}
+
+impl Unnameable {
+    fn of(text: &str) -> Option<Self> {
+        let no_name = |c: &char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | ':' | '?' | '[' | ']' | ',')
+        };
+        let refused: BTreeSet<char> = text.chars().filter(no_name).collect();
+        let fixed = text.bytes().filter(|byte| *byte != b'*').count();
+        if text.is_empty() {
+            Some(Self::Empty)
+        } else if !refused.is_empty() {
+            Some(Self::Has(refused))
+        } else if fixed > LONGEST_INTERFACE_NAME {
+            Some(Self::TooLong(fixed))
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for Unnameable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("it is empty"),
+            Self::TooLong(bytes) => write!(
+                f,
+                "it has {bytes} bytes beside *, and a name has {LONGEST_INTERFACE_NAME} at most"
+            ),
+            Self::Has(refused) => {
+                let refused: Vec<_> = refused.iter().map(|c| format!("{c:?}")).collect();
+                write!(f, "no name has {} in it", refused.join(" or "))
+            }
+        }
+    }
 }
 
 impl fmt::Display for InterfacePatternError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:?} cannot name an interface: a name has 1 to {LONGEST_INTERFACE_NAME} bytes, no \
-             space, / or :, and * stands for any part of it",
-            self.text
+            "{:?} cannot name an interface: {}; * stands for any part of a name",
+            self.text, self.why
         )
     }
 }
@@ -108,16 +150,11 @@ impl FromStr for InterfacePattern {
     type Err = InterfacePatternError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let fixed = text.bytes().filter(|byte| *byte != b'*').count();
-        let no_name = |c: char| {
-            c.is_whitespace() || c.is_control() || matches!(c, '/' | ':' | '?' | '[' | ']' | ',')
-        };
-        if text.is_empty() || fixed > LONGEST_INTERFACE_NAME || text.contains(no_name) {
-            return Err(InterfacePatternError {
-                text: text.to_owned(),
-            });
+        let text = text.to_owned();
+        match Unnameable::of(&text) {
+            Some(why) => Err(InterfacePatternError { text, why }),
+            None => Ok(Self(text)),
         }
-        Ok(Self(text.to_owned()))
     }
 }
 
