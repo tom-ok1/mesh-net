@@ -54,6 +54,11 @@ impl AddrList {
         &self.addrs
     }
 
+    #[must_use]
+    pub fn into_addrs(self) -> Vec<Vec<u8>> {
+        self.addrs
+    }
+
     pub(crate) fn canonicalize(&mut self) {
         self.addrs.sort_unstable();
         self.addrs.dedup();

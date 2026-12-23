@@ -4,13 +4,13 @@ mod connections;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
-use model::{AttachmentId, DialFailure, NetworkName, PeerCandidate};
+use model::{AttachmentId, DialFailure, PeerCandidate};
 
 use self::announcements::{Announcements, Found};
 use self::connections::{Connections, is_linked, links_on};
@@ -125,21 +125,36 @@ pub struct StaticId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerOn {
     pub peer: NodeId,
-    pub network: NetworkName,
+    pub attachment: AttachmentId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DialTarget {
-    Static(StaticId),
+    Static {
+        id: StaticId,
+        attachment: AttachmentId,
+    },
     Peer(PeerOn),
+}
+
+impl DialTarget {
+    #[must_use]
+    pub fn attachment(self) -> AttachmentId {
+        match self {
+            DialTarget::Static { attachment, .. } => attachment,
+            DialTarget::Peer(peer) => peer.attachment,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dial {
-    Static(StaticId),
+    Static {
+        id: StaticId,
+        attachment: AttachmentId,
+    },
     Peer {
         peer: NodeId,
-        network: NetworkName,
         attachment: AttachmentId,
         addr: Vec<u8>,
     },
@@ -148,12 +163,11 @@ pub enum Dial {
 impl Dial {
     #[must_use]
     pub fn target(&self) -> DialTarget {
-        match self {
-            Dial::Static(id) => DialTarget::Static(*id),
-            Dial::Peer { peer, network, .. } => DialTarget::Peer(PeerOn {
-                peer: *peer,
-                network: *network,
-            }),
+        match *self {
+            Dial::Static { id, attachment } => DialTarget::Static { id, attachment },
+            Dial::Peer {
+                peer, attachment, ..
+            } => DialTarget::Peer(PeerOn { peer, attachment }),
         }
     }
 }
@@ -227,13 +241,8 @@ impl Peering {
         })
     }
 
-    pub(crate) fn add_static(
-        &mut self,
-        now: Time,
-        network: NetworkName,
-        links: &Links,
-    ) -> StaticId {
-        let id = self.connections.add_static(now, network);
+    pub(crate) fn add_static(&mut self, now: Time, links: &Links) -> StaticId {
+        let id = self.connections.add_static(now, self.announcements.known());
         self.dial_due(now, links);
         id
     }
@@ -242,49 +251,40 @@ impl Peering {
         &mut self,
         now: Time,
         attachment: AttachmentId,
-        network: NetworkName,
         addrs: AddrList,
         routable: AddrList,
         links: &Links,
     ) {
-        let moved = self.announcements.known().network_of(attachment);
-        if moved.is_some_and(|before| before != network) {
-            self.attachment_down(now, attachment, links);
-        }
-        let Some(joined) = self
+        let before = self.announcements.known().found_peers();
+        let changed = self
             .announcements
-            .attachment_up(now, attachment, network, addrs, routable)
-        else {
+            .attachment_up(now, attachment, addrs, routable);
+        if !changed {
             return;
-        };
-        self.connections.attachment_changed(now);
-        for peer in joined {
+        }
+        let known = self.announcements.known();
+        self.connections.attachment_changed(now, attachment, known);
+        self.connections.reselect(now, known);
+        for peer in known.found_peers().difference(&before) {
             self.connections
-                .found(now, peer, Found::First, self.announcements.known(), links);
+                .found(now, *peer, Found::First, known, links);
         }
         self.handle_timeout(now, links);
     }
 
     pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId, links: &Links) {
-        let changed = self
-            .announcements
-            .attachment_down(attachment, |peer| is_linked(links, peer));
         for link in links_on(links, attachment) {
             self.outputs.push_back(PeeringOutput::Close {
                 link,
                 reason: CloseReason::Detached,
             });
         }
-        if changed {
-            self.connections.attachment_changed(now);
-            self.connections.reselect(now, self.announcements.known());
+        if self.announcements.attachment_down(attachment) {
+            let known = self.announcements.known();
+            self.connections.attachment_changed(now, attachment, known);
+            self.connections.reselect(now, known);
             self.dial_due(now, links);
         }
-    }
-
-    #[must_use]
-    pub(crate) fn attached(&self) -> BTreeMap<NetworkName, AddrList> {
-        self.announcements.known().attached()
     }
 
     pub(crate) fn stated(&mut self, now: Time, statement: Statement, links: &Links) {
@@ -307,16 +307,17 @@ impl Peering {
     pub(crate) fn seed_closed(
         &mut self,
         now: Time,
-        id: StaticId,
+        seed: (StaticId, AttachmentId),
         peer: NodeId,
         surroundings: &Surroundings<'_>,
     ) {
-        self.connections.seed_closed(now, id, peer, surroundings);
+        self.connections
+            .seed_closed(now, seed, peer, self.announcements.known(), surroundings);
         self.dial_due(now, surroundings.links);
     }
 
-    pub(crate) fn reached_itself(&mut self, now: Time, id: StaticId) {
-        self.connections.reached_itself(now, id);
+    pub(crate) fn reached_itself(&mut self, now: Time, seed: (StaticId, AttachmentId)) {
+        self.connections.reached_itself(now, seed);
     }
 
     pub(crate) fn receive(
@@ -358,24 +359,23 @@ impl Peering {
         now: Time,
         id: LinkId,
         peer: PeerOn,
-        attachment: Option<AttachmentId>,
         kind: LinkKind,
         links: &Links,
     ) -> Result<Link, Refused> {
-        let taken = self
-            .connections
-            .link_up(now, id, peer, attachment, kind, links);
-        let (link, rival) = match taken {
-            Ok(taken) => taken,
-            Err(refused) => {
-                self.dial_due(now, links);
-                return Err(refused);
-            }
-        };
-        self.outputs.extend(rival);
-        let full = self.connections.is_full_with(links, peer);
-        self.announcements.capacity_changed(now, peer.network, full);
-        Ok(link)
+        let known = self.announcements.known();
+        let taken = self.connections.link_up(now, id, peer, kind, known, links);
+        if taken.is_err() {
+            self.dial_due(now, links);
+        } else {
+            let full = self.connections.is_full_with(links, peer);
+            self.announcements
+                .capacity_changed(now, peer.attachment, full);
+        }
+        taken
+    }
+
+    pub(crate) fn met(&mut self, id: LinkId, links: &Links) {
+        self.outputs.extend(self.connections.met(id, links));
     }
 
     #[cfg(test)]
@@ -388,11 +388,10 @@ impl Peering {
             self.connections
                 .link_down(now, id, link, self.announcements.known(), links)
         {
-            if self.announcements.expire_unlinked(now, peer) {
-                self.connections.reselect(now, self.announcements.known());
-            }
-            let full = self.connections.is_full(links, peer.network);
-            self.announcements.capacity_changed(now, peer.network, full);
+            self.announcements.unlinked(now, peer);
+            let full = self.connections.is_full(links, peer.attachment);
+            self.announcements
+                .capacity_changed(now, peer.attachment, full);
         }
         self.dial_due(now, links);
     }
@@ -433,7 +432,7 @@ impl Peering {
         let connections = &self.connections;
         self.announcements.handle_timeout(
             now,
-            |network| connections.is_full(links, network),
+            |attachment| connections.is_full(links, attachment),
             &mut self.outputs,
         );
         if self

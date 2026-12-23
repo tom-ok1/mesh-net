@@ -6,6 +6,7 @@ mod queue;
 mod refresh;
 mod release;
 mod request;
+mod round_trip;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -13,11 +14,13 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, VerifiedLsa};
 use messaging_wire::{
-    AddrList, ChannelId, Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_NETWORKS,
-    MAX_SUBSCRIPTIONS, NeighborList, NetworkStatement, NetworkTable, NodeId, Pattern, Payload,
-    Publish, Subscriptions, Topic,
+    AddrList, AttachmentStatement, AttachmentTable, ChannelId, Class, Data, Event, Frame, Hello,
+    Lsa, LsaBody, MAX_ATTACHMENTS, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, NodeId, Origin, Pattern,
+    Payload, Publish, Subscriptions, Topic,
 };
-use model::{Cost, Counters, LinkStateRecord, NetworkName, RequestError, Route, StatedNetwork};
+use model::{
+    AttachmentId, Counters, ExtraCost, LinkStateRecord, RequestError, Route, StatedAttachment,
+};
 
 pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
 
@@ -77,9 +80,12 @@ pub enum CloseReason {
     Detached,
 }
 
+pub(crate) type End = (NodeId, AttachmentId);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
     Close { link: LinkId, reason: CloseReason },
+    Met(LinkId),
     Event(Event),
     Diagnostic(Diagnostic),
     Stated(Statement),
@@ -90,21 +96,28 @@ pub(crate) struct Statement {
     pub(crate) origin: NodeId,
     pub(crate) run: u64,
     pub(crate) seq: u64,
-    pub(crate) networks: BTreeMap<NetworkName, AddrList>,
+    pub(crate) addrs: BTreeSet<Vec<u8>>,
 }
 
 impl Statement {
     fn of(body: &LsaBody) -> Self {
-        let networks = body.networks.iter();
+        let rows = body.attachments.iter();
         Self {
             origin: body.origin,
             run: body.run,
             seq: body.seq,
-            networks: networks
-                .map(|(name, network)| (name, network.addrs.clone()))
+            addrs: rows
+                .flat_map(|(_, on)| on.addrs.as_slice())
+                .cloned()
                 .collect(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attached {
+    pub(crate) routable: AddrList,
+    pub(crate) extra_cost: ExtraCost,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +132,7 @@ struct Restating {
     pending: bool,
     changed: bool,
     hastened: bool,
+    degraded: BTreeSet<(AttachmentId, End)>,
 }
 
 impl Restating {
@@ -128,6 +142,7 @@ impl Restating {
             pending: false,
             changed: false,
             hastened: false,
+            degraded: BTreeSet::new(),
         }
     }
 
@@ -142,8 +157,7 @@ pub(crate) struct Node {
     key: Arc<NodeKey>,
     members: Membership,
     config: Config,
-    costs: BTreeMap<NetworkName, Cost>,
-    attached: BTreeMap<NetworkName, AddrList>,
+    attached: BTreeMap<AttachmentId, Attached>,
     run: Run,
     links: Links,
     lsdb: BTreeMap<NodeId, Entry>,
@@ -177,26 +191,28 @@ pub(crate) struct Surroundings<'a> {
 }
 
 impl Surroundings<'_> {
-    pub(crate) fn listed_by(&self, network: NetworkName, node: NodeId) -> &[NodeId] {
-        self.statements
-            .get(&node)
-            .and_then(|statement| statement.networks.get(network))
-            .map_or(&[], |statement| statement.neighbors.as_slice())
+    pub(crate) fn stated_from(&self, (node, attachment): End) -> impl Iterator<Item = End> {
+        let body = self.statements.get(&node);
+        let on = body.and_then(|body| body.attachments.get(attachment));
+        on.into_iter().flat_map(|on| on.links.keys().copied())
     }
 
-    pub(crate) fn lists(&self, network: NetworkName, node: NodeId, neighbor: NodeId) -> bool {
-        self.listed_by(network, node)
-            .binary_search(&neighbor)
-            .is_ok()
+    fn states(&self, (node, attachment): End, to: End) -> bool {
+        let body = self.statements.get(&node);
+        let on = body.and_then(|body| body.attachments.get(attachment));
+        on.is_some_and(|on| on.links.contains_key(&to))
     }
 
-    pub(crate) fn reached_within(&self, network: NetworkName) -> BTreeSet<NodeId> {
-        let mut reached = BTreeSet::from([self.me]);
-        let mut next: Vec<NodeId> = self.links.up_peers_on(network).collect();
-        while let Some(node) = next.pop() {
-            if reached.insert(node) {
-                let beyond = self.listed_by(network, node).iter().copied();
-                next.extend(beyond.filter(|far| self.lists(network, *far, node)));
+    pub(crate) fn joins(&self, a: End, b: End) -> bool {
+        self.states(a, b) && self.states(b, a)
+    }
+
+    pub(crate) fn plane(&self, attachment: AttachmentId) -> BTreeSet<End> {
+        let mut reached = BTreeSet::from([(self.me, attachment)]);
+        let mut next: Vec<End> = self.links.ends_on(attachment).collect();
+        while let Some(end) = next.pop() {
+            if reached.insert(end) {
+                next.extend(self.stated_from(end).filter(|far| self.states(*far, end)));
             }
         }
         reached
@@ -208,15 +224,12 @@ impl Node {
         key: Arc<NodeKey>,
         members: Membership,
         config: Config,
-        costs: BTreeMap<NetworkName, Cost>,
         started_ms: u64,
         run: Run,
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
-        Ok(Self::fresh(
-            key, members, config, costs, started_ms, run, now,
-        ))
+        Ok(Self::fresh(key, members, config, started_ms, run, now))
     }
 
     pub(crate) fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
@@ -226,12 +239,12 @@ impl Node {
             Arc::clone(&self.key),
             self.members.clone(),
             self.config,
-            std::mem::take(&mut self.costs),
             started_ms,
             run,
             now,
         );
-        self.attached(now, attached);
+        self.attached = attached;
+        self.restate();
         for (id, link) in links.into_links() {
             self.link_up(now, id, link);
         }
@@ -241,7 +254,6 @@ impl Node {
         key: Arc<NodeKey>,
         members: Membership,
         config: Config,
-        costs: BTreeMap<NetworkName, Cost>,
         started_ms: u64,
         run: Run,
         now: Time,
@@ -251,7 +263,6 @@ impl Node {
             key,
             members,
             config,
-            costs,
             attached: BTreeMap::new(),
             run,
             links: Links::default(),
@@ -330,18 +341,26 @@ impl Node {
         self.at(now);
         self.burst = 0;
         let peer = link.peer;
-        let cost = self.cost(link.network);
-        self.links.insert(id, link, cost, Some(now));
+        let attached = self.attached.get(&link.attachment);
+        let extra_cost = attached.map(|on| on.extra_cost).unwrap_or_default();
+        self.links.insert(id, link, extra_cost, Some(now));
         self.hear_statement_of(peer);
         self.after_input(now);
     }
 
-    pub(crate) fn attached(&mut self, now: Time, attached: BTreeMap<NetworkName, AddrList>) {
-        if self.attached == attached {
-            return;
-        }
+    pub(crate) fn attachment_up(&mut self, now: Time, attachment: AttachmentId, up: Attached) {
         self.at(now);
-        self.attached = attached;
+        let extra_cost = up.extra_cost;
+        self.attached.insert(attachment, up);
+        let peers = self.links.correct(attachment, extra_cost);
+        self.after_adjacency_change(peers);
+        self.restate();
+        self.settle();
+    }
+
+    pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
+        self.at(now);
+        self.attached.remove(&attachment);
         self.restate();
         self.settle();
     }
@@ -581,8 +600,12 @@ impl Node {
             .into_iter()
             .filter(|lane| !sender.in_flight.contains_key(lane))
             .find_map(|lane| {
+                let me = Origin {
+                    run: run.as_raw(),
+                    attachment: sender.attachment,
+                };
                 let hello = (lane == Rank::Hello.lane())
-                    .then(|| sender.hello.take_owed(run, sender.release.offer()))
+                    .then(|| sender.hello.take_owed(now, me, sender.release.offer()))
                     .flatten()
                     .map(Frame::Hello);
                 let queue = sender.queue.as_deref_mut();
@@ -665,7 +688,7 @@ impl Node {
                 origin: body.origin,
                 seq: body.seq,
                 run: body.run,
-                networks: body.networks.iter().map(stated).collect(),
+                attachments: body.attachments.iter().map(stated).collect(),
                 subscriptions: body.subscriptions.as_slice().to_vec(),
                 age: Duration::from_millis(
                     u64::from(entry.lsa.lifetime_ms()).saturating_sub(left_ms),
@@ -699,7 +722,14 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
+        let known = self.links.get(link).and_then(Link::origin);
         let change = self.links.hear(now, link, hello);
+        if self.links.get(link).and_then(Link::origin) != known {
+            self.outputs.push_back(Output::Met(link));
+            if let Some(peer) = self.links.peer(link) {
+                self.hear_statement_of(peer);
+            }
+        }
         let left = self.links.left_by_an_earlier_run(link);
         let started_again = self.links.peer(link).filter(|_| !left.is_empty());
         let ended = self.end_links(left, CloseReason::Replaced);
@@ -929,16 +959,14 @@ impl Node {
         let Some(entry) = self.lsdb.get(&self.node_id()) else {
             return false;
         };
-        let networks = self.networks();
-        entry.lsa.body().networks.iter().any(|(name, stated)| {
-            let now = networks.get(name);
-            stated.neighbors.as_slice().iter().any(|peer| {
-                now.is_none_or(|now| {
-                    !now.neighbors.contains(peer)
-                        || (now.neighbors.degraded(*peer) && !stated.neighbors.degraded(*peer))
-                })
-            })
-        })
+        let listed = self.links.listed();
+        let mut stated = entry.lsa.body().attachments.iter();
+        let is_lost = stated.any(|(attachment, on)| {
+            on.links
+                .keys()
+                .any(|end| !listed.contains_key(&(attachment, *end)))
+        });
+        is_lost || !self.links.degraded().is_subset(&self.restating.degraded)
     }
 
     fn advertised(&self) -> Subscriptions {
@@ -954,39 +982,30 @@ impl Node {
     fn statement_changed(&self) -> bool {
         self.lsdb.get(&self.node_id()).is_none_or(|entry| {
             let body = entry.lsa.body();
-            body.networks != self.networks() || body.subscriptions != self.advertised()
+            body.attachments != self.attachments() || body.subscriptions != self.advertised()
         })
     }
 
-    fn cost(&self, network: NetworkName) -> Cost {
-        self.costs.get(&network).copied().unwrap_or_default()
-    }
-
-    fn networks(&self) -> NetworkTable {
-        let listed = self.links.listed();
-        let names: BTreeSet<NetworkName> = self
-            .attached
-            .keys()
-            .copied()
-            .chain(listed.keys().map(|(network, _)| *network))
-            .collect();
-        let networks = names.into_iter().take(MAX_NETWORKS).map(|name| {
-            let on_it = || listed.iter().filter(|((network, _), _)| *network == name);
-            let peers = on_it().map(|((_, peer), _)| *peer);
-            let mut neighbors = NeighborList::new(peers).unwrap_or_default();
-            if self.config.fast_contacts {
-                on_it()
-                    .filter(|(_, quality)| **quality == links::Quality::Degraded)
-                    .for_each(|((_, peer), _)| neighbors.mark_degraded(*peer));
+    fn attachments(&self) -> AttachmentTable {
+        let mut table: BTreeMap<AttachmentId, AttachmentStatement> = BTreeMap::new();
+        let mut left = MAX_NEIGHBORS;
+        for ((attachment, end), cost) in self.links.listed() {
+            let is_new = !table.contains_key(&attachment);
+            if left == 0 || (is_new && table.len() >= MAX_ATTACHMENTS) {
+                continue;
             }
-            let statement = NetworkStatement {
-                cost: self.cost(name),
-                addrs: self.attached.get(&name).cloned().unwrap_or_default(),
-                neighbors,
-            };
-            (name, statement)
-        });
-        NetworkTable::new(networks.collect()).unwrap_or_default()
+            left -= 1;
+            table.entry(attachment).or_default().links.insert(end, cost);
+        }
+        for (attachment, on) in &self.attached {
+            if on.routable.as_slice().is_empty() {
+                continue;
+            }
+            if table.contains_key(attachment) || table.len() < MAX_ATTACHMENTS {
+                table.entry(*attachment).or_default().addrs = on.routable.clone();
+            }
+        }
+        AttachmentTable::new(table).unwrap_or_default()
     }
 
     fn hear_statement_of(&mut self, peer: NodeId) {
@@ -1005,11 +1024,12 @@ impl Node {
 
     fn state(&mut self, now: Time) {
         let seq = self.seq.advance();
-        let networks = self.networks();
+        let attachments = self.attachments();
+        self.restating.degraded = self.links.degraded();
         let lsa = self.key.sign_lsa(
             seq,
             self.run.as_raw(),
-            networks,
+            attachments,
             self.advertised(),
             self.config.lsa_lifetime_ms,
         );
@@ -1075,7 +1095,7 @@ impl Node {
         self.routes = spf::first_hops(
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
-            |peer, network| up.contains_key(&(network, peer)),
+            |edge| up.contains_key(&(edge.near, (edge.to, edge.far))),
             self.config.fast_contacts.then_some(&self.routes),
         );
     }
@@ -1094,13 +1114,9 @@ fn aged(entry: &Entry, now: Time, hop_decrement_ms: u32) -> Option<VerifiedLsa> 
     (remaining > 0).then(|| entry.lsa.clone().with_lifetime_ms(remaining))
 }
 
-fn stated((name, network): (NetworkName, &NetworkStatement)) -> StatedNetwork {
-    let neighbors = network.neighbors.as_slice();
-    let is_degraded = |peer: &NodeId| network.neighbors.degraded(*peer);
-    StatedNetwork {
-        name,
-        cost: network.cost,
-        neighbors: neighbors.to_vec(),
-        degraded: neighbors.iter().copied().filter(is_degraded).collect(),
+fn stated((attachment, on): (AttachmentId, &AttachmentStatement)) -> StatedAttachment {
+    StatedAttachment {
+        attachment,
+        links: on.links().collect(),
     }
 }
