@@ -109,10 +109,11 @@ impl Net {
     }
 
     fn settle(&mut self) {
+        let now = self.now;
         loop {
             let mut moved = false;
             for (seed, core) in &mut self.cores {
-                while let Some(event) = core.poll_event() {
+                while let Some(event) = core.poll_event(now) {
                     if let Event::Notification { payload, .. } = event {
                         self.heard.push((*seed, payload));
                     }

@@ -19,14 +19,14 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn run_answering(sim: &mut Sim, ms: u64) -> TestResult {
     let until = sim.now().plus_millis(ms);
     while let Some(arrival) = sim.next_delivery(until)? {
-        if let Event::Request { token, payload, .. } = &arrival.event
+        if let Event::Request { token, payload, .. } = arrival.event
             && sim.is_running(arrival.node)
         {
             let mut reply = b"re:".to_vec();
-            reply.extend_from_slice(payload);
-            match sim.respond(arrival.node, *token, &reply) {
+            reply.extend_from_slice(&payload);
+            match sim.respond(arrival.node, token, &reply) {
                 Ok(()) => {}
-                Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+                Err(e) if e.downcast_ref::<messaging_proto::ReplyError>().is_some() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -153,7 +153,7 @@ fn a_lost_response_is_made_up_by_a_retry() -> TestResult {
         .iter()
         .filter(|(_, e)| matches!(e, Event::Request { .. }))
         .count();
-    assert!(copies >= 2, "{copies} copies");
+    assert_eq!(copies, 1, "a lost reply must not repeat the operation");
     assert!(sim.counters(0).request_retransmissions >= 1);
     Ok(())
 }
@@ -1012,10 +1012,11 @@ fn a_response_to_an_untrusted_node_fails_at_once() -> TestResult {
     let (mut sim, _) = line(61, 2)?;
     let stranger = NodeId::from_raw(0xab);
     let token = ResponseToken::new(stranger, RequestId::from_raw(1), None);
-    let err = sim.respond(0, token, b"x").err().ok_or("accepted")?;
+    let untrusted = model::ReplyHandle::new(token, u64::MAX);
+    let err = sim.respond(0, untrusted, b"no").err().ok_or("accepted")?;
     assert_eq!(
-        err.downcast_ref::<MessageError>(),
-        Some(&MessageError::NotFound(stranger))
+        err.downcast_ref::<messaging_proto::ReplyError>(),
+        Some(&messaging_proto::ReplyError::Unavailable)
     );
     Ok(())
 }
@@ -1051,14 +1052,22 @@ fn same_seed_gives_the_same_events() -> TestResult {
 }
 
 /// Collects every event `next_delivery` returns over the next `ms`, by node.
-fn drain_for(sim: &mut Sim, ms: u64, got: &mut [Vec<Event>]) -> TestResult {
+fn drain_for(
+    sim: &mut Sim,
+    ms: u64,
+    got: &mut [Vec<Event>],
+) -> TestResult<Vec<(usize, model::ReplyHandle)>> {
+    let mut handles = Vec::new();
     let until = sim.now().plus_millis(ms);
     while let Some(arrival) = sim.next_delivery(until)? {
         got.get_mut(arrival.node)
             .ok_or("no such node")?
-            .push(arrival.event);
+            .push(arrival.event.snapshot());
+        if let Event::Request { token, .. } = arrival.event {
+            handles.push((arrival.node, token));
+        }
     }
-    Ok(())
+    Ok(handles)
 }
 
 #[test]
@@ -1091,17 +1100,11 @@ fn next_delivery_returns_every_event_once_in_order_whatever_caused_it() -> TestR
     drain_for(&mut sim, 2_000, &mut got)?;
     sim.request(0, 2, None, b"waits", 30_000)?;
     sim.reconnect(links[1]);
-    drain_for(&mut sim, 3_000, &mut got)?;
-    let token = got
-        .get(2)
-        .and_then(|events| {
-            events.iter().find_map(|e| match e {
-                Event::Request { token, .. } => Some(*token),
-                _ => None,
-            })
-        })
+    let (_, handle) = drain_for(&mut sim, 3_000, &mut got)?
+        .into_iter()
+        .find(|(node, _)| *node == 2)
         .ok_or("no request reached 2")?;
-    sim.respond(2, token, b"answer")?;
+    sim.respond(2, handle, b"answer")?;
     sim.notify(1, 1, None, b"to itself")?;
     sim.request(2, 2, None, b"to itself", 1_000)?;
     sim.restart(1)?;
@@ -1295,4 +1298,76 @@ fn hundred_nodes_answer_requests_and_report_notices_0() -> TestResult {
 #[test]
 fn hundred_nodes_answer_requests_and_report_notices_1() -> TestResult {
     hundred_nodes_requests_and_notices(10..20)
+}
+
+#[test]
+fn abandoning_a_local_request_before_poll_suppresses_the_offer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = Sim::new(86, 1, Config::default())?;
+    let id = sim.request(0, 0, None, b"self", 100)?;
+    sim.abandon(0, id);
+    assert_eq!(
+        sim.next_delivery(sim.now().plus_millis(1))?
+            .map(|a| a.event),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn closing_a_scope_answers_its_requests_and_revokes_their_handles() -> TestResult {
+    let mut sim = Sim::new(86, 1, Config::default())?;
+    let id = sim.request(0, 0, None, b"local", 500)?;
+    let Some(Event::Request { token, .. }) = sim.poll_event(0) else {
+        return Err("missing offer".into());
+    };
+    let scope = model::ResponseScope::from_raw(1);
+    sim.assign_reply(0, &token, scope)?;
+    sim.close_reply_scope(0, scope, b"closed")?;
+    assert_eq!(
+        sim.poll_event(0),
+        Some(Event::Answered {
+            request: id,
+            payload: Some(b"closed".to_vec())
+        })
+    );
+    let error = sim
+        .respond(0, token, b"late")
+        .err()
+        .ok_or("accepted after close")?;
+    assert_eq!(
+        error.downcast_ref::<model::ReplyError>(),
+        Some(&model::ReplyError::Unavailable)
+    );
+    assert!(sim.poll_event(0).is_none());
+    Ok(())
+}
+
+#[test]
+fn a_retry_that_lands_after_the_deadline_is_not_offered_again() -> TestResult {
+    let (mut sim, _) = line(5, 2)?;
+    let mut copies = 0;
+    sim.set_data_fault(move |arrival| match arrival.class {
+        DataClass::Response => DataFault::Drop,
+        DataClass::Request => {
+            copies += 1;
+            if copies == 3 {
+                DataFault::Delay(900)
+            } else {
+                DataFault::Deliver
+            }
+        }
+        _ => DataFault::Deliver,
+    });
+    let start = sim.now();
+    sim.request(0, 1, None, b"q", 3_500)?;
+    run_answering(&mut sim, 8_000)?;
+    let offers: Vec<_> = sim
+        .events(1)
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Request { .. }))
+        .map(|(at, _)| at.millis_since(start))
+        .collect();
+    assert_eq!(offers.len(), 1, "one request was offered at {offers:?}");
+    Ok(())
 }

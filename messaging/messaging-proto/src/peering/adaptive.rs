@@ -4,7 +4,6 @@ use messaging_wire::NodeId;
 use model::AttachmentId;
 
 use super::PeerOn;
-use super::announcements::Known;
 use crate::node::{End, LinkId, Surroundings};
 use crate::rng::SplitMix64;
 use crate::time::Time;
@@ -17,11 +16,11 @@ pub(super) struct Adaptive {
     due: Time,
     selected: BTreeMap<AttachmentId, NodeId>,
     redundant: BTreeMap<LinkId, u8>,
-    tried: BTreeMap<PeerOn, Time>,
 }
 
 pub(super) struct Candidate {
     pub(super) peer: NodeId,
+    pub(super) last_dialed: Option<Time>,
     pub(super) failed: bool,
 }
 
@@ -41,10 +40,9 @@ impl Adaptive {
         self.selected.get(&peer.attachment) == Some(&peer.peer)
     }
 
-    pub(super) fn dialed(&mut self, now: Time, peer: PeerOn) {
+    pub(super) fn dialed(&mut self, peer: PeerOn) {
         if self.selects(peer) {
             self.selected.remove(&peer.attachment);
-            self.tried.insert(peer, now);
         }
     }
 
@@ -52,9 +50,8 @@ impl Adaptive {
         self.redundant.remove(&id);
     }
 
-    pub(super) fn peers_changed(&mut self, now: Time, known: &Known) {
+    pub(super) fn peers_changed(&mut self, now: Time) {
         self.due = self.due.max(now);
-        self.tried.retain(|peer, _| known.contains(*peer));
     }
 
     pub(super) fn review(
@@ -74,16 +71,12 @@ impl Adaptive {
                 .candidates
                 .iter()
                 .filter(|candidate| !(is_crowded && graph.protects_node(candidate.peer)))
-                .min_by_key(|Candidate { peer, failed }| {
-                    let on = PeerOn {
-                        peer: *peer,
-                        attachment: *attachment,
-                    };
+                .min_by_key(|candidate| {
                     (
-                        self.tried.get(&on).copied(),
-                        *failed,
-                        graph.ends_of(*peer).next().is_some(),
-                        rank(me, *peer),
+                        candidate.last_dialed,
+                        candidate.failed,
+                        graph.ends_of(candidate.peer).next().is_some(),
+                        rank(me, candidate.peer),
                     )
                 });
             if let Some(selected) = selected {

@@ -13,7 +13,7 @@ use messaging_link::{AttachmentId, LaneSender, NoBeacon, Transport};
 use messaging_proto::{Config, Core, MAX_PENDING_REQUESTS, PeeringConfig};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Payload, Publish, PublishBody, Signature};
-use model::{ChannelId, Event, NodeId, Pattern, Topic};
+use model::{ChannelId, IncomingEvent as Event, NodeId, Pattern, Topic};
 use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
 use model_testkit::running::Running;
 use tracing::Level;
@@ -111,11 +111,19 @@ fn answered(id: model::RequestId) -> impl Fn(&Event) -> bool {
     move |event| matches!(event, Event::Answered { request, .. } if *request == id)
 }
 
-fn request_token(running: &Running, i: usize) -> Option<model::ResponseToken> {
-    running.events(i).find_map(|event| match event {
-        Event::Request { token, .. } => Some(*token),
-        _ => None,
-    })
+fn has_request(running: &Running, i: usize) -> bool {
+    running
+        .events(i)
+        .any(|e| matches!(e, Event::Request { .. }))
+}
+async fn take_request(running: &mut Running, i: usize) -> TestResult<model::ReplyHandle> {
+    let Some(Event::Request { token, .. }) = running
+        .event(i, 1, |e| matches!(e, Event::Request { .. }))
+        .await?
+    else {
+        return Err("no request".into());
+    };
+    Ok(token)
 }
 
 async fn linked(plan: &Plan, dials: &[(usize, usize)]) -> TestResult<Running> {
@@ -178,13 +186,9 @@ async fn an_answered_request_is_a_span_from_the_call_until_next_returns_answered
     assert_eq!((made[0].span, made[0].level), (Some(at), Level::DEBUG));
     assert_eq!(made[0].field("len"), Some("3"));
 
-    assert!(
-        running
-            .until(5_000, |r| request_token(r, 1).is_some())
-            .await?
-    );
-    let token = request_token(&running, 1).unwrap();
-    running.nodes[1].respond(token, b"answer".to_vec()).unwrap();
+    assert!(running.until(5_000, |r| has_request(r, 1)).await?);
+    let reply = take_request(&mut running, 1).await?;
+    running.nodes[1].respond(reply, b"answer".to_vec())?;
     running.advance_only(1, 500).await?;
     assert!(!running.events(0).any(answered(id)));
     assert!(
@@ -393,13 +397,9 @@ async fn a_response_relayed_or_dropped_names_the_src_of_its_request_not_the_resp
             Duration::from_millis(900),
         )
         .unwrap();
-    assert!(
-        running
-            .until(500, |r| request_token(r, 3).is_some())
-            .await?
-    );
-    let token = request_token(&running, 3).unwrap();
-    running.nodes[3].respond(token, b"back".to_vec()).unwrap();
+    assert!(running.until(500, |r| has_request(r, 3)).await?);
+    let handle = take_request(&mut running, 3).await?;
+    running.nodes[3].respond(handle, b"back".to_vec()).unwrap();
     running.advance(200).await?;
 
     let seen = capture.seen();
@@ -1129,13 +1129,9 @@ async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_i
     running.nodes[1]
         .notify(ids[0], None, b"n".to_vec())
         .unwrap();
-    assert!(
-        running
-            .until(5_000, |r| request_token(r, 1).is_some())
-            .await?
-    );
-    let token = request_token(&running, 1).unwrap();
-    running.nodes[1].respond(token, b"a".to_vec()).unwrap();
+    assert!(running.until(5_000, |r| has_request(r, 1)).await?);
+    let handle = take_request(&mut running, 1).await?;
+    running.nodes[1].respond(handle, b"a".to_vec()).unwrap();
     assert!(
         running
             .until(5_000, |r| r.events(0).any(answered(id)))
@@ -1265,15 +1261,9 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
             == 2
     };
     assert!(running.until(5_000, both_asked).await?);
-    let tokens: Vec<_> = running
-        .events(2)
-        .filter_map(|event| match event {
-            Event::Request { token, .. } => Some(*token),
-            _ => None,
-        })
-        .collect();
-    for token in tokens {
-        running.nodes[2].respond(token, mark.to_vec()).unwrap();
+    for _ in 0..2 {
+        let handle = take_request(&mut running, 2).await?;
+        running.nodes[2].respond(handle, mark.to_vec()).unwrap();
     }
     assert!(
         running

@@ -42,7 +42,7 @@ use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Cost, Dial,
     DialFailure, DialTarget, Event, ExtraCost, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
-    LinkInfo, LinkKind, PeerOn, PeeringConfig, Refused, RequestId, ResponseToken, Run, SplitMix64,
+    LinkInfo, LinkKind, PeerOn, PeeringConfig, Refused, ReplyHandle, RequestId, Run, SplitMix64,
     StaticId, Time,
 };
 use messaging_wire::{AddrList, Echo, Frame, Hello, NodeId, Origin, Pattern, Payload, Topic};
@@ -289,7 +289,7 @@ struct World {
     wire_of: BTreeMap<(usize, LinkId), (usize, usize)>,
     due: BTreeMap<(Time, u64), Due>,
     next_due: u64,
-    tokens: Vec<(usize, ResponseToken)>,
+    tokens: Vec<(usize, ReplyHandle)>,
     requests: Vec<(usize, RequestId)>,
     channels: Vec<(usize, NodeId, ChannelId)>,
     step: u64,
@@ -617,9 +617,10 @@ impl World {
                 }
             }
         }
-        while let Some(event) = self.core(i)?.poll_event() {
+        let now = self.now;
+        while let Some(event) = self.core(i)?.poll_event(now) {
             self.record(i, &format!("Event({event:?})"));
-            self.event(i, &event)?;
+            self.event(i, event)?;
         }
         Some(())
     }
@@ -670,11 +671,11 @@ impl World {
         }
     }
 
-    fn event(&mut self, i: usize, event: &Event) -> Option<()> {
+    fn event(&mut self, i: usize, event: messaging_proto::IncomingEvent) -> Option<()> {
         match event {
-            Event::Request { token, .. } => self.tokens.push((i, *token)),
+            Event::Request { token, .. } => self.tokens.push((i, token)),
             Event::Answered { .. } => self.tally.count("answered"),
-            Event::Reachable(peer) | Event::Unreachable(peer) => {
+            Event::Reachable(ref peer) | Event::Unreachable(ref peer) => {
                 let reported = &mut self.nodes.get_mut(i)?.reported;
                 let changed = if matches!(event, Event::Reachable(_)) {
                     reported.insert(*peer)
@@ -690,10 +691,10 @@ impl World {
             }
             Event::Notification {
                 claimed, payload, ..
-            } => self.delivered(i, *claimed, payload)?,
+            } => self.delivered(i, claimed, &payload)?,
             Event::Published {
                 origin, payload, ..
-            } => self.delivered(i, *origin, payload)?,
+            } => self.delivered(i, origin, &payload)?,
             _ => {}
         }
         Some(())
@@ -1635,7 +1636,8 @@ impl World {
         let (node, token) = self.tokens.swap_remove(k);
         let payload = self.payload();
         let now = self.now;
-        let result = self.core(node)?.respond(now, token, payload);
+        let core = self.core(node)?;
+        let result = core.respond(now, token, payload);
         self.record(node, &format!("respond -> {result:?}"));
         self.drain(node)
     }

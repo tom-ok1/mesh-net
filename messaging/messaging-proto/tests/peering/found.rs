@@ -1478,41 +1478,110 @@ fn a_found_peer_that_failed_has_its_turn_on_each_attachment() -> TestResult {
     Ok(())
 }
 
-/// Runs node 1, of `config`, among `dead` peers that are known all along on each of the
-/// attachments of `ways`, by their announcement if `signed` and by a beacon if not, at
-/// `addresses` addresses that each take [`DEAD_DIAL_MS`] to fail. A live peer of a higher
-/// id announces itself on the last of `ways` from `from` on; returns how long after that
-/// it is first dialed.
-fn first_dial_past_the_dead(
-    config: PeeringConfig,
-    ways: &[AttachmentId],
-    (dead, addresses, signed): (u8, u8, bool),
-    from: u64,
-) -> TestResult<Option<u64>> {
-    let live = dead + 2;
-    let trust: Vec<u8> = (1..=live).collect();
-    let mut d = peering_side_with(1, &trust, config)?;
-    if ways.contains(&ATTACHMENT2) {
+/// When the live peer of a [`Crowd`] starts to announce itself.
+const COMES_MS: u64 = 60_000;
+
+/// What a live peer announces at a time that is a multiple of five seconds, if anything.
+type Word = fn(u64) -> TestResult<Option<AddrList>>;
+
+/// The attachments of the node in a [`Crowd`]: every peer that is gone is known on each, the
+/// live one on the last.
+const WAYS: [&[AttachmentId]; 2] = [&[ATTACHMENT], &[ATTACHMENT, ATTACHMENT2]];
+
+/// The members node 1 cannot reach and the live peer it has to find a slot for.
+#[derive(Debug, Clone, Copy)]
+struct Crowd {
+    topology: Topology,
+    ways: &'static [AttachmentId],
+    /// The id of the live peer; the 20 others up to 22 are gone, and node 1 knows them
+    /// all along.
+    live: u8,
+    /// How many addresses each peer that is gone has, each taking [`DEAD_DIAL_MS`] to fail.
+    addresses: u8,
+    /// Whether they are known by their announcement or by a beacon.
+    signed: bool,
+}
+
+impl Crowd {
+    /// How long the peers that are gone hold the ten slots of an attachment before each is
+    /// free again.
+    fn turn_ms(self) -> u64 {
+        u64::from(self.addresses) * DEAD_DIAL_MS
+    }
+
+    /// How much longer than a fixed node an adaptive one takes for `turns`: it selects one
+    /// peer of an attachment at a review, so it fills the ten slots in as many reviews.
+    fn reviews_ms(self, turns: u64) -> u64 {
+        match self.topology {
+            Topology::Fixed => 0,
+            Topology::Adaptive => turns * 10 * REVIEW_AT_MOST_MS,
+        }
+    }
+
+    fn config(self) -> PeeringConfig {
+        PeeringConfig {
+            topology: self.topology,
+            ..PeeringConfig::default()
+        }
+    }
+
+    /// The live peer where it is heard.
+    fn live_on(self) -> TestResult<PeerOn> {
+        Ok(PeerOn {
+            peer: id(self.live),
+            attachment: *self.ways.last().ok_or("no attachment")?,
+        })
+    }
+}
+
+/// The longest time between two reviews of the adaptive topology.
+const REVIEW_AT_MOST_MS: u64 = 1_500;
+
+/// The peers `d` dials now, and where.
+fn dialed_on(d: &mut PeeringSide) -> Vec<PeerOn> {
+    let outputs = drain(d).into_iter();
+    outputs
+        .filter_map(|output| match output {
+            PeeringOutput::Dial(dial) => match dial.target() {
+                DialTarget::Peer(peer) => Some(peer),
+                DialTarget::Static { .. } => None,
+            },
+            PeeringOutput::Announce { .. } | PeeringOutput::Close { .. } => None,
+        })
+        .collect()
+}
+
+/// Runs node 1 in `crowd` from zero to `until`, and returns the time and peer of each dial.
+/// The live peer announces `word` from [`COMES_MS`] on, and a dial of it fails as those of
+/// the others do.
+fn dials_in(crowd: Crowd, until: u64, word: Word) -> TestResult<Vec<(u64, PeerOn)>> {
+    let trust: Vec<u8> = (1..=22).collect();
+    let mut d = peering_side_with(1, &trust, crowd.config())?;
+    if crowd.ways.contains(&ATTACHMENT2) {
         d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("there")?);
     }
-    let gone = AddrList::new((0..addresses).map(|n| vec![n]))?;
+    let live = crowd.live_on()?;
+    let gone = AddrList::new((0..crowd.addresses).map(|n| vec![n]))?;
     let mut fails = BTreeSet::new();
-    for ms in (0..from + 540_000).step_by(100) {
+    let mut made = Vec::new();
+    for ms in (0..until).step_by(100) {
         if ms % 5_000 == 0 {
-            for (way, peer) in ways
-                .iter()
-                .flat_map(|way| (2..live).map(move |p| (*way, p)))
-            {
-                if signed {
-                    let announce = key(peer)?.sign_announce(ms + 1, gone.clone());
-                    d.receive(at(ms), way, &announce.as_announce().encode());
-                } else {
-                    d.found(at(ms), way, id(peer), gone.clone());
+            for peer in (2..=22).filter(|peer| *peer != crowd.live) {
+                let announce = key(peer)?.sign_announce(ms + 1, gone.clone());
+                let announce = announce.as_announce().encode();
+                for way in crowd.ways {
+                    if crowd.signed {
+                        d.receive(at(ms), *way, &announce);
+                    } else {
+                        d.found(at(ms), *way, id(peer), gone.clone());
+                    }
                 }
             }
-            if ms >= from {
-                let way = *ways.last().ok_or("no attachment")?;
-                d.receive(at(ms), way, &announcement(live, ms + 1, "live")?);
+            if ms >= COMES_MS
+                && let Some(addrs) = word(ms)?
+            {
+                let announce = key(crowd.live)?.sign_announce(ms + 1, addrs);
+                d.receive(at(ms), live.attachment, &announce.as_announce().encode());
             }
         }
         while let Some(&(due, peer)) = fails.first().filter(|(due, _)| *due <= ms) {
@@ -1520,49 +1589,54 @@ fn first_dial_past_the_dead(
             d.dial_failed(at(ms), DialTarget::Peer(peer));
         }
         d.handle_timeout(at(ms));
-        for output in drain(&mut d) {
-            if let PeeringOutput::Dial(dial) = output
-                && let DialTarget::Peer(peer) = dial.target()
-            {
-                if peer.peer == id(live) {
-                    return Ok(Some(ms - from));
+        for peer in dialed_on(&mut d) {
+            made.push((ms, peer));
+            fails.insert((ms + DEAD_DIAL_MS, peer));
+        }
+    }
+    Ok(made)
+}
+
+/// How long the live peer of each crowd, below or above the ids of those that are gone,
+/// on each of `ways`, waits for its first dial when it announces `word`.
+fn waits(ways: &[&'static [AttachmentId]], word: Word) -> TestResult<Vec<(Crowd, Option<u64>)>> {
+    let mut waits = Vec::new();
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        for ways in ways {
+            for live in [2, 22] {
+                for addresses in [1, 2] {
+                    for signed in [false, true] {
+                        let crowd = Crowd {
+                            topology,
+                            ways,
+                            live,
+                            addresses,
+                            signed,
+                        };
+                        let on = crowd.live_on()?;
+                        let made = dials_in(crowd, COMES_MS + 180_000, word)?;
+                        let first = made.iter().find(|(_, peer)| *peer == on);
+                        waits.push((crowd, first.map(|(ms, _)| ms - COMES_MS)));
+                    }
                 }
-                fails.insert((ms + DEAD_DIAL_MS, peer));
             }
         }
     }
-    Ok(None)
+    Ok(waits)
 }
 
-/// Twenty dead peers take the ten slots of an attachment in two turns at most before a live
-/// one of a higher id has its own, however they became known and on either topology. As
-/// many on another attachment take no slot of it.
+/// Once each dead peer was tried, a live one that was not has the first slot that they give
+/// up, whatever its id, however the dead became known and on either topology. As many dead
+/// ones on another attachment take no slot of it.
 #[test]
 fn dead_peers_of_lower_ids_do_not_keep_a_live_one_from_its_turn() -> TestResult {
-    assert_eq!(PeeringConfig::default().max_neighbors, 10);
-    for topology in [Topology::Fixed, Topology::Adaptive] {
-        let config = PeeringConfig {
-            topology,
-            ..PeeringConfig::default()
-        };
-        for ways in [&[ATTACHMENT][..], &[ATTACHMENT, ATTACHMENT2]] {
-            for signed in [false, true] {
-                for addresses in [1, 2] {
-                    let attachments = ways.len();
-                    let case = format!(
-                        "{topology:?}, attachments: {attachments}, signed: {signed}, addresses: {addresses}"
-                    );
-                    let dead = (20, addresses, signed);
-                    let waited = first_dial_past_the_dead(config, ways, dead, 60_000)?
-                        .ok_or_else(|| format!("never dialed, {case}"))?;
-                    let turns = 2 * u64::from(addresses) * DEAD_DIAL_MS;
-                    assert!(
-                        waited <= config.select_hold_ms + turns,
-                        "{waited} ms, {case}"
-                    );
-                }
-            }
-        }
+    let config = PeeringConfig::default();
+    assert_eq!(config.max_neighbors, 10);
+    for (crowd, waited) in waits(&WAYS, |_| Ok(Some(addrs("live")?)))? {
+        assert!(
+            waited.is_some_and(|ms| ms <= config.select_hold_ms + crowd.turn_ms()),
+            "{waited:?} ms, {crowd:?}"
+        );
     }
     Ok(())
 }
@@ -1586,5 +1660,169 @@ fn of_two_peers_never_dialed_the_one_found_first_is_dialed_first() -> TestResult
         }
     }
     assert_eq!(dialed, [id(4), id(3), id(2)]);
+    Ok(())
+}
+
+/// A live peer that keeps coming back, because it has room again or was not heard for a
+/// while, keeps its place. A slot may free while it has no address, so it can miss a
+/// turn or two.
+#[test]
+fn a_peer_that_keeps_coming_back_keeps_its_turn_among_dead_ones() -> TestResult {
+    let words: [(&str, Word); 3] = [
+        ("an address, then none", |ms| {
+            let full = ms % 10_000 != 0;
+            Ok(Some(if full {
+                AddrList::default()
+            } else {
+                addrs("live")?
+            }))
+        }),
+        ("an address twice, then none", |ms| {
+            let full = ms % 15_000 == 10_000;
+            Ok(Some(if full {
+                AddrList::default()
+            } else {
+                addrs("live")?
+            }))
+        }),
+        ("heard again only after it expired", |ms| {
+            (ms % 20_000 == 0).then(|| addrs("live")).transpose()
+        }),
+    ];
+    let hold = PeeringConfig::default().select_hold_ms;
+    let mut late = Vec::new();
+    for (name, word) in words {
+        for (crowd, waited) in waits(&WAYS[..1], word)? {
+            if waited.is_none_or(|ms| ms > hold + 3 * crowd.turn_ms() + crowd.reviews_ms(3)) {
+                late.push(format!("{name}: {waited:?} ms, {crowd:?}"));
+            }
+        }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+    Ok(())
+}
+
+/// Twenty-one peers that all fail share ten slots in three turns, so none of them, of a
+/// low or a high id, waits longer than that for its next dial, on any attachment.
+#[test]
+fn every_peer_that_fails_is_dialed_again_in_its_turn() -> TestResult {
+    const UNTIL: u64 = 600_000;
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        for ways in WAYS {
+            let crowd = Crowd {
+                topology,
+                ways,
+                live: 22,
+                addresses: 1,
+                signed: true,
+            };
+            let made = dials_in(crowd, UNTIL, |_| Ok(Some(addrs("live")?)))?;
+            let gone = ways
+                .iter()
+                .flat_map(|way| (2..22).map(move |peer| (id(peer), *way)));
+            let gone = gone.map(|(peer, attachment)| PeerOn { peer, attachment });
+            let longest = 3 * crowd.turn_ms() + crowd.reviews_ms(3);
+            for peer in gone.chain([crowd.live_on()?]) {
+                let of_peer = made.iter().filter(|(_, dialed)| *dialed == peer);
+                let mut times: Vec<u64> = of_peer.map(|(ms, _)| *ms).collect();
+                times.push(UNTIL);
+                assert!(
+                    times.len() > 2 && times.windows(2).all(|two| two[1] - two[0] <= longest),
+                    "{peer:?} was dialed at {times:?}, {topology:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs node 1 of `topology` for ten minutes among thirty dead peers and a live one that
+/// fails too, all heard on [`ATTACHMENT`] when `is_heard` says so of the time and the id, and
+/// checks that the live one waits for no more than the four turns all of them take in ten
+/// slots. [`ATTACHMENT`] goes and comes back each `flap` milliseconds, if given: no peer is
+/// due right after that, so a slot that frees then stays empty, which costs a turn or two.
+fn live_one_keeps_its_place(
+    topology: Topology,
+    flap: Option<u64>,
+    is_heard: fn(u64, u8) -> bool,
+) -> TestResult {
+    const UNTIL: u64 = 600_000;
+    let live = LIVE;
+    let trust: Vec<u8> = (1..=live).collect();
+    let config = PeeringConfig {
+        topology,
+        ..PeeringConfig::default()
+    };
+    let mut d = peering_side_with(1, &trust, config)?;
+    let mut fails = BTreeSet::new();
+    let mut times = Vec::new();
+    for ms in (0..UNTIL).step_by(100) {
+        if flap.is_some_and(|flap| ms > 0 && ms % flap == 0) {
+            d.attachment_down(at(ms), ATTACHMENT);
+            d.attachment_up(at(ms), ATTACHMENT, addrs("me")?);
+        }
+        for peer in (2..=live).filter(|peer| is_heard(ms, *peer)) {
+            let announce = key(peer)?.sign_announce(ms + 1, addrs("somewhere")?);
+            d.receive(at(ms), ATTACHMENT, &announce.as_announce().encode());
+        }
+        while let Some(&(due, peer)) = fails.first().filter(|(due, _)| *due <= ms) {
+            fails.remove(&(due, peer));
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+        d.handle_timeout(at(ms));
+        for peer in dialed_on(&mut d) {
+            fails.insert((ms + DEAD_DIAL_MS, peer));
+            if peer == on(id(live)) {
+                times.push(ms);
+            }
+        }
+    }
+    times.push(UNTIL);
+    let gaps: Vec<u64> = times
+        .iter()
+        .skip(1)
+        .zip(&times)
+        .map(|(b, a)| b - a)
+        .collect();
+    let reviews = match topology {
+        Topology::Fixed => 0,
+        Topology::Adaptive => 40 * REVIEW_AT_MOST_MS,
+    };
+    let turns = if flap.is_some() { 6 } else { 4 };
+    let longest = turns * DEAD_DIAL_MS + 1_000 + reviews;
+    assert!(
+        gaps.len() > 1 && gaps.iter().all(|gap| *gap <= longest),
+        "the live peer was dialed at {times:?}, {topology:?}"
+    );
+    Ok(())
+}
+
+/// The id of the live peer in [`live_one_keeps_its_place`].
+const LIVE: u8 = 32;
+
+/// Thirty dead peers that are each forgotten and heard again all the time are not new
+/// each time they come back: a live peer that fails too waits for no more than the four
+/// turns all of them take in ten slots.
+#[test]
+fn dead_peers_that_expire_and_come_back_keep_their_place_behind_a_live_one() -> TestResult {
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        live_one_keeps_its_place(topology, None, |ms, peer| {
+            if peer == LIVE {
+                ms % 5_000 == 0
+            } else {
+                ms >= 5_000 && (ms + u64::from(peer) * 600) % 20_000 == 0
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// An attachment that goes and comes back starts no new round of dials: every peer keeps
+/// its place there, so those of low ids do not go first each time.
+#[test]
+fn an_attachment_that_comes_back_keeps_the_place_of_every_peer_on_it() -> TestResult {
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        live_one_keeps_its_place(topology, Some(25_000), |ms, _| ms % 5_000 == 0)?;
+    }
     Ok(())
 }

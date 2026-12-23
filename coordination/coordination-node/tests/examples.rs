@@ -2,8 +2,8 @@ use std::error::Error;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, DEFAULT_SEND_WINDOW, Discovery, EntityId, EntityKind, MemberRecord,
-    MeshConfig, MeshId, NewEntity, Outcome, QuicConfig, SeedError, ServerEvent, TaskKind,
+    AgentEvent, CoordinationHandle, DEFAULT_SEND_WINDOW, Discovery, EntityId, EntityKind,
+    MemberRecord, MeshConfig, MeshId, NewEntity, Outcome, QuicConfig, SeedError, TaskKind,
     TaskState,
 };
 
@@ -92,12 +92,22 @@ async fn serve_an_entity_raw_and_end_each_offered_task_ok(
         )
         .await?;
     while let Some(event) = server.next().await {
-        if let ServerEvent::Offered(task) = event {
+        if let AgentEvent::Start {
+            task,
+            reply: request,
+        } = event
+        {
+            request.accept().await?;
             server
-                .update(task.id, TaskState::Running, Vec::new())
+                .report(task.author, task.id, TaskState::Running, Vec::new())
                 .await?;
             server
-                .update(task.id, TaskState::Done(Outcome::Ok), Vec::new())
+                .report(
+                    task.author,
+                    task.id,
+                    TaskState::Done(Outcome::Ok),
+                    Vec::new(),
+                )
                 .await?;
         }
     }

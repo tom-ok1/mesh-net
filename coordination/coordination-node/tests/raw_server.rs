@@ -9,8 +9,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    Cause, CoordinationHandle, EntityId, EntityKind, Error, NewEntity, NewTask, Outcome, RawServer,
-    ServerEvent, TaskKind, TaskState, TaskView, UpdateError,
+    AgentEvent, Cause, CoordinationHandle, EntityId, EntityKind, Error, Fault, NewTask, Outcome,
+    RawServer, TaskKind, TaskState, TaskView,
 };
 use messaging_link_memory::Air;
 use messaging_node::{Raw, no_beacon};
@@ -34,7 +34,7 @@ where
     let config = members::mesh_config([seed; 32], &[]);
     let node = coordination_node::start_on(
         messaging_node::start(&config, Raw(transport), Vec::new(), no_beacon)?.node,
-    )?;
+    );
     assert_eq!(node.node_id, members::id([seed; 32]));
     let handle = node.handle.clone();
     let runner = node.runner.run();
@@ -50,7 +50,13 @@ where
 
 async fn offered(server: &mut RawServer) -> TestResult<TaskView> {
     match server.next().await {
-        Some(ServerEvent::Offered(task)) => Ok(task),
+        Some(AgentEvent::Start {
+            task,
+            reply: request,
+        }) => {
+            request.accept().await?;
+            Ok(task)
+        }
         other => Err(format!("expected an offer, got {other:?}").into()),
     }
 }
@@ -76,39 +82,47 @@ async fn a_raw_server_is_offered_the_tasks_of_its_entity_only() -> TestResult {
         let record = server.publish(PUMP, LIFETIME, b"on".to_vec()).await?;
         assert_eq!(record.entity.accepts, server.kinds());
         assert_eq!(record.entity.kind, PUMP);
-        m.publish_entity_raw(NewEntity {
-            id: other.clone(),
-            kind: PUMP,
-            lifetime: LIFETIME,
-            accepts: vec![FILL],
-            live: true,
-            body: Vec::new(),
-        })
-        .await?;
-        let mut agent = m.agent().await?;
-
-        let for_other = m.create_task_raw(fill(&other)).await?;
-        let for_pump = m.create_task_raw(fill(&pump)).await?;
-        let task = offered(&mut server).await?;
-        assert_eq!(task.id, for_pump.id);
+        let mut other_server = m.serve_raw(&other, vec![FILL]).await?;
+        other_server.publish(PUMP, LIFETIME, Vec::new()).await?;
+        let ((for_other, to_agent), (for_pump, task)) = tokio::join!(
+            async { tokio::join!(m.create_task_raw(fill(&other)), offered(&mut other_server)) },
+            async { tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut server)) }
+        );
+        let (task, to_agent) = (task?, to_agent?);
+        assert_eq!(task.id, for_pump?.id);
         assert_eq!(task.spec, b"two litres");
         let none = tokio::time::timeout(PROBE, server.next()).await;
         assert!(none.is_err(), "the server was offered {none:?}");
-        let to_agent = agent.next().await.ok_or("the node stopped")?;
-        assert_eq!(to_agent.id, for_other.id);
-
+        assert_eq!(to_agent.id, for_other?.id);
         assert_eq!(
             server
-                .update(for_other.id, TaskState::Running, Vec::new())
-                .await
-                .map(drop),
-            Err(Error::Update(UpdateError::UnknownTask)),
-            "a server moved a task of another entity"
+                .report(
+                    to_agent.author,
+                    to_agent.id,
+                    TaskState::Done(Outcome::Ok),
+                    vec![]
+                )
+                .await,
+            Err(Error::Task(Fault::Forbidden))
         );
-        let running = server
-            .update(task.id, TaskState::Running, b"one litre".to_vec())
+        server
+            .report(
+                task.author,
+                task.id,
+                TaskState::Running,
+                b"one litre".to_vec(),
+            )
             .await?;
-        assert_eq!(running.state, TaskState::Running);
+        let running = loop {
+            if let Some(view) = m
+                .tasks()
+                .await?
+                .into_iter()
+                .find(|v| v.id == task.id && v.state == TaskState::Running)
+            {
+                break view;
+            }
+        };
         assert_eq!(running.detail, b"one litre");
         let again = m.serve_raw(&pump, vec![FILL]).await.map(drop);
         assert_eq!(again, Err(Error::AlreadyServed));
@@ -123,31 +137,53 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
         let pump = EntityId::new("pump")?;
         let mut server = m.serve_raw(&pump, vec![FILL]).await?;
         server.publish(PUMP, LIFETIME, Vec::new()).await?;
-        let created = m.create_task_raw(fill(&pump)).await?;
-        let task = offered(&mut server).await?;
-        server
-            .update(task.id, TaskState::Running, Vec::new())
-            .await?;
-        m.cancel_task(created.id).await?;
-        assert_eq!(
-            server.next().await,
-            Some(ServerEvent::CancelRequested(created.id))
+        let (created, task) = tokio::join!(
+            m.run_and_follow(m.node_id(), None, fill(&pump)),
+            offered(&mut server)
         );
-        let ended = server
-            .update(
+        let (mut created, task) = (created?, task?);
+        assert_eq!(created.id(), task.id);
+        server
+            .report(task.author, task.id, TaskState::Running, vec![])
+            .await?;
+        let (cancel, reply) = tokio::join!(created.cancel(), async {
+            let Some(AgentEvent::Cancel {
+                reply: request,
+                author,
+                id,
+            }) = server.next().await
+            else {
+                return Err("cancel missing".into());
+            };
+            assert_eq!((author, id), (task.author, task.id));
+            request.accept().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        });
+        reply?;
+        cancel?;
+        server
+            .report(
+                task.author,
                 task.id,
                 TaskState::Done(Outcome::Cancelled),
                 b"kept".to_vec(),
             )
             .await?;
+        assert_eq!(
+            created.try_next().await?.ok_or("no pending")?.state,
+            TaskState::Pending
+        );
+        let ended = created.try_next().await?.ok_or("no done")?;
         assert_eq!(ended.state, TaskState::Done(Outcome::Cancelled));
+        assert_eq!(ended.detail, b"kept");
         Ok(())
     })
     .await
 }
 
+/// Dropping Serve withdraws its kinds and revokes the old session. The call stays live.
 #[tokio::test(start_paused = true)]
-async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_nothing_and_refuses_later_updates()
+async fn dropping_a_raw_server_republishes_accepting_nothing_and_refuses_its_later_reports()
 -> TestResult {
     on_one_node(93, |m| async move {
         let pump = EntityId::new("pump")?;
@@ -155,19 +191,31 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         server.publish(PUMP, LIFETIME, b"on".to_vec()).await?;
         let mut client = m.task_client_raw(&pump).await?;
         client.ready(Some(PUMP), FILL).await?;
-        let mut task = client.create(FILL, LIFETIME, Vec::new()).await?;
-        let offer = offered(&mut server).await?;
+        let (task, offer) =
+            tokio::join!(client.create(FILL, LIFETIME, vec![]), offered(&mut server));
+        let (mut task, offer) = (task?, offer?);
         server
-            .update(offer.id, TaskState::Running, Vec::new())
+            .report(offer.author, offer.id, TaskState::Running, vec![])
             .await?;
+        assert_eq!(
+            task.next().await.ok_or("missing acceptance")?.state,
+            TaskState::Pending
+        );
+        assert_eq!(
+            task.next().await.ok_or("missing feedback")?.state,
+            TaskState::Running
+        );
+        let stale = server.report(offer.author, offer.id, TaskState::Done(Outcome::Ok), vec![]);
         drop(server);
-
-        let mut last = None;
-        while let Some(view) = task.next().await {
-            last = Some(view);
-        }
-        let last = last.ok_or("the task was never seen")?;
-        assert_eq!(last.state, TaskState::Done(Outcome::Failed(Cause::Agent)));
+        assert_eq!(stale.await, Err(Error::Task(Fault::Forbidden)));
+        assert_eq!(
+            m.tasks()
+                .await?
+                .first()
+                .ok_or("missing running task")?
+                .state,
+            TaskState::Running
+        );
         let records = m.entities_raw().await?;
         let [record] = records.as_slice() else {
             return Err(format!("the node holds {records:?}").into());
@@ -178,18 +226,19 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         );
         assert_eq!(record.entity.body, b"on");
 
-        let later = m.serve_raw(&pump, vec![FILL]).await?;
-        let refused = later
-            .update(offer.id, TaskState::Done(Outcome::Ok), Vec::new())
-            .await
-            .map(drop);
-        assert!(
-            matches!(
-                refused,
-                Err(Error::Update(UpdateError::InvalidTransition { .. }))
-            ),
-            "{refused:?}"
+        let mut later = m.serve_raw(&pump, vec![FILL]).await?;
+        assert!(tokio::time::timeout(PROBE, later.next()).await.is_err());
+        let failed = TaskState::Done(Outcome::Failed(Cause::Application));
+        assert!(tokio::time::timeout(PROBE, task.try_next()).await.is_err());
+        assert_eq!(
+            m.tasks().await?.first().ok_or("missing call")?.state,
+            TaskState::Running
         );
+        later.report(offer.author, offer.id, failed, vec![]).await?;
+        let ended = task.try_next().await?.ok_or("missing completion")?;
+        assert_eq!((ended.id, ended.state), (offer.id, failed));
+        assert!(task.try_next().await?.is_none());
+        assert!(m.tasks().await?.is_empty());
         Ok(())
     })
     .await
@@ -219,14 +268,18 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
         let record = client.ready(Some(PUMP), FILL).await?;
         assert_eq!(record.entity.accepts, vec![FILL]);
 
-        let mut task = client.create(FILL, LIFETIME, b"spec".to_vec()).await?;
+        let (task, offer) = tokio::join!(
+            client.create(FILL, LIFETIME, b"spec".to_vec()),
+            offered(&mut server)
+        );
+        let (mut task, offer) = (task?, offer?);
         assert_eq!(task.view().spec, b"spec");
         let first = task.next().await.ok_or("no first view")?;
         assert_eq!(first.state, TaskState::Pending);
-        let offer = offered(&mut server).await?;
+
         assert_eq!(offer.id, task.id());
         server
-            .update(offer.id, TaskState::Running, b"half".to_vec())
+            .report(offer.author, offer.id, TaskState::Running, b"half".to_vec())
             .await?;
         let running = task.next().await.ok_or("no RUNNING view")?;
         assert_eq!(
@@ -234,7 +287,12 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
             (TaskState::Running, b"half".to_vec())
         );
         server
-            .update(offer.id, TaskState::Done(Outcome::Ok), b"full".to_vec())
+            .report(
+                offer.author,
+                offer.id,
+                TaskState::Done(Outcome::Ok),
+                b"full".to_vec(),
+            )
             .await?;
         let done = task.next().await.ok_or("no DONE view")?;
         assert_eq!(
@@ -247,25 +305,226 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
     .await
 }
 
+/// An undecided Start fails with Unavailable. A replacement receives only a fresh Start.
 #[tokio::test(start_paused = true)]
-async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -> TestResult {
+async fn closing_a_server_fails_an_undecided_start_and_the_next_server_gets_only_fresh_ones()
+-> TestResult {
     on_one_node(95, |m| async move {
         let pump = EntityId::new("pump")?;
         let mut server = m.serve_raw(&pump, vec![FILL]).await?;
         server.publish(PUMP, LIFETIME, Vec::new()).await?;
-        let mut agent = m.agent().await?;
-        let task = m.create_task_raw(fill(&pump)).await?;
-        assert_eq!(offered(&mut server).await?.id, task.id);
-        assert!(tokio::time::timeout(PROBE, agent.next()).await.is_err());
+        assert!(matches!(
+            m.serve_raw(&pump, vec![FILL]).await,
+            Err(Error::AlreadyServed)
+        ));
+        let mut pending = Box::pin(m.create_task_raw(fill(&pump)));
+        let task = tokio::select! {
+            result = &mut pending => return Err(format!("premature acceptance {result:?}").into()),
+            event = server.next() => match event {
+                Some(AgentEvent::Start { task, .. }) => task,
+                _ => return Err("missing start".into()),
+            },
+        };
         drop(server);
-        assert_eq!(agent.next().await.ok_or("no reoffer")?.id, task.id);
+        assert_eq!(pending.await, Err(Error::Task(Fault::Unavailable)));
+        assert!(m.tasks().await?.is_empty());
         let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
-        assert_eq!(offered(&mut replacement).await?.id, task.id);
         assert!(
             tokio::time::timeout(PROBE, replacement.next())
                 .await
                 .is_err()
         );
+        replacement.publish(PUMP, LIFETIME, vec![]).await?;
+        let (retry, offer) =
+            tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
+        let offer = offer?;
+        assert_eq!(retry?.id, offer.id);
+        assert_ne!(task.id, offer.id);
+        assert!(
+            tokio::time::timeout(PROBE, replacement.next())
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_start_allows_publish_and_only_the_current_agent_can_reply() -> TestResult {
+    on_one_node(96,|m|async move{
+        let pump=EntityId::new("pump")?;
+        let other=EntityId::new("other")?;
+        let mut server=m.serve_raw(&pump,vec![FILL]).await?;
+        server.publish(PUMP,LIFETIME,vec![]).await?;
+        let mut start=Box::pin(m.create_task_raw(fill(&pump)));
+        let request=tokio::select!{
+            result=&mut start=>return Err(format!("premature grant {result:?}").into()),
+            offer=server.next()=>match offer{Some(AgentEvent::Start{reply: request,..})=>request,_=>return Err("missing request".into())}
+        };
+        let mut peer=m.serve_raw(&other,vec![FILL]).await?;
+        let record=peer.publish(PUMP,LIFETIME,b"online".to_vec()).await?;
+        assert!(m.entities_raw().await?.contains(&record));
+        let (other_call,other_offer)=tokio::join!(m.create_task_raw(fill(&other)),offered(&mut peer));
+        let other_task=other_call?;
+        assert_eq!(other_task.id,other_offer?.id);
+        peer.report(other_task.author,other_task.id,TaskState::Done(Outcome::Ok),vec![]).await?;
+        assert!(tokio::time::timeout(PROBE,&mut start).await.is_err());
+        request.reject().await?;
+        assert_eq!(start.await,Err(Error::Task(Fault::Rejected)));
+        assert!(m.tasks().await?.is_empty());
+        drop(server);
+        let mut replacement=m.serve_raw(&pump,vec![FILL]).await?;
+        assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
+        Ok(())
+    }).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_an_unanswered_offer_releases_the_caller_without_closing_serve() -> TestResult {
+    on_one_node(97, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut start = Box::pin(m.create_task_raw(fill(&pump)));
+        let offer = tokio::select! {
+            r = &mut start => return Err(format!("premature result {r:?}").into()),
+            event = server.next() => event.ok_or("missing start")?,
+        };
+        assert!(matches!(offer, AgentEvent::Start { .. }));
+        drop(offer);
+        assert_eq!(
+            tokio::time::timeout(PROBE, start).await?,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let (next, accepted) = tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut server));
+        assert_eq!(next?.id, accepted?.id);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_serve_revokes_even_an_offer_held_by_another_future() -> TestResult {
+    on_one_node(98, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut start = Box::pin(m.create_task_raw(fill(&pump)));
+        let offer = tokio::select! {
+            r = &mut start => return Err(format!("premature result {r:?}").into()),
+            event = server.next() => event.ok_or("missing start")?,
+        };
+        let AgentEvent::Start { reply, .. } = offer else {
+            return Err("missing start".into());
+        };
+        drop(server);
+        assert_eq!(
+            tokio::time::timeout(PROBE, start).await?,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        replacement.publish(PUMP, LIFETIME, vec![]).await?;
+        assert_eq!(reply.accept().await, Err(Error::Task(Fault::Unavailable)));
+        let (next, accepted) =
+            tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
+        assert_eq!(next?.id, accepted?.id);
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn an_agent_cannot_copy_a_responder() {
+    trait Unique<Marker> {
+        fn check() {}
+    }
+    impl<T> Unique<()> for T {}
+    struct Duplicable;
+    impl<T: Clone> Unique<Duplicable> for T {}
+    <coordination_node::AgentResponder as Unique<_>>::check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_requires_local_submission() -> TestResult {
+    on_one_node(11, |m| async move {
+        let s = m.serve_raw(&EntityId::new("pump")?, vec![FILL]).await?;
+        assert_eq!(
+            s.report(
+                members::id([12; 32]),
+                coordination_node::TaskId::from_bytes([9; 16]),
+                TaskState::Running,
+                vec![]
+            )
+            .await,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        Ok(())
+    })
+    .await
+}
+#[tokio::test(start_paused = true)]
+async fn closing_serve_before_commit_revokes_a_queued_decision() -> TestResult {
+    on_one_node(98, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut start = Box::pin(m.create_task_raw(fill(&pump)));
+        let offer = tokio::select! {
+            r = &mut start => return Err(format!("premature result {r:?}").into()),
+            event = server.next() => event.ok_or("missing start")?,
+        };
+        let AgentEvent::Start { reply, .. } = offer else {
+            return Err("missing start".into());
+        };
+        let mut decision = Box::pin(reply.accept());
+        tokio::select! {
+            biased;
+            result = &mut decision => return Err(format!("premature Ack {result:?}").into()),
+            () = std::future::ready(()) => {}
+        }
+        drop(server);
+        assert_eq!(
+            tokio::time::timeout(PROBE, start).await?,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        replacement.publish(PUMP, LIFETIME, vec![]).await?;
+        assert_eq!(decision.await, Err(Error::Task(Fault::Unavailable)));
+        let (next, accepted) =
+            tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
+        assert_eq!(next?.id, accepted?.id);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_one_entitys_server_leaves_the_offers_of_another() -> TestResult {
+    on_one_node(97, |m| async move {
+        let (pump, valve) = (EntityId::new("pump")?, EntityId::new("valve")?);
+        let mut closing = m.serve_raw(&pump, vec![FILL]).await?;
+        closing.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut staying = m.serve_raw(&valve, vec![FILL]).await?;
+        staying.publish(PUMP, LIFETIME, vec![]).await?;
+        let decide = async {
+            let refused = closing.next().await.ok_or("no offer for the pump")?;
+            let Some(AgentEvent::Start { reply, .. }) = staying.next().await else {
+                return Err("no offer for the valve".into());
+            };
+            drop(closing);
+            m.counters().await?;
+            drop(refused);
+            Ok::<_, Box<dyn std::error::Error>>(reply.accept().await)
+        };
+        let (gone, kept, decision) = tokio::join!(
+            m.create_task_raw(fill(&pump)),
+            m.create_task_raw(fill(&valve)),
+            decide
+        );
+        assert_eq!(gone.map(|t| t.id), Err(Error::Task(Fault::Unavailable)));
+        assert_eq!(decision?, Ok(()));
+        assert_eq!(kept?.assignee, valve);
         Ok(())
     })
     .await

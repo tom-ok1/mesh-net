@@ -1424,6 +1424,35 @@ fn a_peer_a_dead_static_address_reached_is_dialed_when_discovered_until_the_addr
     Ok(())
 }
 
+/// An upgrade is the link the higher id dials to a linked peer on another attachment. That
+/// it failed is forgotten there once the peer is heard there again.
+#[test]
+fn the_higher_id_forgets_the_failure_of_an_upgrade_once_it_hears_the_peer_again() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(low);
+    let at = Time::from_millis;
+    let mut d = peering_side_with(high, &[1, 2], adaptive())?;
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
+    d.receive(at(10), ATTACHMENT2, &announcement(low, 5, "signed")?);
+    assert!(d.link_up(at(20), link(1), peer, ATTACHMENT, LinkKind::Accepted));
+    d.handle_timeout(at(20));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(ATTACHMENT2, b"signed".to_vec())]
+    );
+    d.dial_failed(at(30), DialTarget::Peer(elsewhere(peer)));
+    d.link_down(at(40), link(1));
+    let failed = |d: &PeeringSide, now| {
+        let candidates = d.core.peering(now);
+        let failed = candidates.iter().filter(|on| on.last_failure.is_some());
+        failed.map(|on| on.attachment).collect::<Vec<_>>()
+    };
+    assert_eq!(failed(&d, at(40)), [ATTACHMENT2]);
+    d.receive(at(3_000), ATTACHMENT2, &announcement(low, 6, "signed")?);
+    assert_eq!(failed(&d, at(3_000)), []);
+    Ok(())
+}
+
 /// The links `d` is told to close, each of which then ends, and what else it does until `to`.
 fn closing(d: &mut PeeringSide, from: Time, to: Time) -> (Vec<LinkId>, Vec<PeeringOutput>) {
     let (mut closed, mut others) = (Vec::new(), Vec::new());

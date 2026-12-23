@@ -24,14 +24,14 @@ pub use messaging_link_quinn::{
     InterfaceRule, Sockets, ThisHost, Unheard, Unheld, addresses, attach,
 };
 pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
-pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
+pub use messaging_runtime::{Notice, Notices, Responder, Response, Responses, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
-    CandidateSource, CandidateState, CapacityError, ChannelId, Cost, Counters, DialFailure, Event,
-    ExtraCost, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN,
-    MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging, NextEvent, NodeId, Pattern, PeerCandidate,
-    RequestError, RequestId, ResponseToken, Route, RuntimeError, StatedAttachment, StatedLink,
-    Status, Topic,
+    CandidateSource, CandidateState, CapacityError, ChannelId, Cost, Counters, DialFailure,
+    ExtraCost, IncomingEvent as Event, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
+    MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging, NextEvent, NodeId, Pattern,
+    PeerCandidate, ReplyError, ReplyHandle, RequestError, RequestId, ResponseScope, Route,
+    RuntimeError, StatedAttachment, StatedLink, Status, Topic,
 };
 pub use seeds::UndialableSeed;
 

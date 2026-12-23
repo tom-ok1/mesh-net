@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
 pub use messaging_proto::{
-    AttachmentId, ChannelId, Config, Cost, Counters, Diagnostic, Event, ExtraCost,
+    AttachmentId, ChannelId, Config, Cost, Counters, Diagnostic, Event, ExtraCost, IncomingEvent,
     LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PeeringConfig,
     PublishDrop, RequestError, RequestId, ResponseToken, Run, SplitMix64, Time, Timeout,
     Unroutable,
@@ -146,16 +146,16 @@ impl fmt::Debug for DataFaultHook {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Arrival {
     pub node: usize,
-    pub event: Event,
+    pub event: IncomingEvent,
 }
 
 impl Arrival {
     #[must_use]
-    pub fn new(node: usize, event: Event) -> Self {
+    pub fn new(node: usize, event: IncomingEvent) -> Self {
         Self { node, event }
     }
 
@@ -760,17 +760,45 @@ impl Sim {
         Ok(())
     }
 
-    pub fn respond(
+    pub fn set_reply_reservation(&mut self, at: usize, bytes: usize) -> Result<(), Violation> {
+        self.node_mut(at)?.set_reply_reservation(bytes);
+        Ok(())
+    }
+
+    pub fn assign_reply(
         &mut self,
         at: usize,
-        token: ResponseToken,
+        handle: &messaging_proto::ReplyHandle,
+        scope: messaging_proto::ResponseScope,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        Ok(self.node_mut(at)?.assign_reply(now, handle, scope)?)
+    }
+
+    pub fn close_reply_scope(
+        &mut self,
+        at: usize,
+        scope: messaging_proto::ResponseScope,
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
         let now = self.now;
-        self.node_mut(at)?.respond(now, token, payload)?;
+        let result = self.node_mut(at)?.close_reply_scope(now, scope, &payload);
         self.drain(at);
-        Ok(())
+        Ok(result?)
+    }
+
+    pub fn respond(
+        &mut self,
+        at: usize,
+        handle: messaging_proto::ReplyHandle,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = Payload::new(payload.to_vec())?;
+        let now = self.now;
+        let result = self.node_mut(at)?.respond(now, handle, payload);
+        self.drain(at);
+        Ok(result?)
     }
 
     pub fn open_channel(
@@ -881,11 +909,11 @@ impl Sim {
         self.drain(i);
     }
 
-    pub fn poll_event(&mut self, i: usize) -> Option<Event> {
+    pub fn poll_event(&mut self, i: usize) -> Option<IncomingEvent> {
         let node = self.nodes.get_mut(i)?;
-        let event = node.core.poll_event()?;
-        node.waiting = node.waiting.saturating_sub(1);
-        Some(event)
+        let event = node.core.poll_event(self.now);
+        node.waiting = node.core.events().len();
+        event
     }
 
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
@@ -1089,7 +1117,7 @@ impl Sim {
                 node.published
                     .push((*origin, topic.clone(), payload.clone()));
             }
-            node.events.push((now, event.clone()));
+            node.events.push((now, event.snapshot()));
         }
     }
 
@@ -1314,6 +1342,7 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
                 tally.requests_timed_out_early += 1;
             }
         }
+        Diagnostic::IncomingFull { .. } => tally.incoming_requests_full += 1,
         Diagnostic::Retransmitted { .. } => tally.request_retransmissions += 1,
         Diagnostic::Relayed { .. } => {}
         Diagnostic::PublishDropped { .. } => tally.publishes_dropped += 1,
@@ -1366,6 +1395,7 @@ fn on_wire(mut diagnostic: Diagnostic, wire: impl Fn(LinkId) -> LinkId) -> Diagn
         | Diagnostic::CopyExpired { .. }
         | Diagnostic::CopyEnded { .. }
         | Diagnostic::NoSubscriber { .. }
+        | Diagnostic::IncomingFull { .. }
         | Diagnostic::LinkRefused { .. } => {}
     }
     diagnostic

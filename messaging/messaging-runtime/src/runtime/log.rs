@@ -252,6 +252,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             } => {
                 self.timed_out.insert(request, reason);
             }
+            Diagnostic::IncomingFull { src, request } => {
+                tracing::debug!(target: TARGET, %src, request = request.as_raw(), "incoming request cache full");
+            }
             Diagnostic::Retransmitted { request, dst, link } => {
                 self.retransmitted(request, dst, link);
             }
@@ -362,6 +365,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::StaleResponse { .. }
             | Diagnostic::StaleNotification { .. }
             | Diagnostic::TimedOut { .. }
+            | Diagnostic::IncomingFull { .. }
             | Diagnostic::Retransmitted { .. }
             | Diagnostic::PublishDropped { .. }
             | Diagnostic::LsaReplaced { .. }
@@ -463,6 +467,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::StaleResponse { .. }
             | Diagnostic::StaleNotification { .. }
             | Diagnostic::TimedOut { .. }
+            | Diagnostic::IncomingFull { .. }
             | Diagnostic::Retransmitted { .. }
             | Diagnostic::LsaRequested { .. }
             | Diagnostic::LsaRequestAnswered { .. }
