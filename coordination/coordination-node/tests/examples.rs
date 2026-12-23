@@ -69,8 +69,7 @@ fn two_generated_seeds_differ() -> Result<(), SeedError> {
 }
 
 #[test]
-fn a_new_config_uses_every_interface_discovers_and_has_the_default_tuning()
--> Result<(), Box<dyn Error>> {
+fn a_new_config_dials_nothing_discovers_and_has_the_default_tuning() -> Result<(), Box<dyn Error>> {
     let config = QuicConfig::new("[::]:7300".parse()?);
     assert_eq!(config.interfaces, []);
     assert_eq!(Discovery::default(), Discovery::LINK_LOCAL);
