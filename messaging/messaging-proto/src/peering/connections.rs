@@ -89,8 +89,14 @@ impl Connections {
     fn place_seeds(&mut self, now: Time, known: &Known) {
         let on = known.attached();
         let fresh = self.fresh(now);
-        self.seeds
-            .retain(|(_, attachment), _| on.contains(attachment));
+        let mut lost = BTreeSet::new();
+        self.seeds.retain(|(id, attachment), seed| {
+            let stays = on.contains(attachment);
+            if !stays && seed.reached.is_some() {
+                lost.insert(*id);
+            }
+            stays
+        });
         for id in (0..self.statics).map(StaticId) {
             for attachment in &on {
                 self.seeds.entry((id, *attachment)).or_insert_with(|| {
@@ -103,6 +109,11 @@ impl Connections {
             DialTarget::Static { attachment, .. } => on.contains(attachment),
             DialTarget::Peer(_) => true,
         });
+        for id in lost {
+            if !self.answers(id) {
+                self.retry_seed(now, id);
+            }
+        }
     }
 
     pub(super) fn rerouted(&mut self, surroundings: &Surroundings<'_>) {
@@ -296,7 +307,7 @@ impl Connections {
         }
         self.due_now(now, DialTarget::Peer(peer));
         if neighbours(links, peer.attachment).is_empty() {
-            self.retry_unproven(now, peer.attachment, known);
+            self.retry_unproven(now, known, |on| on.attachment == peer.attachment);
         }
         Ok(Link::new(self.me, peer, kind, now))
     }
@@ -355,6 +366,9 @@ impl Connections {
         if known.is_found(peer) {
             self.leave_first_dial_to_lower(now, peer);
             self.bring_untried_forward(now, peer, known);
+        }
+        if !links.iter().any(|(_, left)| left.peer == peer.peer) {
+            self.retry_unproven(now, known, |on| on.peer == peer.peer);
         }
         Some(peer)
     }
@@ -450,14 +464,14 @@ impl Connections {
                 schedule.start_over(fresh);
             }
         }
-        self.retry_unproven(now, attachment, known);
+        self.retry_unproven(now, known, |on| on.attachment == attachment);
     }
 
-    fn retry_unproven(&mut self, now: Time, attachment: AttachmentId, known: &Known) {
+    fn retry_unproven(&mut self, now: Time, known: &Known, retried: impl Fn(PeerOn) -> bool) {
         let backoff_ms = self.config.backoff_min_ms;
         for (target, schedule) in &mut self.targets {
             if let DialTarget::Peer(peer) = target
-                && peer.attachment == attachment
+                && retried(*peer)
                 && schedule.failed.is_some()
                 && is_unproven(*peer, schedule, known)
             {

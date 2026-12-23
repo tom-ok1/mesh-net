@@ -1116,6 +1116,62 @@ fn a_seed_that_answers_elsewhere_is_dialed_less_and_less_where_it_never_did() ->
     Ok(())
 }
 
+/// The attachment a seed answered from goes away, with its link. The seed answers nowhere
+/// then, so the other attachment, which had backed off, dials it at once and often.
+#[test]
+fn a_seed_is_dialed_soon_from_the_attachment_that_is_left() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    d.dial_failed(Time::ZERO, seed_there(seed));
+    let kind = LinkKind::Dialed(at_seed(seed));
+    assert!(d.link_up(Time::ZERO, link(1), id(2), ATTACHMENT, kind));
+    d.link_adjacent(Time::ZERO, link(1));
+    let gone = 2 * 60 * 60 * 1_000;
+    let before = fails_seeds(&mut d, 0, gone, ATTACHMENT2);
+    let last = before.last().ok_or("never dialed")?;
+    assert!(gone - last > CONFIG.probe_max_ms, "not backed off");
+    d.attachment_down(at(gone), ATTACHMENT);
+    let after = fails_seeds(&mut d, gone, gone + 60_000, ATTACHMENT2);
+    assert_eq!(after.first(), Some(&gone));
+    assert!(
+        longest_gap(&after) <= Some(CONFIG.probe_max_ms + 100),
+        "{after:?}"
+    );
+    Ok(())
+}
+
+/// The same for a peer whose address on the other attachment is known from its statements
+/// alone: as the last link to it ends, that address is dialed at once.
+#[test]
+fn a_stated_address_is_dialed_as_the_last_link_to_the_peer_ends() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = linked_beside_a_routed_attachment(low, high, &[1, 2], CONFIG)?;
+    let states = table(&[(ATTACHMENT2, &["there"], &[])])?;
+    d.states(Time::ZERO, link(1), (high, 1, u32::MAX), states)?;
+    let mut dialed = Vec::new();
+    let fails = |d: &mut PeeringSide, now: u64, dialed: &mut Vec<u64>| {
+        d.handle_timeout(at(now));
+        for (attachment, _) in dialed_at(&drain(d), id(high)) {
+            assert_eq!(attachment, ATTACHMENT2);
+            d.dial_failed(at(now), DialTarget::Peer(elsewhere(id(high))));
+            dialed.push(now);
+        }
+    };
+    let gone = 2 * 60 * 60 * 1_000;
+    for now in (0..gone).step_by(100) {
+        fails(&mut d, now, &mut dialed);
+    }
+    let last = *dialed.last().ok_or("never dialed")?;
+    assert!(gone - last > 1_000, "not backed off");
+    dialed.clear();
+    d.link_down(at(gone), link(1));
+    fails(&mut d, gone, &mut dialed);
+    assert_eq!(dialed, [gone]);
+    Ok(())
+}
+
 /// Where a seed answered before, it is dialed as often as ever, though it still answers from
 /// the other attachment: this is how the second link comes back after an outage.
 #[test]
