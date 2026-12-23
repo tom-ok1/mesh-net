@@ -248,6 +248,10 @@ impl Known {
         found
     }
 
+    pub(super) fn has_announced(&self, peer: NodeId) -> bool {
+        self.announced.contains_key(&peer)
+    }
+
     pub(super) fn announced_an_address(&self, peer: NodeId) -> bool {
         self.announced(peer).next().is_some()
     }

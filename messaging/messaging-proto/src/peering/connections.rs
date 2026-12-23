@@ -125,12 +125,16 @@ impl Connections {
                 failed: schedule.failed.is_some() && !known.is_found(*peer),
             })
         });
+        let present = known
+            .peers()
+            .filter(|peer| known.has_announced(**peer) || surroundings.reachable.contains(*peer))
+            .count();
         let releasable = self.releasable(now, links);
         let releases = adaptive.review(
             next,
             self.me,
             surroundings,
-            known.peers().count(),
+            present,
             candidates,
             &releasable,
         );

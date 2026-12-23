@@ -7,10 +7,10 @@ use crate::{
     dials, drain, id, key, link, peering_side, peering_side_with, run, two_seeds_low_first,
 };
 use messaging_proto::{
-    AttachmentId, CandidateSource, DialFailure, DialTarget, LinkKind, PeeringConfig, Preference,
-    Time, Topology,
+    AttachmentId, CandidateSource, DialFailure, DialTarget, LinkId, LinkKind, PeeringConfig,
+    Preference, Time, Topology,
 };
-use messaging_wire::{AddrList, NodeId};
+use messaging_wire::{AddrList, Frame, Hello, NeighborList, NodeId, Subscriptions};
 
 /// How long the higher id leaves the first dial to the lower.
 const PATIENCE_MS: u64 = CONFIG.select_hold_ms + CONFIG.announce_interval_ms;
@@ -1322,5 +1322,94 @@ fn announcers_that_cannot_be_dialed_do_not_starve_a_found_peer_that_failed() -> 
     let longest = made.windows(2).map(|two| two[1] - two[0]).max();
     assert!(made.len() >= 6, "{made:?}");
     assert!(longest <= Some(20_000), "{made:?}");
+    Ok(())
+}
+
+/// Node `me` of the adaptive topology and the members `online`, each linked to every
+/// other: they say so in their LSAs and offer to release their link to `me`, whose
+/// number is the seed of the peer.
+fn meshed(me: u8, online: &[u8], trust: &[u8]) -> TestResult<PeeringSide> {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        ..CONFIG
+    };
+    let mut d = peering_side_with(me, trust, config)?;
+    let offer = Frame::Hello(Hello {
+        heard: true,
+        release: true,
+    });
+    for peer in online.iter().copied().filter(|peer| *peer != me) {
+        let number = link(u64::from(peer));
+        assert!(d.link_up(Time::ZERO, number, id(peer), None, LinkKind::Accepted));
+        let given = d.given.get(&number).copied().ok_or("no link")?;
+        let others = online.iter().filter(|other| **other != peer);
+        let lsa = key(peer)?.sign_lsa(
+            1,
+            1,
+            NeighborList::new(others.map(|other| id(*other)))?,
+            Subscriptions::default(),
+            u32::MAX,
+        );
+        d.core.receive(Time::ZERO, given, &offer.encode());
+        d.core
+            .receive(Time::ZERO, given, &Frame::Lsa(lsa.into_lsa()).encode());
+    }
+    Ok(d)
+}
+
+/// Runs `d` for a minute in which a beacon lists `found` every five seconds, ending
+/// each link it closes and failing each dial, and returns the links it closed and the
+/// peers it dialed.
+fn listing(d: &mut PeeringSide, found: &[u8]) -> TestResult<(Vec<LinkId>, Vec<NodeId>)> {
+    let (mut closed, mut dialed) = (Vec::new(), Vec::new());
+    for ms in (0..60_000).step_by(100) {
+        if ms % 5_000 == 0 {
+            for peer in found {
+                d.found(at(ms), ATTACHMENT, id(*peer), addrs("found")?);
+            }
+        }
+        d.handle_timeout(at(ms));
+        let outputs = drain(d);
+        for output in &outputs {
+            if let PeeringOutput::Close { link } = output {
+                closed.push(*link);
+                d.link_down(at(ms), *link);
+            }
+        }
+        for (peer, _) in dials(&outputs) {
+            dialed.push(peer);
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+    }
+    Ok((closed, dialed))
+}
+
+/// Eight members are few enough to link each to every other. A ninth that a beacon
+/// lists and nobody reaches does not make them too many.
+#[test]
+fn an_offline_member_a_beacon_lists_closes_no_link_of_a_full_mesh() -> TestResult {
+    let online: Vec<u8> = (1..=8).collect();
+    let trust: Vec<u8> = (1..=9).collect();
+    for me in &online {
+        let mut d = meshed(*me, &online, &trust)?;
+        for peer in online.iter().filter(|peer| *peer != me) {
+            d.receive(Time::ZERO, ATTACHMENT, &announcement(*peer, 1, "signed")?);
+        }
+        let (closed, dialed) = listing(&mut d, &[9])?;
+        assert_eq!(closed, [], "closed by {me}");
+        assert!(dialed.contains(&id(9)), "{me} never tried the ninth");
+    }
+    Ok(())
+}
+
+/// A mesh that only beacons made known counts the members it reaches over others: a
+/// node that released links down to few neighbours does not dial them back.
+#[test]
+fn a_mesh_known_from_beacons_alone_does_not_dial_back_the_links_it_released() -> TestResult {
+    let online: Vec<u8> = (1..=12).collect();
+    let mut d = meshed(1, &online, &online)?;
+    let (closed, dialed) = listing(&mut d, &online)?;
+    assert!(closed.len() >= 4, "released only {closed:?}");
+    assert_eq!(dialed, []);
     Ok(())
 }
