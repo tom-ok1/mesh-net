@@ -61,6 +61,10 @@ impl AddressRange {
         self.first.is_ipv4() == ip.is_ipv4() && Self::around(ip, self.prefix).first == self.first
     }
 
+    pub(crate) fn is_ipv4(&self) -> bool {
+        self.first.is_ipv4()
+    }
+
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.contains(other.first) || other.contains(self.first)

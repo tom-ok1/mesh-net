@@ -483,6 +483,21 @@ async fn a_list_of_networks_no_node_can_start_with_is_refused_with_the_reason() 
         (every_address, "[ff02::1]:7300", "is no address of a node"),
         (
             every_address,
+            "255.255.255.255:7300",
+            "is no address of a node",
+        ),
+        (
+            every_address,
+            "[::ffff:0.0.0.0]:7300",
+            "is no address of a node",
+        ),
+        (
+            every_address,
+            "[::ffff:224.0.0.1]:7300",
+            "is no address of a node",
+        ),
+        (
+            every_address,
             "[fe80::1%3]:7300",
             "differs from machine to machine",
         ),
@@ -513,6 +528,32 @@ fn refused_with(quic: QuicConfig, seeds: Vec<Seed>, needle: &str) -> TestResult 
     let refused = start(&config(0), quic, seeds, no_beacon);
     let refused = refused.err().ok_or("started")?.to_string();
     assert!(refused.contains(&said), "{refused}");
+    Ok(())
+}
+
+/// Without a list a seed is this node's own, so it may name an interface by its number.
+#[tokio::test]
+async fn a_seed_no_node_has_is_refused_without_a_list_of_networks_too() -> TestResult {
+    for (listen, at, needle) in [
+        ("[::]:7300", "0.0.0.0:0", "has no port"),
+        ("[::]:7300", "0.0.0.0:7300", "is no address of a node"),
+        (
+            "[::]:7300",
+            "255.255.255.255:7300",
+            "is no address of a node",
+        ),
+        (
+            "10.0.0.7:7300",
+            "[2001:db8::1]:7300",
+            "listens on IPv4 alone",
+        ),
+    ] {
+        let at: SocketAddr = at.parse()?;
+        let quic = QuicConfig::new(listen.parse()?);
+        refused_with(quic, vec![at.into()], needle)?;
+    }
+    let scoped: SocketAddr = "[fe80::1%3]:7300".parse()?;
+    QuicConfig::new("[::]:7300".parse()?).validate(&[scoped.into()])?;
     Ok(())
 }
 

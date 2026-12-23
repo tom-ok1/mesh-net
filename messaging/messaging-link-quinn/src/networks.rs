@@ -248,11 +248,22 @@ pub fn validate_networks(networks: &[Network], listen: SocketAddr) -> Result<(),
                 "the network {name} has neither interfaces nor addresses, so no node is on it"
             )));
         }
+        if takes_ipv4_alone(listen) && is_found_by_ipv6_alone(network) {
+            return Err(NetworksError::new(format_args!(
+                "the network {name} has IPv6 addresses alone, and the node listens on {listen}, \
+                 IPv4 alone, so no node is on it: listen on [::]:{}",
+                listen.port()
+            )));
+        }
         for other in networks.iter().take(place) {
             both_claim(other, network)?;
         }
     }
     Ok(())
+}
+
+fn is_found_by_ipv6_alone(network: &Network) -> bool {
+    network.interfaces.is_empty() && !network.addresses.iter().any(AddressRange::is_ipv4)
 }
 
 fn both_claim(one: &Network, other: &Network) -> Result<(), NetworksError> {

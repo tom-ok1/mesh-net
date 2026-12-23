@@ -774,6 +774,14 @@ mod tests {
             ),
             (one("seeds = [\"10.0.0.1\"]"), &["line 4"]),
             (one("seeds = [\"10.0.0.1:0\"]"), &["10.0.0.1:0", "wire"]),
+            (
+                one("seeds = [\"255.255.255.255:7300\"]"),
+                &["255.255.255.255:7300", "wire", "no address of a node"],
+            ),
+            (
+                one("seeds = [\"[::ffff:0.0.0.0]:7300\"]"),
+                &["[::ffff:0.0.0.0]:7300", "wire", "no address of a node"],
+            ),
             (one("seeds = [\"[fe80::1%2]:7300\"]"), &["wire", "machine"]),
             (
                 one("addresses = [\"10.0.0.0/33\"]"),
@@ -899,6 +907,10 @@ mod tests {
         assert_eq!(run.quic.networks, Networks::Unlisted);
         assert_eq!(run.discovery, Discoveries::default());
         assert_eq!(run.dial, [seed("default=10.0.0.2:7300")]);
+
+        let refused = resolved(dialing(&["0.0.0.0:0"]), NODE).unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("the seed 0.0.0.0:0 of"), "{refused}");
 
         for (seed, text) in [("radio=10.0.0.2:7300", NODE), ("10.0.0.2:7300", &text)] {
             let refused = resolved(dialing(&[seed]), text).unwrap_err().to_string();

@@ -302,6 +302,26 @@ fn a_range_that_is_none_is_refused_and_one_with_host_bits_says_what_was_meant() 
     Ok(())
 }
 
+/// Such a network is found by an address the node opens no socket on.
+#[test]
+fn a_network_of_ipv6_addresses_alone_is_refused_where_the_node_listens_on_ipv4() -> TestResult {
+    let (both, ipv4) = ("[::]:7300".parse()?, "0.0.0.0:7300".parse()?);
+    let only = [network("wan", &[], &["fd00::/8", "2001:db8::/32"])?];
+    validate_networks(&only, both)?;
+    let refused = validate_networks(&only, ipv4).err().ok_or("taken")?;
+    let refused = refused.to_string();
+    for needle in ["network wan ", "0.0.0.0:7300", "[::]:7300"] {
+        assert!(refused.contains(needle), "{needle}: {refused}");
+    }
+    for reachable in [
+        network("wan", &[], &["fd00::/8", "10.0.0.0/8"])?,
+        network("wan", &["wwan0"], &["fd00::/8"])?,
+    ] {
+        validate_networks(&[reachable], ipv4)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn a_list_of_networks_that_cannot_be_told_apart_is_refused_with_the_reason() -> TestResult {
     let every_address = "[::]:7300".parse()?;
