@@ -24,6 +24,7 @@ pub struct Member {
     pub spare_addrs: usize,
     pub sent: BTreeMap<u32, u64>,
     pub stalled: bool,
+    pub recv_errors: usize,
 }
 
 #[derive(Debug, Default)]
@@ -124,6 +125,13 @@ impl Beacon for MemBeacon {
     }
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        if let Ok(mut bus) = self.bus.lock()
+            && let Some(me) = bus.members.get_mut(&self.me)
+            && me.recv_errors > 0
+        {
+            me.recv_errors -= 1;
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
         self.rx
             .lock()
             .await
@@ -145,6 +153,8 @@ pub struct Spec {
     pub max_neighbors: usize,
     pub dial: Vec<usize>,
     pub interface_poll_ms: u64,
+    /// How many times the beacon fails to receive, at once, before it receives.
+    pub recv_errors: usize,
 }
 
 impl Spec {
@@ -159,6 +169,7 @@ impl Spec {
             max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
             interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
+            recv_errors: 0,
         }
     }
 }
@@ -208,6 +219,7 @@ impl Segment {
                 spare_addrs: spec.spare_addrs,
                 sent: BTreeMap::new(),
                 stalled: false,
+                recv_errors: spec.recv_errors,
             },
         );
         let beacon = MemBeacon {
@@ -261,6 +273,12 @@ impl Segment {
         let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
         bus.members.get_mut(&i).ok_or("no such member")?.stalled = true;
         Ok(())
+    }
+
+    /// How many of its errors to receive node `i`'s beacon has yet to give.
+    pub fn recv_errors(&self, i: usize) -> TestResult<usize> {
+        let bus = self.bus.lock().map_err(|_| "poisoned")?;
+        Ok(bus.members.get(&i).ok_or("no such member")?.recv_errors)
     }
 
     pub fn sent(&self, i: usize, attachment: u32) -> TestResult<u64> {

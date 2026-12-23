@@ -319,3 +319,72 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
     }
     Ok(())
 }
+
+/// More errors than a node that pauses between them meets in a test, and few enough for
+/// one that does not to run through.
+const ERRORS: usize = 10_000;
+
+/// A beacon and a transport that fail at once whenever they are asked give their thread
+/// back to whatever else runs on it: the node asks each again, and pauses in between.
+#[tokio::test(start_paused = true)]
+async fn a_node_pauses_between_the_errors_of_its_beacon_and_of_its_transport() -> TestResult {
+    let segment = Segment::new(1)?;
+    segment
+        .nodes
+        .net
+        .lock()
+        .map_err(|_| "poisoned")?
+        .accept_errors
+        .insert(0, ERRORS);
+    let spec = Spec {
+        recv_errors: ERRORS,
+        ..Spec::on_attachment_1(1)
+    };
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(0, spec)?.0));
+    running.advance(1_000).await?;
+    let net = segment.nodes.net.lock().map_err(|_| "poisoned")?;
+    let accept_errors = net.accept_errors.get(&0).ok_or("no errors to accept")?;
+    for (asked, left) in [
+        ("beacon", segment.recv_errors(0)?),
+        ("transport", *accept_errors),
+    ] {
+        let failed = ERRORS - left;
+        assert!(
+            (2..=20).contains(&failed),
+            "the {asked} failed {failed} times in a second"
+        );
+    }
+    Ok(())
+}
+
+/// Both nodes link within half a second although their beacons and their transports each
+/// fail once first.
+#[tokio::test(start_paused = true)]
+async fn one_error_of_a_beacon_and_of_a_transport_barely_delays_a_link() -> TestResult {
+    let segment = Segment::new(2)?;
+    let mut running = Running::default();
+    for i in 0..2 {
+        segment
+            .nodes
+            .net
+            .lock()
+            .map_err(|_| "poisoned")?
+            .accept_errors
+            .insert(i, 1);
+        let spec = Spec {
+            recv_errors: 1,
+            ..Spec::on_attachment_1(1)
+        };
+        running.start(Box::new(segment.start_with(i, spec)?.0));
+    }
+    let peer = segment.nodes.ids[1];
+    assert!(
+        running
+            .advance_until(0, 500, |s| s.adjacent.contains(&peer))
+            .await?,
+        "{:?}",
+        running.nodes[0].status()
+    );
+    Ok(())
+}

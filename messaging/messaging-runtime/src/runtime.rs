@@ -545,12 +545,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         self.phase = Phase::Running { announcements };
         self.tasks.spawn(accept_loop(
             Arc::clone(&self.transport),
+            self.clock,
             self.events.clone(),
         ));
         self.tasks
             .spawn(beacon_send_loop(Arc::clone(&self.beacon), announce_rx));
         self.tasks.spawn(beacon_recv_loop(
             Arc::clone(&self.beacon),
+            self.clock,
             self.events.clone(),
         ));
         self.tasks.spawn(beacon_rescan_loop(

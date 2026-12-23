@@ -12,10 +12,13 @@ use super::log::{Reason, source};
 use crate::TARGET;
 use crate::sys::Clock;
 
+const PAUSE_AFTER_ERROR_MS: u64 = 100;
+
 pub(super) type AnnounceBatch = Vec<(AttachmentId, Vec<u8>)>;
 
 pub(super) async fn accept_loop<T: Transport>(
     transport: Arc<T>,
+    clock: Clock,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     loop {
@@ -33,12 +36,15 @@ pub(super) async fn accept_loop<T: Transport>(
                 }
             }
             Err(error) if error.kind() == LinkErrorKind::Closed => return,
-            Err(error) => warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "accept failed"
-            ),
+            Err(error) => {
+                warn!(
+                    target: TARGET,
+                    reason = Reason::Link(error.kind()).as_str(),
+                    %error,
+                    "accept failed"
+                );
+                clock.sleep_for(PAUSE_AFTER_ERROR_MS).await;
+            }
         }
     }
 }
@@ -140,6 +146,7 @@ pub(super) async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, 
 
 pub(super) async fn beacon_recv_loop<B: Beacon, S, R>(
     beacon: Arc<B>,
+    clock: Clock,
     events: mpsc::Sender<Input<S, R>>,
 ) {
     loop {
@@ -150,12 +157,15 @@ pub(super) async fn beacon_recv_loop<B: Beacon, S, R>(
                 }
             }
             Err(error) if error.kind() == LinkErrorKind::Closed => return,
-            Err(error) => warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "beacon receive failed"
-            ),
+            Err(error) => {
+                warn!(
+                    target: TARGET,
+                    reason = Reason::Link(error.kind()).as_str(),
+                    %error,
+                    "beacon receive failed"
+                );
+                clock.sleep_for(PAUSE_AFTER_ERROR_MS).await;
+            }
         }
     }
 }
