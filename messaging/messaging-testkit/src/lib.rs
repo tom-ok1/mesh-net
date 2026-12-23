@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_wire::{
@@ -46,4 +46,10 @@ pub fn stating(
             .insert((link.peer, link.peer_attachment), link.cost);
     }
     AttachmentTable::new(table)
+}
+
+#[must_use]
+pub fn peers(table: &AttachmentTable) -> BTreeSet<NodeId> {
+    let links = table.iter().flat_map(|(_, on)| on.links());
+    links.map(|link| link.peer).collect()
 }

@@ -8,9 +8,11 @@ use std::collections::BTreeSet;
 
 use common::{Harness, Output, RUN, TestResult};
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, Diagnostic, LinkId, NetworkName, Run, Time};
-use messaging_testkit::on_default;
-use messaging_wire::{Class, Data, Event, Frame, Hello, NodeId, Payload, Subscriptions};
+use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
+use messaging_testkit::{linked_on, peers};
+use messaging_wire::{
+    AttachmentId, Class, Cost, Data, Event, Frame, NodeId, Payload, Subscriptions,
+};
 
 /// The node under test of [`Harness::new`], on the default timers.
 fn harness(n: u8) -> TestResult<Harness> {
@@ -81,20 +83,12 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
     h.node.link_up(h.now, LinkId::from_raw(1), first);
     h.node.link_up(h.now, LinkId::from_raw(2), second);
 
-    let not_heard = Frame::Hello(Hello {
-        heard: false,
-        run: None,
-        release: None,
-    });
+    let not_heard = h.hello_of_peer(1, false);
     h.node
         .receive(h.now, LinkId::from_raw(1), &not_heard.encode());
     assert!(h.node.adjacent_peers().is_empty());
 
-    let heard = Frame::Hello(Hello {
-        heard: true,
-        run: None,
-        release: None,
-    });
+    let heard = h.hello_of_peer(2, true);
     h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
     assert_eq!(
         h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
@@ -109,17 +103,13 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     let peer = h.id(1);
     h.node.link_up(h.now, link, peer);
     let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    let run = RUN.to_be_bytes();
-    assert_eq!(first, [&[7, 1, 4][..], &run].concat());
+    let origin = [&RUN.to_be_bytes()[..], &[0; 4]].concat();
+    assert_eq!(first, [&[8, 1, 4, 0, 0][..], &origin].concat());
 
-    let hello = Frame::Hello(Hello {
-        heard: false,
-        run: None,
-        release: None,
-    });
-    h.node.receive(h.now, link, &hello.encode());
+    h.hello(1, false);
     let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(second, [&[7, 1, 5][..], &run].concat());
+    let echo = [0; 4];
+    assert_eq!(second, [&[8, 1, 13, 0, 0][..], &echo, &origin].concat());
 }
 
 #[test]
@@ -224,7 +214,7 @@ fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() ->
         .node
         .lsdb()
         .find(|b| b.origin == me)
-        .map(|b| b.networks.neighbors().len())
+        .map(|b| peers(&b.attachments).len())
         .ok_or("no own LSA")?;
     assert_eq!(neighbors, 3);
     Ok(())
@@ -239,7 +229,7 @@ fn a_node_that_just_started_states_its_first_neighbour_at_once() -> TestResult {
     let stated = |h: &Harness| {
         let me = h.node.node_id();
         let own = h.node.lsdb().find(|body| body.origin == me);
-        own.map(|body| body.networks.neighbors().len())
+        own.map(|body| peers(&body.attachments).len())
     };
     h.now = Time::from_millis(5);
     h.adjacent(1, 1);
@@ -288,7 +278,7 @@ fn stated_on(h: &Harness, raw: u64, outputs: Vec<Output>) -> Vec<BTreeSet<NodeId
             _ => None,
         })
         .filter_map(|bytes| match Frame::decode(&bytes) {
-            Ok(Frame::Lsa(lsa)) if lsa.body.origin == me => Some(lsa.body.networks.neighbors()),
+            Ok(Frame::Lsa(lsa)) if lsa.body.origin == me => Some(peers(&lsa.body.attachments)),
             _ => None,
         })
         .collect()
@@ -336,8 +326,9 @@ fn a_link_marked_degraded_during_the_hold_down_is_stated_at_once() -> TestResult
     let me = h.node.node_id();
     let marked = |h: &Harness| {
         let own = h.node.lsdb().find(|body| body.origin == me);
-        let network = own.and_then(|own| own.networks.get(NetworkName::DEFAULT));
-        network.is_some_and(|network| network.neighbors.degraded(h.id(3)))
+        let on = own.and_then(|own| own.attachments.get(AttachmentId::ONLY));
+        let cost = on.and_then(|on| on.links.get(&(h.id(3), AttachmentId::ONLY)));
+        cost.is_some_and(|cost| cost.as_raw() == 5 * Cost::DEFAULT.as_raw())
     };
     let mut changed = Vec::new();
     for beat in 1..=9 {
@@ -514,7 +505,7 @@ fn an_lsa_whose_origin_has_no_record_is_dropped_and_not_flooded() -> TestResult 
     let lsa = stranger.sign_lsa(
         1,
         1,
-        on_default([h.id(1)])?,
+        linked_on(AttachmentId::ONLY, [h.id(1)])?,
         Subscriptions::default(),
         50_000,
     );
@@ -546,7 +537,7 @@ fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_n
     let lsa = h.key(1)?.sign_lsa(
         1,
         1,
-        on_default([h.node.node_id(), stranger])?,
+        linked_on(AttachmentId::ONLY, [h.node.node_id(), stranger])?,
         Subscriptions::default(),
         50_000,
     );
@@ -556,7 +547,7 @@ fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_n
     assert!(
         h.node
             .lsdb()
-            .any(|b| b.origin == peer && b.networks.neighbors().contains(&stranger))
+            .any(|b| b.origin == peer && peers(&b.attachments).contains(&stranger))
     );
     assert_eq!(h.node.next_hop(&peer), Some(LinkId::from_raw(1)));
     assert_eq!(h.node.next_hop(&stranger), None);
