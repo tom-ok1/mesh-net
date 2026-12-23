@@ -1671,7 +1671,8 @@ fn a_peer_a_dead_static_address_reached_is_dialed_when_discovered_until_the_addr
 /// On the adaptive topology both ends may dial at once, each on an attachment of its
 /// own. The higher id alone gives up the link it dialed, once the one the lower id
 /// dialed is two-way, so the ends never close different links. It keeps a link it
-/// dialed on an attachment it prefers, or to a static address.
+/// dialed on an attachment it prefers, also when the link itself reports no preference, or
+/// to a static address. Closing that one would only have it dialed again.
 #[test]
 fn of_two_links_dialed_at_once_on_two_attachments_the_higher_id_closes_its_own() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -1681,24 +1682,26 @@ fn of_two_links_dialed_at_once_on_two_attachments_the_higher_id_closes_its_own()
     };
     let (own, theirs) = (link(1), link(2));
     let plain = Preference::default();
-    for (me, other, preference, by_static, two_way, closes) in [
-        (high, low, plain, false, true, true),
-        (high, low, ETH0, false, true, false),
-        (high, low, plain, true, true, false),
-        (high, low, plain, false, false, false),
-        (low, high, plain, false, true, false),
+    for (me, other, (on_own, of_own, of_theirs), by_static, two_way, closes) in [
+        (high, low, (plain, plain, plain), false, true, true),
+        (high, low, (plain, plain, ETH0), false, true, true),
+        (high, low, (ETH0, ETH0, plain), false, true, false),
+        (high, low, (ETH0, plain, plain), false, true, false),
+        (high, low, (plain, plain, plain), true, true, false),
+        (high, low, (plain, plain, plain), false, false, false),
+        (low, high, (plain, plain, plain), false, true, false),
     ] {
         for own_first in [true, false] {
             let peer = id(other);
-            let mut d = two_attachments(me, &[1, 2], config, preference)?;
+            let mut d = two_attachments(me, &[1, 2], config, on_own)?;
             let target = if by_static {
                 DialTarget::Static(d.add_static(Time::ZERO))
             } else {
                 DialTarget::Peer(peer)
             };
             let mut arrivals = [
-                (own, ATTACHMENT, preference, LinkKind::Dialed(target)),
-                (theirs, ATTACHMENT2, plain, LinkKind::Accepted),
+                (own, ATTACHMENT, of_own, LinkKind::Dialed(target)),
+                (theirs, ATTACHMENT2, of_theirs, LinkKind::Accepted),
             ];
             if !own_first {
                 arrivals.reverse();
@@ -1724,7 +1727,7 @@ fn of_two_links_dialed_at_once_on_two_attachments_the_higher_id_closes_its_own()
             let expected = if closes { vec![own] } else { vec![] };
             assert_eq!(
                 closed, expected,
-                "at {me}, {preference:?}, static {by_static}, two-way {two_way}, own first {own_first}"
+                "at {me}, {on_own:?} {of_own:?} {of_theirs:?}, static {by_static}, two-way {two_way}, own first {own_first}"
             );
         }
     }

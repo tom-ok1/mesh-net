@@ -145,13 +145,18 @@ impl Connections {
     }
 
     fn crosses(&self, own: &Link, links: &Links) -> bool {
+        let on = own
+            .attachment
+            .and_then(|attachment| self.attachments.get(&attachment).copied())
+            .unwrap_or_default();
+        let wanted = own.preference.max(on);
         own.dialed_a_peer()
             && own.peer < self.me
             && self.linked(links).any(|(_, link)| {
                 link.peer == own.peer
                     && link.dialed_by(self.me) == own.peer
                     && link.two_way_since().is_some()
-                    && link.preference >= own.preference
+                    && link.preference >= wanted
             })
     }
 
