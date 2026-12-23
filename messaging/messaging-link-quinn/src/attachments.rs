@@ -18,6 +18,7 @@ use crate::networks::{AnyBeacon, Attached, Coverage, Discovery};
 use crate::{SetupError, TARGET};
 
 const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
+const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Duty {
@@ -412,19 +413,24 @@ fn hear(
     beacon: Arc<dyn AnyBeacon>,
     rescans: watch::Receiver<()>,
 ) -> BoxStream<'static, Done> {
-    let start = (beacon, rescans, false);
-    unfold(start, move |(beacon, mut rescans, failed)| async move {
-        if failed {
+    let start = (beacon, rescans, MOST_HEARD_BETWEEN_RESCANS);
+    unfold(start, move |(beacon, mut rescans, mut left)| async move {
+        tokio::task::yield_now().await;
+        if left == 0 || rescans.has_changed().ok()? {
             rescans.changed().await.ok()?;
+            left = MOST_HEARD_BETWEEN_RESCANS;
         }
         let heard = match beacon.hear().await {
             Ok(event) => Ok(on_attachment(id, beacon.as_ref(), event)),
             Err(error) if error.kind() == LinkErrorKind::Closed => return None,
             Err(error) => Err(error),
         };
-        rescans.mark_unchanged();
-        let failed = heard.is_err();
-        Some(((id, Duty::Hear, heard), (beacon, rescans, failed)))
+        left = left.saturating_sub(1);
+        if heard.is_err() {
+            rescans.mark_unchanged();
+            left = 0;
+        }
+        Some(((id, Duty::Hear, heard), (beacon, rescans, left)))
     })
     .boxed()
 }

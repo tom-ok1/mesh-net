@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -975,6 +976,108 @@ async fn a_beacon_that_always_fails_is_reported_once_and_asked_at_the_pace_of_th
             BeaconEvent::AttachmentDown { attachment: WLAN },
             "{of:?}"
         );
+    }
+    Ok(())
+}
+
+/// More than a beacon that is always ready is heard between two rescans.
+const TOO_OFTEN: usize = 10_000;
+
+/// Says the same event whenever it is asked, and nothing once it was asked `TOO_OFTEN`.
+struct Flood {
+    event: BeaconEvent,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Beacon for Flood {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        decode_addr(bytes)
+    }
+
+    async fn send(&self, _attachment: AttachmentId, _datagram: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        if self.asked.fetch_add(1, Ordering::Relaxed) >= TOO_OFTEN {
+            return std::future::pending().await;
+        }
+        Ok(self.event.clone())
+    }
+}
+
+/// One thread runs the node, the other network and the test. The events are one the node
+/// has no use for from a beacon of an embedder, and two it hands on.
+#[tokio::test]
+async fn a_beacon_that_always_has_an_event_is_heard_at_a_pace_and_holds_up_no_other() -> TestResult
+{
+    let found = NodeId::from_raw(2);
+    for (event, handed_on) in [
+        (
+            BeaconEvent::AttachmentDown {
+                attachment: ITS_OWN_NUMBER,
+            },
+            false,
+        ),
+        (
+            BeaconEvent::PeerFound {
+                attachment: ITS_OWN_NUMBER,
+                peer: NodeId::from_raw(777),
+                addrs: Vec::new(),
+            },
+            true,
+        ),
+        (
+            BeaconEvent::Datagram {
+                attachment: ITS_OWN_NUMBER,
+                bytes: vec![1; 100],
+            },
+            true,
+        ),
+    ] {
+        let case = format!("{event:?}");
+        let (host, told) = (FakeHost::on_both()?, Arc::new(Told::default()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let flood = {
+            let asked = Arc::clone(&asked);
+            Discovery::custom(move |_: &Attached| {
+                Ok::<_, &str>(Flood {
+                    event: event.clone(),
+                    asked: Arc::clone(&asked),
+                })
+            })
+        };
+        let (_transport, attachments) = attached(1, &host, networks(listing(&told), flood)?)?;
+        let mut turns = Vec::new();
+        for _ in 0..2 {
+            told.find(found, "10.0.0.2:7300".parse()?);
+            let before = asked.load(Ordering::Relaxed);
+            let (mut heard, mut of_radio) = (0, None);
+            while let Ok(event) = timeout(QUIET, attachments.recv()).await {
+                match event? {
+                    BeaconEvent::PeerFound { peer, .. } if peer == found => of_radio = Some(heard),
+                    BeaconEvent::AttachmentUp { .. } => {}
+                    _ => heard += 1,
+                }
+            }
+            let after = asked.load(Ordering::Relaxed) - before;
+            assert!(
+                (100..TOO_OFTEN / 2).contains(&after),
+                "{case}: asked {after} times"
+            );
+            assert_eq!(heard, if handed_on { after } else { 0 }, "{case}");
+            let waited = of_radio.ok_or_else(|| format!("{case}: radio was not heard"))?;
+            assert!(waited <= 10, "{case}: radio waited behind {waited} events");
+            turns.push(after);
+            attachments.rescan().await?;
+        }
+        assert_eq!(turns.first(), turns.last(), "{case}");
     }
     Ok(())
 }
