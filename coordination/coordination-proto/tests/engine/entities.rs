@@ -1,4 +1,4 @@
-use coordination_proto::wire::Message;
+use coordination_proto::wire::Entity;
 use coordination_proto::{
     Accepts, Delivery, Diagnostic, Engine, EntityDrop, EntityKind, EntityType, Event, Output,
     PublishError, SubscribeError, TaskKind, TaskState, TaskType, accepts,
@@ -15,21 +15,34 @@ fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> 
 
     let mut author = engine(1);
     let channel = Some(ChannelId::from_bytes([1; 16]));
-    assert!(
-        author
-            .handle_request(at(0), node(2), channel, ms(1), &entity)
-            .is_empty()
+    author.handle_event(
+        at(0),
+        model::Event::Request {
+            claimed: node(2),
+            channel,
+            remaining: ms(1),
+            token: model::ReplyHandle::new(
+                model::ResponseToken::new(node(2), model::RequestId::from_raw(1), channel),
+                u64::MAX,
+            ),
+            payload: entity.clone(),
+        },
     );
-    author.handle_notification(at(0), node(2), channel, &entity);
+    author.handle_event(
+        at(0),
+        model::Event::Notification {
+            claimed: node(2),
+            channel,
+            payload: entity,
+        },
+    );
     assert_eq!(author.entity(at(0), &eid("e")?), None);
     assert_eq!(author.counters().undecodable, 2);
 
-    let mut p = Pair::new().unwrap();
-    let (_, create) = p.create(0, 5_000).unwrap();
-    p.owner
-        .handle_published(at(1), node(1), &topic("e")?, &create.payload);
-    assert_eq!(p.owner.tasks(), Vec::new());
-    assert_eq!(p.owner.counters().undecodable, 1);
+    let create = request().encode_packet()?;
+    owner.handle_published(at(1), node(1), &topic("another")?, &create);
+    assert_eq!(owner.entity(at(1), &eid("another")?), None);
+    assert_eq!(owner.counters().undecodable, 1);
     Ok(())
 }
 
@@ -158,18 +171,25 @@ fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock()
 
 #[test]
 fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
-    let mut p = Pair::new().unwrap();
+    let mut e = owner().unwrap();
+    let mut author = engine(1);
     let mut gone = new_entity("e", 600_000, vec![KIND]).unwrap();
     gone.live = false;
-    p.owner.publish_entity(at(1), gone).unwrap();
-    for (t, b) in published(&mut p.owner) {
-        p.author.handle_published(at(2), node(2), &t, &b);
+    e.publish_entity(at(1), gone).unwrap();
+    for (t, b) in published(&mut e) {
+        author.handle_published(at(2), node(2), &t, &b);
     }
-    let record = p.author.entity(at(2), &eid("e").unwrap()).unwrap();
+    let record = author.entity(at(2), &eid("e").unwrap()).unwrap();
     assert!(!record.entity.live);
-    let (id, create) = p.create(3, 10_000).unwrap();
-    p.deliver(4, &create, 10_000);
-    assert_eq!(p.owner.task(&id).unwrap().state, TaskState::Pending);
+    assert_eq!(record.owner, node(2));
+    assert_eq!(record.entity.accepts, [KIND]);
+    let session = e
+        .agent_connected(at(3), eid("e").unwrap(), vec![KIND])
+        .unwrap();
+    deliver(&mut e, 3, 1, &request(), 10_000).unwrap();
+    assert!(
+        matches!(e.poll_output(),Some(Output::Agent{session:agent,event:coordination_proto::AgentEvent::Start(task), ..}) if agent==session && task.state==TaskState::Pending)
+    );
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -219,10 +239,9 @@ fn a_kind_is_the_hash_of_its_name() {
     assert_ne!(TaskKind::of::<GoTo>(), TaskKind::of::<Arm>());
 }
 
-fn mesh_subscriptions(out: &[Output]) -> Vec<Output> {
-    out.iter()
+fn mesh_subscriptions(out: Vec<Output>) -> Vec<Output> {
+    out.into_iter()
         .filter(|o| matches!(o, Output::Subscribe(_) | Output::Unsubscribe(_)))
-        .cloned()
         .collect()
 }
 
@@ -235,9 +254,7 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
         return Err("expected one publish".into());
     };
     assert_eq!(t, &topic("drone-a")?);
-    let Message::Entity(entity) = Message::decode(payload)? else {
-        return Err("not an entity".into());
-    };
+    let entity = Entity::decode(payload)?;
     assert_eq!(entity.accepts, vec![KIND]);
 
     let mut reader = bare(1);
@@ -256,7 +273,7 @@ fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
     e.subscribe(pattern("drone**")?)?;
     e.subscribe(pattern("car-a")?)?;
     assert_eq!(
-        mesh_subscriptions(&outputs(&mut e)),
+        mesh_subscriptions(outputs(&mut e)),
         vec![
             Output::Subscribe(pattern("drone**")?),
             Output::Subscribe(pattern("car-a")?)
@@ -264,10 +281,10 @@ fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
     );
     e.unsubscribe(&pattern("drone**")?);
     e.unsubscribe(&pattern("not-subscribed")?);
-    assert!(mesh_subscriptions(&outputs(&mut e)).is_empty());
+    assert!(mesh_subscriptions(outputs(&mut e)).is_empty());
     e.unsubscribe(&pattern("drone**")?);
     assert_eq!(
-        mesh_subscriptions(&outputs(&mut e)),
+        mesh_subscriptions(outputs(&mut e)),
         vec![Output::Unsubscribe(pattern("drone**")?)]
     );
     let held: Vec<(Pattern, usize)> = e.subscriptions().map(|(p, n)| (p.clone(), n)).collect();

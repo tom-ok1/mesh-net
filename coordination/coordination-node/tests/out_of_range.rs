@@ -1,11 +1,4 @@
-//! What only coordination-node can show about a task whose owner is out of range or
-//! was reachable before coordination started: it takes the routes its messaging
-//! node already holds, and a Create the mesh refuses for want of a channel makes
-//! the task lost at once. The rows themselves (T1, T4, T6, T7) are judged by the
-//! in-process DDIL run in coordination-ddil's `tests/ddil.rs` and the engine rules in
-//! coordination-proto. A is the author and C the owner. Every node runs over messaging-link-memory under paused tokio time with
-//! fast messaging timing, so a minute of grace costs no wall time.
-
+//! Coordination over routes established before start and with all messaging channels occupied.
 mod members;
 mod timing;
 
@@ -13,9 +6,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    Agent, CoordinationHandle, EntityId, EntityKind, EntityType, Event, NewEntity, Pattern, Seen,
-    StartedOn, Subscription, TASK_LOST_GRACE_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
-    Watch, accepts, encode_body,
+    CoordinationHandle, EntityId, EntityKind, EntityType, Event, Pattern, Seen, Subscription,
+    TaskId, TaskKind, TaskState, TaskType, TaskView, Watch, accepts, encode_body,
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
@@ -27,7 +19,6 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_mins(10);
 const LONG: Duration = Duration::from_mins(10);
-const GRACE: Duration = Duration::from_millis(TASK_LOST_GRACE_MS);
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 struct Pump {
@@ -72,46 +63,24 @@ fn messaging(
     Ok(start_with_static(&config, dial, transport)?.node)
 }
 
-fn start(
-    air: &Air,
-    seed: [u8; 32],
-    trust: &[[u8; 32]],
-    dial: &[[u8; 32]],
-) -> TestResult<StartedOn> {
-    Ok(coordination_node::start_on(messaging(
-        air, seed, trust, dial,
-    )?)?)
-}
-
-/// Lets `time` pass with whatever runs beside it.
-async fn pass(time: Duration) {
-    drop(tokio::time::timeout(time, std::future::pending::<()>()).await);
-}
-
-async fn publish_pump(at: &CoordinationHandle, id: &EntityId) -> TestResult {
-    at.publish_entity_raw(NewEntity {
-        id: id.clone(),
-        kind: EntityKind::of::<Pump>(),
-        lifetime: LONG,
-        accepts: vec![TaskKind::of::<Start>()],
-        live: true,
-        body: encode_body(&Pump { on: true }),
-    })
-    .await?;
-    Ok(())
-}
-
 /// Subscribes to `id` at `at` until a publish of it by `owner` arrives and `owner`
 /// is reachable; the subscription keeps the record held.
 async fn until_seen(
     at: &CoordinationHandle,
     owner: &CoordinationHandle,
     id: &EntityId,
-) -> TestResult<(Seen<Pump>, Subscription)> {
+) -> TestResult<(Seen<Pump>, Subscription, coordination_node::RawServer)> {
+    let server = owner.serve_raw(id, vec![TaskKind::of::<Start>()]).await?;
     let pattern = Pattern::topic(id.topic());
     let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
-        publish_pump(owner, id).await?;
+        server
+            .publish(
+                EntityKind::of::<Pump>(),
+                LONG,
+                encode_body(&Pump { on: true }),
+            )
+            .await?;
         let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
@@ -127,19 +96,11 @@ async fn until_seen(
         .into_iter()
         .find_map(|p| p.ok().filter(|p| &p.id == id))
         .ok_or("the entity vanished")?;
-    Ok((seen, subscription))
+    Ok((seen, subscription, server))
 }
 
 async fn reachable(at: &CoordinationHandle, node: NodeId) -> TestResult<bool> {
     Ok(at.messaging_status().await?.reachable.contains(&node))
-}
-
-/// Waits until `at` has a route to `node`, or has none, as `wanted` says.
-async fn until_reachable(at: &CoordinationHandle, node: NodeId, wanted: bool) -> TestResult {
-    while reachable(at, node).await? != wanted {
-        pass(PROBE).await;
-    }
-    Ok(())
 }
 
 /// The first event of task `id` that `wanted` accepts, or `None` within `within`.
@@ -153,9 +114,7 @@ async fn task_event(
         loop {
             let event = watch.next().await?;
             let view = match &event {
-                Event::TaskChanged(v) | Event::TaskLost(v) | Event::TaskCancelRequested(v) => {
-                    v.clone()
-                }
+                Event::TaskChanged(v) | Event::TaskCancelRequested(v) => v.clone(),
                 _ => continue,
             };
             if view.id == id && wanted(&event) {
@@ -171,15 +130,17 @@ async fn task_event(
     }
 }
 
-fn lost(event: &Event) -> bool {
-    matches!(event, Event::TaskLost(_))
-}
-
-async fn offered(agent: &mut Agent, within: Duration) -> Option<TaskView> {
-    tokio::time::timeout(within, agent.next())
-        .await
-        .ok()
-        .flatten()
+async fn offered(server: &mut coordination_node::RawServer, within: Duration) -> Option<TaskView> {
+    match tokio::time::timeout(within, server.next()).await.ok()?? {
+        coordination_node::AgentEvent::Start {
+            task,
+            reply: request,
+        } => {
+            request.accept().await.ok()?;
+            Some(task)
+        }
+        _ => None,
+    }
 }
 
 /// Runs `body` beside the runners, failing if a runner stops or `DEADLINE` passes.
@@ -202,15 +163,8 @@ where
 const SA: [u8; 32] = [91; 32];
 const SC: [u8; 32] = [93; 32];
 
-/// A dials C: the two nodes of most tests here.
-fn pair(air: &Air) -> TestResult<(StartedOn, StartedOn)> {
-    let c = start(air, SC, &[SA], &[])?;
-    let a = start(air, SA, &[SC], &[SC])?;
-    Ok((a, c))
-}
-
 #[tokio::test(start_paused = true)]
-async fn a_route_known_before_coordination_starts_never_makes_a_running_task_lost() -> TestResult {
+async fn a_task_keeps_running_over_a_route_known_before_coordination_started() -> TestResult {
     let air = Air::new();
     let mut mesh_c = messaging(&air, SC, &[SA], &[])?;
     let mut mesh_a = messaging(&air, SA, &[SC], &[SC])?;
@@ -227,66 +181,76 @@ async fn a_route_known_before_coordination_starts_never_makes_a_running_task_los
     };
     tokio::time::timeout(Duration::from_secs(30), linked).await??;
 
-    let c = coordination_node::start_on(mesh_c)?;
-    let a = coordination_node::start_on(mesh_a)?;
+    let c = coordination_node::start_on(mesh_c);
+    let a = coordination_node::start_on(mesh_a);
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let (pump, _subscription) = until_seen(&ma, &mc, &id).await?;
-        let mut agent = mc.agent().await?;
+        let (pump, _subscription, mut server) = until_seen(&ma, &mc, &id).await?;
+
         let (_, mut watch) = ma.watch_tasks().await?;
-        let task = ma
-            .create_task(&pump, LONG, &Start { litres: 3 })
-            .await?
-            .view;
-        offered(&mut agent, Duration::from_secs(10))
-            .await
-            .ok_or("the owner was never offered the task")?;
-        mc.update_task(task.id, TaskState::Running, Vec::new())
-            .await?;
-        assert_eq!(
-            task_event(&mut watch, task.id, GRACE * 2, lost).await?,
-            None,
-            "a task whose owner stayed reachable was reported lost"
+        let (task, offer) = tokio::join!(
+            ma.create_task(&pump, LONG, &Start { litres: 3 }),
+            offered(&mut server, Duration::from_secs(10))
         );
+        let task = task?.view;
+        assert_eq!(task.id, offer.ok_or("no offer")?.id);
+        server
+            .report(task.author, task.id, TaskState::Running, vec![])
+            .await?;
+        let running = task_event(
+            &mut watch,
+            task.id,
+            Duration::from_secs(10),
+            |e| matches!(e, Event::TaskChanged(v) if v.state == TaskState::Running),
+        )
+        .await?
+        .ok_or("missing running update")?;
+        assert_eq!(
+            task_event(&mut watch, task.id, Duration::from_mins(2), |_| true).await?,
+            None
+        );
+        assert_eq!(ma.tasks().await?, vec![running]);
         Ok(())
     })
     .await
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_task_beyond_the_open_channel_limit_is_lost_at_once() -> TestResult {
+async fn a_task_needs_no_open_channel() -> TestResult {
     let air = Air::new();
-    let (a, c) = pair(&air)?;
+    let mut author = messaging(&air, SA, &[SC], &[SC])?;
+    let owner = messaging(&air, SC, &[SA], &[])?;
+    for n in 0..MAX_OPEN_CHANNELS {
+        author.open_channel(
+            node_id(SC),
+            model::ChannelId::from_bytes(u128::try_from(n)?.to_le_bytes()),
+        )?;
+    }
+    let a = coordination_node::start_on(author);
+    let c = coordination_node::start_on(owner);
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let (pump, _subscription) = until_seen(&ma, &mc, &id).await?;
-        air.set_range(station(SA), station(SC), false);
-        until_reachable(&ma, mc.node_id(), false).await?;
-        let mut last = None;
-        for _ in 0..=MAX_OPEN_CHANNELS {
-            last = Some(
-                ma.create_task(&pump, LONG, &Start { litres: 1 })
-                    .await?
-                    .view,
-            );
-        }
-        let last = last.ok_or("no task was created")?;
+        let (pump, _subscription, mut server) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(
             ma.messaging_status().await?.open_channels,
             MAX_OPEN_CHANNELS
         );
-        let held = ma.tasks().await?;
-        let view = held
-            .iter()
-            .find(|t| t.id == last.id)
-            .ok_or("the author forgot the task")?;
-        assert!(
-            view.lost,
-            "a task whose Create the mesh refused at once is not lost: {view:?}"
+        let (task, offer) = tokio::join!(
+            ma.create_task(&pump, LONG, &Start { litres: 1 }),
+            offered(&mut server, Duration::from_secs(10))
+        );
+        let task = task?;
+        assert_eq!(offer.ok_or("no offer")?.id, task.id());
+        assert_eq!(task.view.state, TaskState::Pending);
+        assert_eq!(ma.tasks().await?, vec![task.view.clone()]);
+        assert!(mc.tasks().await?.is_empty());
+        assert_eq!(
+            ma.messaging_status().await?.open_channels,
+            MAX_OPEN_CHANNELS
         );
         Ok(())
     })

@@ -3,7 +3,7 @@
 //! to catch), and one that gives it no chance.
 
 use coordination_ddil::checkers::{
-    ANNOUNCE_MS, Bounds, Condition, GRACE, L8_INTERVALS, PEAK_KIB, SETTLE, SLACK, SLOW_E5_MS,
+    ANNOUNCE_MS, Bounds, Condition, L8_INTERVALS, OBSERVATION, PEAK_KIB, SETTLE, SLACK, SLOW_E5_MS,
     SLOW_N2_MS, SLOW_V1_MS, Verdict, d1_e2, e1, e4, e5, e5_bound, e6, l1, l2, l2_bound, l4, l5, l6,
     l7, l7_bound, l8, l8_bound, n1, n2, n2_bound, n4, n6, n6_bound, n9_to_n11, t1, t2, t4, t6, t7,
     v1, v1_bound,
@@ -53,18 +53,18 @@ fn task(
     tag: &str,
     (author, owner): (usize, usize),
     state: &str,
-    lost: bool,
+    cancel: bool,
     detail: &str,
 ) -> String {
     format!(
-        "{at} n{node} {tag} task=aa author=n{author} owner=n{owner} assignee=ddil/e{owner} state={state} lost={} cancel=0 detail={detail}",
-        u8::from(lost)
+        "{at} n{node} {tag} task=aa author=n{author} owner=n{owner} assignee=ddil/e{owner} state={state} cancel={} detail={detail}",
+        u8::from(cancel)
     )
 }
 
 fn create(at: Millis, author: usize, owner: usize, lifetime: Millis) -> String {
     format!(
-        "{at} n{author} call op=create target=ddil/e{owner} lifetime={lifetime} result=ok task=aa author=n{author} owner=n{owner} assignee=ddil/e{owner} state=pending lost=0 cancel=0 detail=-"
+        "{at} n{author} call op=create target=ddil/e{owner} lifetime={lifetime} result=ok task=aa author=n{author} owner=n{owner} assignee=ddil/e{owner} state=pending cancel=0 detail=-"
     )
 }
 
@@ -180,9 +180,17 @@ fn created_unreachable(answer: Option<String>) -> Lines {
 
 #[test]
 fn n9_to_n11_want_an_answer_by_the_lifetime() -> Checked {
-    let lost = task(61_000, 0, "task-lost", (0, 1), "pending", true, "-");
+    let expired = task(
+        61_000,
+        0,
+        "task-changed",
+        (0, 1),
+        "failed:expired",
+        false,
+        "-",
+    );
     assert_eq!(
-        n9_to_n11(&transcript(created_unreachable(Some(lost)))?),
+        n9_to_n11(&transcript(created_unreachable(Some(expired)))?),
         Verdict::Met
     );
     let broken = n9_to_n11(&transcript(created_unreachable(None))?);
@@ -366,6 +374,22 @@ fn t1_wants_the_author_to_never_see_a_task_go_back() -> Checked {
         ("pending", "-"),
     ]))?);
     assert!(unmet(&state_back), "{state_back:?}");
+    let mut restart = followed(&[("running", "00000002")]);
+    restart.push(task(5000, 0, "task-changed", (0, 1), "running", false, "-"));
+    assert!(unmet(&t1(&transcript(restart.clone())?)));
+    restart.push("3000 n1 mark-stop".into());
+    restart.push(start(1, 1, 4000));
+    assert!(unmet(&t1(&transcript(restart.clone())?)));
+    restart.push(task(
+        6000,
+        0,
+        "task-changed",
+        (0, 1),
+        "running",
+        false,
+        "00000001",
+    ));
+    assert!(unmet(&t1(&transcript(restart)?)));
     assert_eq!(t1(&transcript(starts(2))?), Verdict::NotExercised);
     Ok(())
 }
@@ -389,8 +413,48 @@ fn t2_wants_one_offer_per_task_per_run() -> Checked {
 }
 
 #[test]
-fn t4_wants_a_creation_with_the_owner_unreachable_to_succeed_pending() -> Checked {
-    assert_eq!(t4(&transcript(created_unreachable(None))?), Verdict::Met);
+fn t4_wants_a_creation_out_of_reach_to_be_accepted_by_the_agent() -> Checked {
+    assert!(unmet(&t4(&transcript(created_unreachable(None))?)));
+    let mut accepted = created_unreachable(None);
+    accepted.push(task(
+        1_000,
+        1,
+        "task-offered",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
+    assert!(unmet(&t4(&transcript(accepted.clone())?)));
+    accepted.push(task(
+        1000,
+        1,
+        "task-accepted",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
+    assert_eq!(t4(&transcript(accepted.clone())?), Verdict::Met);
+    accepted.retain(|line| !line.contains("op=create"));
+    accepted.push(
+        create(2_000, 0, 1, 60_000)
+            .replace("lifetime=", "started=1000 lifetime=")
+            .replace("state=pending", "state=running"),
+    );
+    assert!(unmet(&t4(&transcript(accepted.clone())?)));
+    accepted.push(task(
+        1_500,
+        1,
+        "task-reported",
+        (0, 1),
+        "running",
+        false,
+        "-",
+    ));
+    assert_eq!(t4(&transcript(accepted.clone())?), Verdict::Met);
+    accepted.retain(|line| !line.contains("task-offered"));
+    assert!(unmet(&t4(&transcript(accepted)?)));
     let mut refused = starts(2);
     refused.push(status(500, 0, "-", "-"));
     refused.push(held(500, 0, "entity", "ddil/e1", 1, 1));
@@ -441,38 +505,27 @@ fn t6_wants_a_task_ended_at_the_owner_to_end_at_the_author_in_contact() -> Check
     Ok(())
 }
 
-fn away(lost: bool) -> Lines {
+fn away(held: bool) -> Lines {
     let mut lines = starts(2);
     lines.push(status(500, 0, "n1", "n1"));
     lines.push(create(1_000, 0, 1, 600_000));
-    lines.extend(samples(0, 1_500, 1_500 + GRACE + SLACK, "-", "-"));
-    if lost {
-        lines.push(task(
-            1_500 + GRACE,
-            0,
-            "task-lost",
-            (0, 1),
-            "pending",
-            true,
-            "-",
-        ));
+    let end = 1_500 + OBSERVATION + SLACK;
+    lines.extend(samples(0, 1_500, end, "-", "-"));
+    if held {
+        lines.push(task(end, 0, "task", (0, 1), "pending", false, "-"));
     }
     lines
 }
 
 #[test]
-fn t7_wants_a_task_lost_after_the_grace_period_and_reported_again() -> Checked {
+fn t7_wants_a_call_held_through_an_outage_and_its_later_reports_seen() -> Checked {
     assert_eq!(t7(&transcript(away(true))?), Verdict::Met);
-    let broken = t7(&transcript(away(false))?);
-    assert!(unmet(&broken), "{broken:?}");
+    assert!(unmet(&t7(&transcript(away(false))?)));
     assert_eq!(t7(&transcript(ended(true, true))?), Verdict::NotExercised);
-
-    let back = 1_500 + GRACE + SLACK + 1_000;
+    let back = 1_500 + OBSERVATION + SLACK + 1_000;
     let mut again = away(true);
     again.extend(samples(0, back, back + 2 * SLACK, "n1", "n1"));
-    again.push(format!(
-        "{back} n0 task task=aa author=n0 owner=n1 assignee=ddil/e1 state=pending lost=1 cancel=0 detail=-"
-    ));
+    again.push(task(back, 0, "task", (0, 1), "pending", false, "-"));
     again.push(task(
         back + 500,
         1,
@@ -482,9 +535,9 @@ fn t7_wants_a_task_lost_after_the_grace_period_and_reported_again() -> Checked {
         false,
         "00000001",
     ));
-    let mut never_again = again.clone();
+    assert!(unmet(&t7(&transcript(again.clone())?)));
     again.push(task(
-        back + 500,
+        back + 510,
         0,
         "task-changed",
         (0, 1),
@@ -492,30 +545,35 @@ fn t7_wants_a_task_lost_after_the_grace_period_and_reported_again() -> Checked {
         false,
         "00000001",
     ));
-    assert_eq!(t7(&transcript(again)?), Verdict::Met);
-    let broken = t7(&transcript(never_again.clone())?);
-    assert!(unmet(&broken), "{broken:?}");
-    let mut forgotten = never_again.clone();
-    forgotten.retain(|l| !l.contains(" task task="));
-    assert_eq!(t7(&transcript(forgotten)?), Verdict::Met);
-
-    never_again.retain(|l| !l.contains("task-"));
-    let mut restarted = never_again;
+    assert_eq!(t7(&transcript(again.clone())?), Verdict::Met);
+    again.retain(|l| !l.contains(" task task="));
+    assert!(unmet(&t7(&transcript(again)?)));
+    let mut restarted = away(true);
     restarted.push("20000 n1 mark-stop".into());
     restarted.push(start(1, 1, 25_000));
-    let broken = t7(&transcript(restarted.clone())?);
-    assert!(unmet(&broken), "{broken:?}");
-    restarted.push(task(30_000, 0, "task-lost", (0, 1), "pending", true, "-"));
     restarted.push(task(
-        1_500 + GRACE,
-        0,
-        "task-lost",
+        15_000,
+        1,
+        "task-changed",
+        (0, 1),
+        "running",
+        false,
+        "00000001",
+    ));
+    assert_eq!(t7(&transcript(restarted.clone())?), Verdict::Met);
+    let mut stale = restarted.clone();
+    stale.push(task(30_000, 1, "task", (0, 1), "running", false, "-"));
+    assert!(unmet(&t7(&transcript(stale)?)));
+    restarted.push(task(
+        31_000,
+        1,
+        "task-offered",
         (0, 1),
         "pending",
-        true,
+        false,
         "-",
     ));
-    assert_eq!(t7(&transcript(restarted)?), Verdict::Met);
+    assert!(unmet(&t7(&transcript(restarted)?)));
     Ok(())
 }
 
@@ -665,7 +723,7 @@ fn t7_does_not_judge_a_task_whose_owner_is_its_author() -> Checked {
     let mut own = starts(1);
     own.push(status(500, 0, "-", "-"));
     own.push(create(1_000, 0, 0, 300_000));
-    own.extend(samples(0, 2_000, 2_000 + GRACE + 2 * SLACK, "-", "-"));
+    own.extend(samples(0, 2_000, 2_000 + OBSERVATION + 2 * SLACK, "-", "-"));
     assert_eq!(t7(&transcript(own.clone())?), Verdict::NotExercised);
     let mut other = own;
     other.push(create(1_500, 0, 1, 300_000).replace("task=aa", "task=bb"));
@@ -686,34 +744,53 @@ fn t6_leaves_a_task_whose_owner_was_down_at_its_creation_to_t7() -> Checked {
 }
 
 #[test]
-fn t7_does_not_want_a_task_still_lost_lost_again() -> Checked {
+fn t7_wants_a_call_held_through_every_outage() -> Checked {
     let mut lines = starts(2);
     lines.push(status(500, 0, "n1", "n1"));
     lines.push(create(1_000, 0, 1, 300_000));
-    let away = 2_000 + GRACE + SLACK;
+    let away = 2_000 + OBSERVATION + SLACK;
     lines.extend(samples(0, 2_000, away, "-", "-"));
-    lines.push(task(61_000, 0, "task-lost", (0, 1), "pending", true, "-"));
     lines.extend(samples(0, away + 1_000, away + 10_000, "n1", "n1"));
+    lines.push(task(away + 1_000, 0, "task", (0, 1), "pending", false, "-"));
     let again = away + 11_000;
-    lines.extend(samples(0, again, again + GRACE + SLACK, "-", "-"));
-    for at in (again..=again + GRACE + SLACK).step_by(1_000) {
-        lines.push(task(at, 0, "task", (0, 1), "pending", true, "-"));
-    }
+    lines.extend(samples(0, again, again + OBSERVATION + SLACK, "-", "-"));
+    assert!(unmet(&t7(&transcript(lines.clone())?)));
+    lines.push(task(
+        again + OBSERVATION + SLACK,
+        0,
+        "task",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
     assert_eq!(t7(&transcript(lines)?), Verdict::Met);
     Ok(())
 }
 
 #[test]
-fn t7_does_not_want_a_task_still_lost_lost_again_when_its_owner_stops() -> Checked {
+fn t7_wants_a_stopped_owner_to_restore_and_invent_nothing() -> Checked {
     let mut lines = starts(2);
-    lines.push(create(1_000, 0, 1, 60_000));
-    lines.push(task(61_000, 0, "task-lost", (0, 1), "pending", true, "-"));
+    lines.push(create(1_000, 0, 1, 300_000));
     lines.push("100000 n1 mark-stop".into());
-    lines.extend(samples(0, 2_000, 100_000 + GRACE + SLACK, "n1", "n1"));
-    assert_eq!(t7(&transcript(lines.clone())?), Verdict::NotExercised);
-    lines.retain(|l| !l.contains("task-lost"));
-    let broken = t7(&transcript(lines)?);
-    assert!(unmet(&broken), "{broken:?}");
+    lines.push(start(1, 1, 105_000));
+    lines.extend(samples(0, 2_000, 100_000 + OBSERVATION + SLACK, "n1", "n1"));
+    lines.push(task(
+        100_000 + OBSERVATION + SLACK,
+        0,
+        "task",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
+    let mut restored = lines.clone();
+    restored.push(task(106_000, 1, "task", (0, 1), "running", false, "-"));
+    assert!(unmet(&t7(&transcript(restored)?)));
+    let mut invented = lines.clone();
+    invented.push(task(107_000, 0, "task-changed", (0, 1), "ok", false, "-"));
+    assert!(unmet(&t7(&transcript(invented)?)));
+    assert_eq!(t7(&transcript(lines)?), Verdict::Met);
     Ok(())
 }
 
@@ -956,7 +1033,7 @@ fn v1_judged_wants_a_task_never_seen_running_unmet_when_the_bound_fits() -> Chec
     let mut restarted = into_contact(20_000, None, 71_000);
     restarted.push("500 n1 mark-stop".into());
     restarted.push(start(1, 1, 30_000));
-    restarted.push(task(30_000, 0, "task-lost", (0, 1), "pending", true, "-"));
+    restarted.push(task(30_000, 0, "task", (0, 1), "pending", false, "-"));
     assert_eq!(
         v1_bound(&transcript(restarted)?),
         Verdict::NotExercised,
@@ -1077,5 +1154,71 @@ fn n6_wants_the_peak_memory_of_every_run_of_every_node_within_its_bound() -> Che
         "{broken:?}"
     );
     assert_eq!(n6_bound(&transcript(starts(2))?), Verdict::NotExercised);
+    Ok(())
+}
+
+#[test]
+fn local_calls_track_agent_reports_and_author_observations_independently() -> Checked {
+    let mut lines = starts(1);
+    lines.push(task(1000, 0, "task-offered", (0, 0), "pending", false, "-"));
+    lines.push(task(
+        1000,
+        0,
+        "task-reported",
+        (0, 0),
+        "running",
+        false,
+        "00000001",
+    ));
+    lines.push(create(1000, 0, 0, 60_000));
+    lines.push(task(1000, 0, "task-changed", (0, 0), "pending", false, "-"));
+    lines.push(task(
+        1001,
+        0,
+        "task-changed",
+        (0, 0),
+        "running",
+        false,
+        "00000001",
+    ));
+    assert_eq!(t1(&transcript(lines.clone())?), Verdict::Met);
+    for event in ["task-reported", "task-changed"] {
+        let mut broken = lines.clone();
+        broken.push(task(1002, 0, event, (0, 0), "pending", false, "-"));
+        assert!(unmet(&t1(&transcript(broken)?)), "{event}");
+    }
+    lines.extend(samples(0, 1000, 60_000, "-", "-"));
+    lines.push(task(2000, 0, "task-reported", (0, 0), "ok", false, "-"));
+    assert!(unmet(&t6(&transcript(lines.clone())?)));
+    lines.push(task(2001, 0, "task-changed", (0, 0), "ok", false, "-"));
+    assert_eq!(t6(&transcript(lines)?), Verdict::Met);
+    Ok(())
+}
+
+#[test]
+fn t4_requires_explicit_acceptance_despite_clock_skew() -> Checked {
+    let mut lines = created_unreachable(None);
+    lines.push(task(999, 1, "task-offered", (0, 1), "pending", false, "-"));
+    for invalid in [
+        task(1000, 1, "task-reported", (0, 1), "pending", false, "-"),
+        task(1000, 1, "task-accepted", (1, 1), "pending", false, "-"),
+        task(1000, 1, "task-accepted", (0, 1), "pending", false, "-").replace("task=aa", "task=bb"),
+        task(998, 1, "task-accepted", (0, 1), "pending", false, "-"),
+    ] {
+        let mut broken = lines.clone();
+        broken.push(invalid);
+        assert!(unmet(&t4(&transcript(broken)?)));
+    }
+    assert!(unmet(&t4(&transcript(lines.clone())?)));
+    lines.push(task(
+        1002,
+        1,
+        "task-accepted",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
+    assert_eq!(t4(&transcript(lines)?), Verdict::Met);
     Ok(())
 }

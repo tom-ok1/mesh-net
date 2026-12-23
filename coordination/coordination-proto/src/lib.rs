@@ -1,16 +1,16 @@
 mod diagnostic;
 mod engine;
-mod rng;
+
+pub use engine::protocol;
 mod typed;
 mod types;
 pub mod wire;
 
-pub use diagnostic::{CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop};
+pub use diagnostic::{Delivery, Diagnostic, EntityDrop};
 pub use engine::{
-    CancelError, Counters, CreateError, Engine, EntityRecord, Event, NewEntity, NewTask, Output,
-    PublishError, Purpose, Reply, RequestTag, ServerEvent, ServerId, SubscribeError,
-    TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS,
-    TaskView, UpdateError,
+    AgentDecision, AgentEvent, AgentSessionId, CallId, Counters, Create, Engine, EntityRecord,
+    Event, Fault, NewEntity, NewTask, Output, PublishError, Report, RequestTag, RequestTrace,
+    SubscribeError, TaskKey, TaskView,
 };
 pub use model::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};

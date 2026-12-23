@@ -82,7 +82,7 @@ impl ResponseToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Event {
+pub enum Event<R = ResponseToken> {
     Published {
         origin: NodeId,
         topic: Topic,
@@ -91,7 +91,7 @@ pub enum Event {
     Request {
         claimed: NodeId,
         channel: Option<ChannelId>,
-        token: ResponseToken,
+        token: R,
         remaining: Duration,
         payload: Vec<u8>,
     },
@@ -114,4 +114,55 @@ pub enum Event {
         peer: NodeId,
         channel: ChannelId,
     },
+}
+
+impl Event<crate::ReplyHandle> {
+    #[must_use]
+    pub fn snapshot(&self) -> Event {
+        match self {
+            Self::Request {
+                claimed,
+                channel,
+                token,
+                remaining,
+                payload,
+            } => Event::Request {
+                claimed: *claimed,
+                channel: *channel,
+                token: token.token(),
+                remaining: *remaining,
+                payload: payload.clone(),
+            },
+            Self::Published {
+                origin,
+                topic,
+                payload,
+            } => Event::Published {
+                origin: *origin,
+                topic: topic.clone(),
+                payload: payload.clone(),
+            },
+            Self::Notification {
+                claimed,
+                channel,
+                payload,
+            } => Event::Notification {
+                claimed: *claimed,
+                channel: *channel,
+                payload: payload.clone(),
+            },
+            Self::Answered { request, payload } => Event::Answered {
+                request: *request,
+                payload: payload.clone(),
+            },
+            Self::TimedOut { request } => Event::TimedOut { request: *request },
+            Self::Unreachable(n) => Event::Unreachable(*n),
+            Self::Reachable(n) => Event::Reachable(*n),
+            Self::Restarted(n) => Event::Restarted(*n),
+            Self::ChannelPeerRestarted { peer, channel } => Event::ChannelPeerRestarted {
+                peer: *peer,
+                channel: *channel,
+            },
+        }
+    }
 }

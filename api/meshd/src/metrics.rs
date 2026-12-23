@@ -240,6 +240,7 @@ mod tests {
             messaging: Some(pb::MessagingCounters {
                 links_refused: 4,
                 lsa_requests_dropped: 9,
+                incoming_requests_full: 12,
                 ..pb::MessagingCounters::default()
             }),
             coordination: Some(pb::CoordinationCounters {
@@ -278,6 +279,7 @@ mod tests {
         for (name, value) in [
             ("mesh_messaging_links_refused_total", "4"),
             ("mesh_messaging_lsa_requests_dropped_total", "9"),
+            ("mesh_messaging_incoming_requests_full_total", "12"),
             ("mesh_coordination_bodies_undecodable_total", "3"),
             ("mesh_messaging_publishes_without_subscriber_total", "0"),
             ("mesh_coordination_entities_dropped_total", "0"),
