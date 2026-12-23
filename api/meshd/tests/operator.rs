@@ -67,6 +67,14 @@ impl Scratch {
         self.write(&format!("{name}.toml"), &text)
     }
 
+    /// As [`Scratch::config`], listening on `port` of every address.
+    fn listening(&self, name: &str, port: u16, rest: &str) -> TestResult<String> {
+        let path = self.config(name, "", rest)?;
+        let text = std::fs::read_to_string(&path)?;
+        std::fs::write(&path, text.replace("127.0.0.1:0", &format!("[::]:{port}")))?;
+        Ok(path)
+    }
+
     /// Removes the two sockets of node `name`, which a meshd killed outright leaves.
     fn remove_sockets(&self, name: &str) -> TestResult {
         for socket in [format!("{name}.sock"), format!("{name}-admin.sock")] {
@@ -442,7 +450,7 @@ async fn a_node_that_can_find_no_one_starts_and_check_config_and_the_log_say_so_
     let dir = Scratch::new("unheard")?;
     dir.admit("a", 7).await?;
     let config = dir.config("a", "", "")?;
-    let reason = "no node is found by link-local discovery on default: ";
+    let reason = "no node is found by link-local discovery: ";
     let checked = meshd(&["check-config", "--config", &config]).await?;
     assert!(checked.status.success(), "{checked:?}");
     let warning = text(&checked.stderr);
@@ -462,13 +470,12 @@ async fn a_node_that_can_find_no_one_starts_and_check_config_and_the_log_say_so_
 async fn check_config_and_run_refuse_multicast_asked_for_on_ipv4_alone() -> TestResult {
     let dir = Scratch::new("unheard-asked")?;
     dir.admit("a", 7).await?;
-    let radio = "[[network]]\nname = \"radio\"\ninterfaces = [\"wlan0\"]\n";
-    let config = dir.config("a", "", &format!("{radio}discovery = \"link-local\"\n"))?;
+    let config = dir.config("a", "", "[discovery]\nenabled = true\n")?;
     for command in ["check-config", "run"] {
         let refused = meshd(&[command, "--config", &config, "--listen", "0.0.0.0:0"]).await?;
         assert!(!refused.status.success(), "{command}: {refused:?}");
         let reason = text(&refused.stderr);
-        for needle in [config.as_str(), "on radio", "listen on [::]:0,"] {
+        for needle in [config.as_str(), "under [discovery]", "listen on [::]:0,"] {
             assert!(reason.contains(needle), "{command}: {needle}: {reason}");
         }
     }
@@ -906,39 +913,58 @@ async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_lo
     Ok(())
 }
 
+/// A free port of every address of this machine.
+fn port() -> std::io::Result<u16> {
+    Ok(UdpSocket::bind("[::]:0")?.local_addr()?.port())
+}
+
+/// [`FAST`] with `seeds` under [discovery].
+fn fast_from(seeds: &[u16]) -> String {
+    let seeds: Vec<_> = seeds
+        .iter()
+        .map(|port| format!("127.0.0.1:{port}"))
+        .collect();
+    FAST.replace(
+        "enabled = false\n",
+        &format!("enabled = false\nseeds = {seeds:?}\n"),
+    )
+}
+
+/// An [[interface]] with `line` for loopback as Linux and as macOS call it.
+fn loopback(line: &str) -> String {
+    ["lo", "lo0"]
+        .map(|name| format!("[[interface]]\nname = \"{name}\"\n{line}\n"))
+        .concat()
+}
+
+/// An [[interface]] that leaves out every interface no earlier one names.
+const NO_OTHER: &str = "[[interface]]\nname = \"*\"\nuse = false\n";
+
 /// The whole path of an operator: an issuer's seed and two nodes' from `keygen`,
 /// a record for each from `issue`, the ledger named in both files, timing from the
-/// files, and one list of networks, the same in both. Its seeds are both nodes, so each
-/// dials itself too. `meshd status` on B prints A as adjacent and reachable once the two
-/// are linked, and `meshd links` the network of the link.
+/// files, and one list of interfaces and of seeds, the same in both. The seeds are both
+/// nodes, so each dials itself too. `meshd status` on B prints A as adjacent and
+/// reachable once the two are linked, and `meshd links` the interface of the link.
 #[tokio::test]
 async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() -> TestResult {
     let dir = Scratch::new("pair")?;
     dir.admit("a", 1).await?;
     dir.admit("b", 2).await?;
 
-    let port = || Ok::<_, std::io::Error>(UdpSocket::bind("[::]:0")?.local_addr()?.port());
     let (a_port, b_port) = (port()?, port()?);
-    let networks = format!(
-        "{FAST}\n[[network]]\nname = \"this-host\"\ninterfaces = [\"lo\", \"lo0\"]\n\
-         discovery = \"none\"\nseeds = [\"127.0.0.1:{a_port}\", \"127.0.0.1:{b_port}\"]\n"
-    );
-    let config = |name, port| -> TestResult<String> {
-        let path = dir.config(name, "", &networks)?;
-        let text = std::fs::read_to_string(&path)?;
-        std::fs::write(&path, text.replace("127.0.0.1:0", &format!("[::]:{port}")))?;
-        Ok(path)
-    };
-    let (a_config, b_config) = (config("a", a_port)?, config("b", b_port)?);
+    let same = [&fast_from(&[a_port, b_port]), &loopback(""), NO_OTHER].concat();
+    let a_config = dir.listening("a", a_port, &same)?;
+    let b_config = dir.listening("b", b_port, &same)?;
     let mut a = Daemon::run(&["--config", &a_config], None)?;
     a.listen().await?;
     let checked = meshd(&["check-config", "--config", &b_config]).await?;
     assert!(checked.status.success(), "{checked:?}");
     let checked = text(&checked.stdout);
-    assert!(
-        checked.ends_with(", on the networks this-host\n"),
-        "{checked}"
-    );
+    let (_, on) = checked
+        .trim_end()
+        .rsplit_once(", on the interfaces ")
+        .ok_or_else(|| checked.clone())?;
+    assert!(["lo", "lo0"].contains(&on), "{checked}");
     let mut b = Daemon::run(&["--config", &b_config], None)?;
     b.listen().await?;
 
@@ -966,7 +992,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     let links = meshd(&["links", "--config", &b_config]).await?;
     let links = text(&links.stdout);
     assert!(
-        links.contains(" peer=1 ") && links.contains(" network=this-host "),
+        links.contains(" peer=1 ") && links.contains(&format!(" interface={on} ")),
         "{links}"
     );
 
@@ -986,6 +1012,180 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
         text(&nobody.stderr).contains("no meshd answers on"),
         "{nobody:?}"
     );
+    Ok(())
+}
+
+/// A of a pair that listens on every address, with `more_of_a` in its file, and B, whose
+/// file has A as its one seed and says nothing of interfaces: the daemons and the two
+/// admin sockets.
+async fn seeded(dir: &Scratch, more_of_a: &str) -> TestResult<([Daemon; 2], [String; 2])> {
+    dir.admit("a", 1).await?;
+    dir.admit("b", 2).await?;
+    let (a_port, b_port) = (port()?, port()?);
+    let a = dir.listening("a", a_port, &[FAST, more_of_a].concat())?;
+    let b = dir.listening("b", b_port, &fast_from(&[a_port]))?;
+    let mut daemons = [
+        Daemon::run(&["--config", &a], None)?,
+        Daemon::run(&["--config", &b], Some("messaging_runtime=debug,info"))?,
+    ];
+    for daemon in &mut daemons {
+        daemon.listen().await?;
+    }
+    Ok((
+        daemons,
+        ["a", "b"].map(|name| dir.path(&format!("{name}-admin.sock"))),
+    ))
+}
+
+/// B is given one seed and nothing else about the network. It links to it on loopback,
+/// where the address is, and `meshd peers` prints one line for the seed, however many
+/// interfaces it is dialed from: `--json` has each of them.
+#[tokio::test]
+async fn a_meshd_given_one_seed_and_no_interface_links_to_it_and_peers_prints_it_on_one_line()
+-> TestResult {
+    let dir = Scratch::new("seeded")?;
+    let (_daemons, [_, b]) = seeded(&dir, "").await?;
+    let is_linked = |peers: &Value| {
+        entries(peers, "candidates")
+            .iter()
+            .any(|seed| seed["state"] == "CANDIDATE_STATE_LINKED")
+    };
+    let peers = answer_once(
+        &["peers", "--json", "--admin-socket", &b],
+        "B linked to its seed",
+        is_linked,
+    )
+    .await?;
+    let on = entries(&peers, "candidates")
+        .iter()
+        .find(|row| row["state"] == "CANDIDATE_STATE_LINKED");
+    let on = on.ok_or("not linked")?;
+    let place = format!(
+        "on={}({})",
+        on["attachment"],
+        on["interface"].as_str().ok_or("no interface")?
+    );
+    assert!(place.contains("(lo"), "{place}");
+
+    let printed = meshd(&["peers", "--admin-socket", &b]).await?;
+    let printed = text(&printed.stdout);
+    let of_seeds: Vec<_> = printed
+        .lines()
+        .filter(|line| line.contains("seed="))
+        .collect();
+    let [seed] = of_seeds.as_slice() else {
+        return Err(format!("not one line for the seed: {printed}").into());
+    };
+    let first = printed.lines().next();
+    let lines = printed.lines().count();
+    assert_eq!(first, Some(format!("candidates {}", lines - 1).as_str()));
+    assert!(
+        seed.starts_with("  seed=0 peer=1 state=CANDIDATE_STATE_LINKED ") && seed.contains(&place),
+        "{seed}"
+    );
+    Ok(())
+}
+
+/// A's file adds 40 to the cost of loopback. A's own link there costs that much more
+/// than B's, and B holds it so in the link state, under the number of A's interface.
+#[tokio::test]
+async fn the_extra_cost_of_an_interface_reaches_the_link_state_of_the_other_node() -> TestResult {
+    let dir = Scratch::new("extra-cost")?;
+    let (_daemons, [a, b]) = seeded(&dir, &loopback("extra_cost = 40")).await?;
+    let stated = |lsdb: &Value, origin: u64| {
+        let records = entries(lsdb, "records").iter();
+        let mut of_it = records.filter(|record| record["origin"] == origin);
+        let on = entries(of_it.next()?, "attachments").iter().cloned();
+        on.into_iter().find(|on| !entries(on, "links").is_empty())
+    };
+    let lsdb = answer_once(
+        &["lsdb", "--json", "--admin-socket", &b],
+        "a link stated by both",
+        |lsdb| [1, 2].iter().all(|origin| stated(lsdb, *origin).is_some()),
+    )
+    .await?;
+    let links = answer(&["links", "--json", "--admin-socket", &a]).await?;
+    let [link] = entries(&links, "links") else {
+        return Err(format!("not one link: {links}").into());
+    };
+    let number = &link["attachment"];
+    assert_eq!(link["cost"], 50, "{link}");
+    let expected = |interface: &Value, peer: u32, cost: u32| {
+        json!({"attachment": number, "interface": interface, "links": [
+            {"peer": peer, "peer_attachment": number, "cost": cost}
+        ]})
+    };
+    assert_eq!(
+        stated(&lsdb, 1),
+        Some(expected(&Value::Null, 2, 50)),
+        "A tells no one what its interface is called: {lsdb}"
+    );
+    assert_eq!(stated(&lsdb, 2), Some(expected(&link["interface"], 1, 10)));
+    Ok(())
+}
+
+/// A's file leaves loopback out, the one interface where B's seed is A. The two do not
+/// link, and A says so before it starts; without that rule they do, as the tests above.
+#[tokio::test]
+async fn an_interface_the_file_leaves_out_takes_no_link() -> TestResult {
+    let dir = Scratch::new("left-out")?;
+    let ([_a, mut b], [a_socket, b_socket]) = seeded(&dir, &loopback("use = false")).await?;
+    let checked = meshd(&["check-config", "--config", &dir.path("a.toml")]).await?;
+    assert!(checked.status.success(), "{checked:?}");
+    let checked = text(&checked.stdout);
+    let (_, on) = checked
+        .rsplit_once(", on ")
+        .ok_or_else(|| checked.clone())?;
+    let mut names = on.trim_end().split([' ', ',']);
+    assert!(
+        !names.any(|name| ["lo", "lo0"].contains(&name)),
+        "{checked}"
+    );
+
+    for _ in 0..20 {
+        b.line_with(&["dial failed"]).await?;
+    }
+    for socket in [&a_socket, &b_socket] {
+        let links = answer(&["links", "--json", "--admin-socket", socket]).await?;
+        assert_eq!(links, json!({"links": []}));
+    }
+    Ok(())
+}
+
+/// Two meshd whose files say nothing of the network find each other by multicast on the
+/// interfaces this machine has, link on one that is not loopback, and each has a route.
+#[tokio::test]
+#[ignore = "needs an interface beside loopback with an IPv6 link-local address that carries \
+            multicast, such as a machine that is on a network has"]
+async fn two_meshd_told_nothing_of_the_network_link() -> TestResult {
+    let dir = Scratch::new("nothing")?;
+    let mut daemons = Vec::new();
+    for (name, node) in [("a", 1), ("b", 2)] {
+        dir.admit(name, node).await?;
+    }
+    for name in ["a", "b"] {
+        let config = dir.listening(name, port()?, "")?;
+        daemons.push(Daemon::run(&["--config", &config], None)?);
+    }
+    for (name, peer) in [("a", 2), ("b", 1)] {
+        let socket = dir.path(&format!("{name}-admin.sock"));
+        wait_for(&socket).await?;
+        let routes = answer_once(
+            &["routes", "--json", "--admin-socket", &socket],
+            "a route",
+            |routes| !entries(routes, "routes").is_empty(),
+        )
+        .await?;
+        let [route] = entries(&routes, "routes") else {
+            return Err(format!("not one route: {routes}").into());
+        };
+        assert_eq!(route["destination"], peer, "{routes}");
+        let links = answer(&["links", "--json", "--admin-socket", &socket]).await?;
+        for link in entries(&links, "links") {
+            let interface = link["interface"].as_str().ok_or("no interface")?;
+            assert!(!interface.starts_with("lo"), "{link}");
+        }
+    }
     Ok(())
 }
 
@@ -1154,9 +1354,19 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
         .iter()
         .find(|record| record["origin"] == 2)
         .ok_or("no record of B")?;
+    let number = &link["attachment"];
+    let interface = link["interface"].as_str().ok_or("no interface")?;
+    assert!(["lo", "lo0"].contains(&interface), "{link}");
     assert_eq!(
-        of_b["networks"],
-        json!([{"name": "default", "cost": 10, "neighbors": [1], "degraded": []}]),
+        (&link["cost"], &link["peer_attachment"]),
+        (&json!(10), number)
+    );
+    assert!(link["rtt_us"].is_u64(), "{link}");
+    assert_eq!(
+        of_b["attachments"],
+        json!([{"attachment": number, "interface": interface, "links": [
+            {"peer": 1, "peer_attachment": number, "cost": 10}
+        ]}]),
         "{lsdb}"
     );
 
@@ -1165,7 +1375,8 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
         peers,
         json!({"candidates": [{
             "peer": 1,
-            "network": "default",
+            "attachment": number,
+            "interface": interface,
             "static_address": {"index": 0},
             "discovered": null,
             "state": "CANDIDATE_STATE_LINKED",

@@ -15,7 +15,7 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::cli::Target;
 use crate::text::hex;
-use crate::{Failure, status};
+use crate::{Failure, peers, status};
 
 pub const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
@@ -304,12 +304,21 @@ impl Serialize for Dump<'_> {
     }
 }
 
+fn typed<M: prost::Message + Default>(
+    question: Question,
+    answer: &DynamicMessage,
+) -> Result<M, Failure> {
+    let rpc = question.rpc();
+    answer
+        .transcode_to()
+        .map_err(|e| Failure::new(format!("the answer to {rpc} does not decode: {e}")))
+}
+
 fn text(question: Question, answer: &DynamicMessage) -> Result<String, Failure> {
-    if question == Question::Status {
-        let status = answer
-            .transcode_to::<admin::NodeStatus>()
-            .map_err(|e| Failure::new(format!("the answer to GetStatus does not decode: {e}")))?;
-        return Ok(status::render(&status));
+    match question {
+        Question::Status => return Ok(status::render(&typed(question, answer)?)),
+        Question::Peers => return Ok(peers::render(&typed(question, answer)?)),
+        Question::Links | Question::Routes | Question::LinkState => {}
     }
     let mut text = String::new();
     for (field, value) in fields(answer) {
@@ -412,6 +421,14 @@ mod tests {
         .unwrap()
     }
 
+    fn stated(peer: u32, peer_attachment: u32, cost: u32) -> admin::StatedLink {
+        admin::StatedLink {
+            peer,
+            peer_attachment,
+            cost,
+        }
+    }
+
     fn json(question: Question, answer: &impl prost::Message) -> Value {
         serde_json::from_str(&line(question, answer)).unwrap()
     }
@@ -456,8 +473,11 @@ mod tests {
                     id: 7,
                     peer: 2,
                     origin: admin::LinkOrigin::DialedStatic.into(),
-                    attachment: Some(3),
-                    network: "radio".to_owned(),
+                    attachment: 3,
+                    interface: Some("wlan0".to_owned()),
+                    peer_attachment: Some(14),
+                    cost: 24,
+                    rtt_us: Some(30_500),
                     heard: true,
                     two_way: true,
                     up_for_ms: 1_500,
@@ -487,7 +507,10 @@ mod tests {
                     "peer": 2,
                     "origin": "LINK_ORIGIN_DIALED_STATIC",
                     "attachment": 3,
-                    "network": "radio",
+                    "interface": "wlan0",
+                    "peer_attachment": 14,
+                    "cost": 24,
+                    "rtt_us": 30500,
                     "heard": true,
                     "two_way": true,
                     "up_for_ms": 1500,
@@ -506,8 +529,11 @@ mod tests {
                     "id": 8,
                     "peer": 3,
                     "origin": "LINK_ORIGIN_UNSPECIFIED",
-                    "attachment": null,
-                    "network": "",
+                    "attachment": 0,
+                    "interface": null,
+                    "peer_attachment": null,
+                    "cost": 0,
+                    "rtt_us": null,
                     "heard": false,
                     "two_way": false,
                     "up_for_ms": 0,
@@ -593,17 +619,16 @@ mod tests {
     }
 
     #[test]
-    fn a_link_state_record_holds_its_neighbors_and_its_patterns() {
+    fn a_link_state_record_holds_its_links_by_attachment_and_its_patterns() {
         let answer = admin::LinkState {
             records: vec![admin::LinkStateRecord {
                 origin: 1,
                 sequence: 9,
                 run: 1_700_000_000_000,
-                networks: vec![admin::StatedNetwork {
-                    name: "radio".to_owned(),
-                    cost: 10,
-                    neighbors: vec![2, 3],
-                    degraded: vec![3],
+                attachments: vec![admin::StatedAttachment {
+                    attachment: 3,
+                    interface: None,
+                    links: vec![stated(2, 14, 10), stated(3, 3, 50)],
                 }],
                 subscriptions: vec!["drone/**".to_owned()],
                 age_ms: 120,
@@ -615,9 +640,14 @@ mod tests {
                 "origin": 1,
                 "sequence": 9,
                 "run": 1_700_000_000_000_u64,
-                "networks": [
-                    {"name": "radio", "cost": 10, "neighbors": [2, 3], "degraded": [3]}
-                ],
+                "attachments": [{
+                    "attachment": 3,
+                    "interface": null,
+                    "links": [
+                        {"peer": 2, "peer_attachment": 14, "cost": 10},
+                        {"peer": 3, "peer_attachment": 3, "cost": 50}
+                    ]
+                }],
                 "subscriptions": ["drone/**"],
                 "age_ms": 120
             }]})
@@ -630,7 +660,8 @@ mod tests {
             candidates: vec![
                 admin::PeerCandidate {
                     peer: Some(1),
-                    network: "wan-a".to_owned(),
+                    attachment: 5,
+                    interface: Some("wwan0".to_owned()),
                     source: Some(admin::peer_candidate::Source::StaticAddress(
                         admin::StaticAddress { index: 0 },
                     )),
@@ -641,7 +672,7 @@ mod tests {
                 admin::PeerCandidate {
                     peer: Some(4),
                     source: Some(admin::peer_candidate::Source::Discovered(
-                        admin::DiscoveredPeer { attachment: None },
+                        admin::DiscoveredPeer {},
                     )),
                     state: admin::CandidateState::Full.into(),
                     ..admin::PeerCandidate::default()
@@ -654,7 +685,8 @@ mod tests {
             json!({"candidates": [
                 {
                     "peer": 1,
-                    "network": "wan-a",
+                    "attachment": 5,
+                    "interface": "wwan0",
                     "static_address": {"index": 0},
                     "discovered": null,
                     "state": "CANDIDATE_STATE_WAITING",
@@ -663,16 +695,18 @@ mod tests {
                 },
                 {
                     "peer": 4,
-                    "network": "",
+                    "attachment": 0,
+                    "interface": null,
                     "static_address": null,
-                    "discovered": {"attachment": null},
+                    "discovered": {},
                     "state": "CANDIDATE_STATE_FULL",
                     "retry_in_ms": null,
                     "last_failure": null
                 },
                 {
                     "peer": null,
-                    "network": "",
+                    "attachment": 0,
+                    "interface": null,
                     "static_address": null,
                     "discovered": null,
                     "state": "CANDIDATE_STATE_UNSPECIFIED",
@@ -763,7 +797,8 @@ mod tests {
                 admin::Link {
                     id: 7,
                     peer: 2,
-                    network: "radio".to_owned(),
+                    interface: Some("wlan0".to_owned()),
+                    cost: 24,
                     two_way: true,
                     transport: Some(admin::LinkSample {
                         rtt_us: 250,
@@ -786,7 +821,8 @@ mod tests {
             lines
                 .get(1)
                 .is_some_and(|line| line.starts_with("  id=7 peer=2 ")
-                    && line.contains(" network=radio ")
+                    && line.contains(" interface=wlan0 ")
+                    && line.contains(" cost=24 ")
                     && line.contains(" two_way=true ")
                     && line.contains(" transport.rtt_us=250 ")),
             "{printed}"
@@ -804,12 +840,11 @@ mod tests {
     }
 
     #[test]
-    fn text_puts_each_network_of_a_record_on_a_line_of_its_own_below_it() {
-        let network = |name: &str, cost, neighbors, degraded| admin::StatedNetwork {
-            name: name.to_owned(),
-            cost,
-            neighbors,
-            degraded,
+    fn text_puts_each_attachment_of_a_record_and_each_link_on_it_on_a_line_of_its_own_below_it() {
+        let on = |attachment, name: &str, links| admin::StatedAttachment {
+            attachment,
+            interface: Some(name.to_owned()),
+            links,
         };
         let answer = admin::LinkState {
             records: vec![
@@ -817,9 +852,9 @@ mod tests {
                     origin: 1,
                     sequence: 9,
                     run: 17,
-                    networks: vec![
-                        network("radio", 10, vec![2, 3], vec![3]),
-                        network("wan-a", 50, vec![], vec![]),
+                    attachments: vec![
+                        on(3, "wlan0", vec![stated(2, 14, 10), stated(3, 3, 50)]),
+                        on(5, "wwan0", vec![]),
                     ],
                     subscriptions: vec!["drone/**".to_owned()],
                     age_ms: 120,
@@ -834,8 +869,10 @@ mod tests {
             text(Question::LinkState, &decoded(Question::LinkState, &answer)).unwrap(),
             "records 2\n  \
                origin=1 sequence=9 run=17 subscriptions=[\"drone/**\"] age_ms=120\n    \
-                 networks name=radio cost=10 neighbors=[2,3] degraded=[3]\n    \
-                 networks name=wan-a cost=50 neighbors=[] degraded=[]\n  \
+                 attachments attachment=3 interface=wlan0\n      \
+                   links peer=2 peer_attachment=14 cost=10\n      \
+                   links peer=3 peer_attachment=3 cost=50\n    \
+                 attachments attachment=5 interface=wwan0\n  \
                origin=2 sequence=0 run=0 subscriptions=[] age_ms=0\n"
         );
     }

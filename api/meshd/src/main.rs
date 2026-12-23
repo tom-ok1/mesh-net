@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{MeshConfig, Networks, Notices};
+use coordination_node::{Discovery, Host as _, MeshConfig, Notices, ThisHost, attach};
 use meshd::cli::{self, Command, Issue};
 use meshd::metrics::{Metrics, serve_metrics};
 use meshd::settings::{LogFormat, Run, SocketConfig};
@@ -74,19 +74,36 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
         Some(address) => format!(", and /metrics on {address}"),
         None => String::new(),
     };
-    let networks = match run.quic.networks {
-        Networks::Unlisted => String::new(),
-        Networks::Listed(_) => format!(", on the networks {}", run.networks()),
-    };
     writeln!(
         std::io::stdout().lock(),
-        "ok: node {} would listen on {}, serve applications on {} and its operator on {}{metrics}{networks}",
+        "ok: node {} would listen on {}, serve applications on {} and its operator on {}{metrics}{}",
         own.node,
         run.quic.listen,
         shown(&run.socket),
-        shown(&run.admin)
+        shown(&run.admin),
+        interfaces(run)?
     )?;
     Ok(())
+}
+
+fn interfaces(run: &Run) -> Result<String, Failure> {
+    if run.quic.interfaces.is_empty() {
+        return Ok(String::new());
+    }
+    let here = ThisHost
+        .interfaces()
+        .map_err(|e| failed("cannot list the interfaces of this machine", &e))?;
+    let used: Vec<String> = attach(&run.quic.interfaces, &here, run.quic.listen)
+        .into_values()
+        .map(|on| match on.extra_cost.as_raw() {
+            0 => on.interface.name,
+            extra => format!("{} (extra cost {extra})", on.interface.name),
+        })
+        .collect();
+    Ok(match used.as_slice() {
+        [] => ", on no interface this machine has now".to_owned(),
+        used => format!(", on the interfaces {}", used.join(", ")),
+    })
 }
 
 fn shown(socket: &SocketConfig) -> String {
@@ -217,8 +234,8 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     config.neighbours = run.neighbours;
     config.protocol = run.protocol;
     config.runtime = run.runtime;
-    let (networks, discover) = (run.networks(), run.discovers());
-    let node = coordination_node::start(&config, run.quic, run.dial, run.discovery)
+    let discover = run.discovery != Discovery::None;
+    let node = coordination_node::start(&config, run.quic, run.seeds, run.discovery)
         .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
         target: TARGET,
@@ -227,7 +244,6 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         socket = %sockets.mesh.path().display(),
         admin_socket = %sockets.admin.path().display(),
         metrics = %metrics_at,
-        networks,
         discover,
         "meshd is serving"
     );

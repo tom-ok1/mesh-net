@@ -10,7 +10,7 @@ use messaging_wire::NodeId;
 use model::{Pattern, Topic};
 use model_testkit::running::{Running, Source};
 
-use crate::net::{MESH_PROTO, MemTransport, Net, Nodes, TestResult, seeds};
+use crate::net::{MESH_PROTO, MemTransport, Net, Nodes, Place, TestResult, seeds};
 
 #[derive(Debug)]
 pub struct Mesh {
@@ -36,7 +36,7 @@ impl Plan {
         &self,
         i: usize,
         run: u64,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         let transport = self.nodes.transport(i)?;
         let core = self.nodes.core(i, run, 1, self.config, self.neighbours)?;
         let dial = self

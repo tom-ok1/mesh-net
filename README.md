@@ -11,8 +11,9 @@ from a key, a listen address and the nodes it trusts;
 `coordination/coordination-node/tests/examples.rs` starts one from a file of member
 records and publishes an entity, and is compiled with the tests. Nodes
 that trust each other find each other on the segment by IPv6 link-local multicast
-and relay for the ones out of reach. A node may be on several networks at once, such
-as a radio, a cellular network and a wire: see [Several networks](#several-networks).
+and relay for the ones out of reach. A node with several interfaces, such as a radio, a
+cellular modem and a wire, uses them all without being told: see
+[Interfaces and seeds](#interfaces-and-seeds).
 
 An application in any other language runs the daemon meshd, the one binary the
 repository ships, below.
@@ -24,8 +25,8 @@ Whole meshes run in one process in the tests:
 - `messaging/messaging-node/tests/custom_link.rs`: the messaging layer over an
   embedder's own link, with nodes moving in and out of range.
 - `messaging/messaging-node/tests/embed.rs`: the messaging layer over QUIC.
-- `messaging/messaging-node/tests/networks.rs`: nodes on two networks at once, one of
-  them found by a beacon of the embedder's own.
+- `messaging/messaging-node/tests/networks.rs`: nodes linked over two interfaces at once,
+  one of them discovered by a beacon of the embedder's own.
 - `api/meshd/tests/two_nodes.rs`: two nodes, each behind meshd on its own two sockets,
   driven through the generated gRPC clients.
 
@@ -82,64 +83,62 @@ again.
 
 The file is TOML. `[node]` holds what the flags say (`seed_file`,
 `listen`, `socket`, `socket_group`, `mesh`, `issuer`, `members`, `members_files`), each
-`[[network]]` a network the mesh may use, and `[admin]` the admin socket (`socket`, `group`); `[discovery]`, `[protocol]` and `[link]` tune
+`[[interface]]` a rule for some interfaces of the machine, and `[admin]` the admin socket
+(`socket`, `group`); `[discovery]` holds the seeds, and with `[protocol]` and `[link]` tunes
 the node (the neighbour limit, the Hello and dead intervals, the send window of a
 link and the rest, each with its default when absent); `[log]` holds the filter and
 the format. A flag wins over the file, and `--member`, `--members-file` and `--dial` add
-to its lists: `--dial <network>=<address>` adds a seed to a network of the file. A key meshd does not know, or timing that cannot work, ends `run` and
+to its lists: `--dial <address>` adds a seed. A key meshd does not know, or timing that cannot work, ends `run` and
 `check-config` with the reason and the line; `check-config` also says which number
 the records give the node, or that none holds its key. `meshd status` prints what the node sees: each other
 node with whether it is adjacent and reachable, and every count of what was
 dropped, timed out or sent again that is not zero; a program reads the same from the
 rpc `GetStatus`. `meshd links`, `routes`, `lsdb` and `peers` print its links, the
 first hop toward each node, the link state it holds and the peers it may link to,
-with what holds each dial back; a link and a peer name their network, and the link
-state says of each node on which networks it is, at what cost, and with which
-neighbours, the degraded ones marked. These four and `status` take `--json`, and then
+with what holds each dial back. A link names its interface, its cost and the round trip
+the cost was measured from; the link state says of each node over which of its interfaces,
+by number, it is linked to whom and at what cost; and `peers` has one line for a seed,
+however many interfaces it is dialed from. These four and `status` take `--json`, and then
 print the answer of their rpc as one JSON value, its fields named as in admin.proto, for
 a program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
 report.
 
-### Several networks
+### Interfaces and seeds
 
-The configuration file lists every network the mesh may use, and is the same on every
-machine of the fleet:
+A node uses every interface of its machine, as they come and go: near each it finds the
+other nodes by IPv6 link-local multicast, it may hold a link to the same node over several,
+and a message takes the links whose costs add up to the least. The cost of a link is
+measured from its round trip; it does not know how much more the link could carry. The
+file is needed only for what a node cannot find out by itself:
 
-    [[network]]
-    name = "radio"
-    interfaces = ["wlan*", "wlp*"]    # found by IPv6 link-local multicast
+    [discovery]
+    seeds = ["10.20.0.1:7300"]    # nodes to start from, where multicast does not reach
 
-    [[network]]
-    name = "wan-a"
-    addresses = ["10.20.0.0/16"]
-    discovery = "none"                # no multicast here: start from the seeds
-    seeds = ["10.20.0.1:7300", "10.20.0.2:7300"]
-    cost = 50                         # used when the radio's links cost more
+    [[interface]]
+    name = "docker*"              # leads to no other node: leave it alone
+    use = false
 
-Each node looks at its own interfaces to see which networks it is on: one is on a
-network when its name matches a pattern of `interfaces` or it holds an address in one of
-`addresses`. A network none of them is on stays unused, and interfaces may come, go and
-change address while the node runs. On each network the node links by itself to the nodes
-it reaches there, and messages take the cheapest way over all of them, so a node that is
-only on the radio is served by the other networks of a node that is on both.
+    [[interface]]
+    name = "wwan*"                # metered: only for what the others cannot carry
+    extra_cost = 50
 
-Every interface on a network gets a QUIC socket of its own, bound to the interface, so
-that what is sent for a network leaves by it whatever the routing table prefers. On Linux
-that needs 5.7 or later (or CAP_NET_RAW); `run` says so when it is refused. `listen` must
-then be `[::]:<port>`, which takes IPv4 as well, or `0.0.0.0:<port>` on a machine without
-IPv6. Link-local multicast needs IPv6, so on the latter it finds no one: give each network
-`discovery = "none"` and seeds. `run` and `check-config` refuse a network that asks for
-`discovery = "link-local"` there, and warn of one that leaves `discovery` out.
+`seeds` are for networks without multicast, such as a cellular or a satellite one; one node
+that can be reached is enough, since the rest is learnt from it. Leave out the interfaces of
+containers (`docker*`, `veth*`), and give a metered link an `extra_cost`, 0 to 1000, on top
+of what is measured: 10 up to 8 ms, 24 around 50 ms, 520 above a second. The first
+`[[interface]]` whose `name` matches counts, so one file may serve every machine, and
+`check-config` says which interfaces of this one the file leaves.
 
-An interface on two networks is an error that names both. `check-config` refuses a list
-that cannot work on any machine: a name, a pattern or an address twice, or a range, a cost
-or a seed that is none. With no `[[network]]`, every interface but loopback is on one
-network, `default`.
+Each interface gets a QUIC socket of its own, bound to it, so that what is sent over a link
+leaves by its interface whatever the routing table prefers. That holds for a `listen` of one
+address too. On Linux it needs 5.7 or later, or CAP_NET_RAW; `run` says so when it is
+refused. `listen = "[::]:<port>"` takes IPv4 as well. On an IPv4 address the node finds no
+one, since multicast needs IPv6: `run` and `check-config` warn of it, and refuse it when the
+file says `enabled = true` under `[discovery]`.
 
-A Rust application gives the same list as `QuicConfig::networks`, and passes `start` the
-seeds and how each network is discovered. It may discover a network its own way:
-`Discovery::custom` takes a function that makes a `LinkBeacon` for each interface on that
-network.
+A Rust application gives the same rules as `QuicConfig::interfaces`, and passes `start` the
+seeds and how the node discovers: `Discovery::custom` takes a function that makes a
+`LinkBeacon` for each interface.
 
 ### Sockets, logs and metrics
 

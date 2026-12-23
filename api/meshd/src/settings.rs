@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use coordination_node::{
-    Discoveries, Discovery, MemberRecord, MeshId, NetworkName, Networks, PeeringConfig,
-    ProtocolConfig, QuicConfig, RuntimeConfig, Seed, Unheard, public_key,
+    Discovery, MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig,
+    Unheard, public_key,
 };
 
 use crate::{Failure, Group, keys, members};
@@ -21,7 +21,7 @@ pub struct Layer {
     pub issuer: Option<[u8; 32]>,
     pub members: Vec<MemberRecord>,
     pub members_files: Vec<PathBuf>,
-    pub dial: Vec<Seed>,
+    pub seeds: Vec<SocketAddr>,
     pub discover: Option<bool>,
     pub log_filter: Option<LogFilter>,
     pub log_format: Option<LogFormat>,
@@ -55,7 +55,7 @@ impl Layer {
             issuer: self.issuer.or(below.issuer),
             members: append(below.members, self.members),
             members_files: append(below.members_files, self.members_files),
-            dial: append(below.dial, self.dial),
+            seeds: append(below.seeds, self.seeds),
             discover: self.discover.or(below.discover),
             log_filter: self.log_filter.or(below.log_filter),
             log_format: self.log_format.or(below.log_format),
@@ -87,8 +87,8 @@ pub struct Run {
     pub log_format: LogFormat,
     pub metrics: Option<SocketAddr>,
     pub quic: QuicConfig,
-    pub dial: Vec<Seed>,
-    pub discovery: Discoveries,
+    pub seeds: Vec<SocketAddr>,
+    pub discovery: Discovery,
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
     pub runtime: RuntimeConfig,
@@ -167,29 +167,8 @@ impl SocketConfig {
 
 impl Run {
     #[must_use]
-    pub fn networks(&self) -> String {
-        match &self.quic.networks {
-            Networks::Unlisted => NetworkName::DEFAULT.to_string(),
-            Networks::Listed(listed) => {
-                let names: Vec<String> = listed.iter().map(|on| on.name.to_string()).collect();
-                names.join(", ")
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn discovers(&self) -> bool {
-        let is_discovered = |network| *self.discovery.of(network) != Discovery::None;
-        match &self.quic.networks {
-            Networks::Unlisted => is_discovered(NetworkName::DEFAULT),
-            Networks::Listed(listed) => listed.iter().any(|on| is_discovered(on.name)),
-        }
-    }
-
-    #[must_use]
     pub fn unheard(&self) -> Option<Unheard> {
-        self.quic
-            .unheard(|network| self.discovery.of(network).clone())
+        Unheard::on(self.quic.listen, &self.discovery)
     }
 
     pub fn seed(&self) -> Result<([u8; 32], Option<u32>), Failure> {
@@ -265,8 +244,8 @@ mod tests {
             log_format: LogFormat::Text,
             metrics: None,
             quic: QuicConfig::new("127.0.0.1:0".parse().unwrap()),
-            dial: Vec::new(),
-            discovery: Discovery::None.into(),
+            seeds: Vec::new(),
+            discovery: Discovery::None,
             neighbours: PeeringConfig::default(),
             protocol: ProtocolConfig::default(),
             runtime: RuntimeConfig::default(),

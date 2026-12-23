@@ -1,6 +1,5 @@
-mod networks;
+mod seeds;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -20,20 +19,21 @@ pub use messaging_link::{
     LinkReceiver, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use messaging_link_quinn::{
-    AddressRange, AddressRangeError, Attached, Attachment, DEFAULT_PORT as DEFAULT_BEACON_PORT,
-    DEFAULT_SEND_WINDOW, Discovery, Host, Interface, InterfaceAddress, InterfacePattern,
-    InterfacePatternError, Over, ThisHost, Unheard, addresses,
+    Attached, Attachment, DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, Discovery,
+    Host, Interface, InterfaceAddress, InterfacePattern, InterfacePatternError, InterfaceRule,
+    ThisHost, Unheard, addresses, attach,
 };
 pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
-    CandidateSource, CandidateState, ChannelId, Cost, Counters, DialFailure, Event, LinkInfo,
-    LinkOrigin, LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
-    Messaging, NetworkName, NetworkNameError, NextEvent, NodeId, Pattern, PeerCandidate,
-    RequestError, RequestId, ResponseToken, Route, RuntimeError, StatedNetwork, Status, Topic,
+    CandidateSource, CandidateState, CapacityError, ChannelId, Cost, Counters, DialFailure, Event,
+    ExtraCost, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN,
+    MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging, NextEvent, NodeId, Pattern, PeerCandidate,
+    RequestError, RequestId, ResponseToken, Route, RuntimeError, StatedAttachment, StatedLink,
+    Status, Topic,
 };
-pub use networks::{ListedNetwork, Networks, NetworksError, Seed};
+pub use seeds::UndialableSeed;
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -67,19 +67,13 @@ pub trait LinkSetup: sealed::Sealed {
     type Bound;
     type Seed;
 
-    fn plan(&self, dial: Vec<Self::Seed>) -> Result<Plan<Addr<Self>>, StartError>;
+    fn dialed(&self, seeds: Vec<Self::Seed>) -> Result<Vec<Addr<Self>>, StartError>;
 
     fn bind(
         self,
         seed: [u8; 32],
         members: &Membership,
     ) -> Result<(Self::Transport, Self::Bound), StartError>;
-}
-
-#[derive(Debug)]
-pub struct Plan<A> {
-    costs: BTreeMap<NetworkName, Cost>,
-    dial: Vec<(NetworkName, A)>,
 }
 
 type Addr<L> = <<L as LinkSetup>::Transport as Transport>::Addr;
@@ -95,7 +89,7 @@ mod sealed {
 #[non_exhaustive]
 pub struct QuicConfig {
     pub listen: SocketAddr,
-    pub networks: Networks,
+    pub interfaces: Vec<InterfaceRule>,
     pub send_window: NonZeroU64,
 }
 
@@ -104,7 +98,7 @@ impl QuicConfig {
     pub fn new(listen: SocketAddr) -> Self {
         Self {
             listen,
-            networks: Networks::Unlisted,
+            interfaces: Vec::new(),
             send_window: DEFAULT_SEND_WINDOW,
         }
     }
@@ -114,13 +108,8 @@ impl QuicConfig {
         QuicOn { config: self, host }
     }
 
-    pub fn validate(&self, dial: &[Seed]) -> Result<(), NetworksError> {
-        self.networks.validate(self.listen, dial)
-    }
-
-    #[must_use]
-    pub fn unheard(&self, by: impl Fn(NetworkName) -> Discovery) -> Option<Unheard> {
-        Unheard::on(&self.networks.clone().coverage(), self.listen, by)
+    pub fn validate(&self, seeds: &[SocketAddr]) -> Result<(), UndialableSeed> {
+        seeds::dialable(seeds, self.listen)
     }
 }
 
@@ -140,14 +129,11 @@ pub struct QuicBound {
 impl LinkSetup for QuicConfig {
     type Transport = QuinnTransport;
     type Bound = QuicBound;
-    type Seed = Seed;
+    type Seed = SocketAddr;
 
-    fn plan(&self, dial: Vec<Seed>) -> Result<Plan<QuicAddr>, StartError> {
-        self.validate(&dial).map_err(StartError::new)?;
-        Ok(Plan {
-            costs: self.networks.costs(),
-            dial: dial.into_iter().map(Seed::on_its_network).collect(),
-        })
+    fn dialed(&self, seeds: Vec<SocketAddr>) -> Result<Vec<QuicAddr>, StartError> {
+        self.validate(&seeds).map_err(StartError::new)?;
+        Ok(seeds.into_iter().map(QuicAddr::from).collect())
     }
 
     fn bind(
@@ -162,10 +148,10 @@ impl LinkSetup for QuicConfig {
 impl<H: Host> LinkSetup for QuicOn<H> {
     type Transport = QuinnTransport;
     type Bound = QuicBound;
-    type Seed = Seed;
+    type Seed = SocketAddr;
 
-    fn plan(&self, dial: Vec<Seed>) -> Result<Plan<QuicAddr>, StartError> {
-        self.config.plan(dial)
+    fn dialed(&self, seeds: Vec<SocketAddr>) -> Result<Vec<QuicAddr>, StartError> {
+        self.config.dialed(seeds)
     }
 
     fn bind(
@@ -175,17 +161,16 @@ impl<H: Host> LinkSetup for QuicOn<H> {
     ) -> Result<(QuinnTransport, QuicBound), StartError> {
         let QuicConfig {
             listen,
-            networks,
+            interfaces,
             send_window,
         } = self.config;
         let mut link = QuinnConfig::default();
         link.send_window = send_window;
-        let coverage = networks.coverage();
         let (transport, listening) =
-            QuinnTransport::listening(listen, seed, members, &link, coverage, self.host)
+            QuinnTransport::listening(listen, seed, members, &link, interfaces, self.host)
                 .map_err(StartError::new)?;
         let bound = QuicBound {
-            local_addr: transport.local_addr().map_err(StartError::new)?,
+            local_addr: transport.local_addr(),
             listening,
         };
         Ok((transport, bound))
@@ -200,12 +185,8 @@ impl<R: RawTransport> LinkSetup for Raw<R> {
     type Bound = ();
     type Seed = R::Addr;
 
-    fn plan(&self, dial: Vec<R::Addr>) -> Result<Plan<R::Addr>, StartError> {
-        let on_default = |addr| (NetworkName::DEFAULT, addr);
-        Ok(Plan {
-            costs: BTreeMap::new(),
-            dial: dial.into_iter().map(on_default).collect(),
-        })
+    fn dialed(&self, seeds: Vec<R::Addr>) -> Result<Vec<R::Addr>, StartError> {
+        Ok(seeds)
     }
 
     fn bind(self, seed: [u8; 32], members: &Membership) -> Result<(Secured<R>, ()), StartError> {
@@ -224,7 +205,7 @@ impl Undiscovered<QuicAddr> for QuicBound {
     type Beacon = Attachments;
 
     fn undiscovered(&self) -> Result<Attachments, SetupError> {
-        self.listening.discovered(|_| Discovery::None)
+        self.listening.discovered(Discovery::None)
     }
 }
 
@@ -241,12 +222,10 @@ pub fn no_beacon<B: Undiscovered<A>, A>(bound: &B) -> Result<B::Beacon, SetupErr
 }
 
 pub fn link_local(port: u16) -> impl FnOnce(&QuicBound) -> Result<Attachments, SetupError> {
-    discovered(move |_| Discovery::LinkLocal { port })
+    discovered(Discovery::LinkLocal { port })
 }
 
-pub fn discovered(
-    by: impl Fn(NetworkName) -> Discovery,
-) -> impl FnOnce(&QuicBound) -> Result<Attachments, SetupError> {
+pub fn discovered(by: Discovery) -> impl FnOnce(&QuicBound) -> Result<Attachments, SetupError> {
     move |bound: &QuicBound| bound.listening.discovered(by)
 }
 
@@ -287,7 +266,7 @@ impl std::error::Error for StartError {
 pub fn start<L, F, B, E>(
     config: &MeshConfig,
     link: L,
-    dial: Vec<L::Seed>,
+    seeds: Vec<L::Seed>,
     beacon: F,
 ) -> Result<Started<L::Bound>, StartError>
 where
@@ -296,7 +275,7 @@ where
     B: Beacon<Addr = Addr<L>>,
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let Plan { costs, dial } = link.plan(dial)?;
+    let seeds = link.dialed(seeds)?;
     let members = Membership::new(config.issuer, config.mesh, config.members.iter().copied())
         .map_err(StartError::new)?;
     let key = NodeKey::new(config.seed, &members).map_err(StartError::new)?;
@@ -309,7 +288,6 @@ where
             members,
             protocol: config.protocol,
             peering: config.neighbours,
-            networks: costs,
             started_ms: wall_clock_ms(),
             run: Run::from_raw(random_run().map_err(StartError::new)?),
             rng_seed: u64::from(me.as_raw()),
@@ -317,7 +295,7 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (runtime, notices) = LinkRuntime::new(core, transport, beacon, dial, config.runtime);
+    let (runtime, notices) = LinkRuntime::new(core, transport, beacon, seeds, config.runtime);
     Ok(Started {
         node_id: me,
         bound,

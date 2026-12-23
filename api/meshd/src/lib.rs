@@ -10,6 +10,7 @@ pub mod keys;
 pub mod logs;
 pub mod members;
 pub mod metrics;
+mod peers;
 mod service;
 pub mod settings;
 mod socket;

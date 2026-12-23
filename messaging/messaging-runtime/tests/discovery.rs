@@ -11,13 +11,15 @@ pub mod segment;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use messaging_link::{AttachmentId, ExtraCost};
 use messaging_proto::ORDERED;
 use messaging_runtime::Notice;
+use model::LinkInfo;
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 
 use crate::net::{
-    TestResult, WAIT_MS, attempts, cheap, data_begun_on_each, lane_logs_of, link_lane, live_links,
+    TestResult, WAIT_MS, attempts, data_begun_on_each, lane_logs_of, link_lane, live_links,
 };
 use crate::segment::{Segment, Spec};
 
@@ -145,8 +147,8 @@ async fn an_attachment_with_more_addresses_than_an_announcement_holds_is_announc
     Ok(())
 }
 
-/// The beacon of each node reports nine addresses that any node on the network can dial,
-/// one more than a statement holds. The attachment comes up all the same, and the node
+/// The beacon of each node reports nine addresses that any node can dial from any
+/// attachment, one more than a statement holds. The attachment comes up all the same, and the node
 /// says once that one was left out.
 #[tokio::test(start_paused = true)]
 async fn an_attachment_with_more_routable_addresses_than_a_statement_holds_comes_up() -> TestResult
@@ -178,17 +180,17 @@ async fn an_attachment_with_more_routable_addresses_than_a_statement_holds_comes
     Ok(())
 }
 
-/// Node 0, whose beacon reports attachment 2 on a cheaper network than attachment 1, is
-/// linked to node 1 over attachment 1 and then hears it on attachment 2: it dials node 1
-/// there too, the transport hands the new link on that network, and what waits for node
-/// 1 leaves on it, the link over attachment 1 staying up.
+/// Node 0, whose beacon adds to the cost of attachment 1, is linked to node 1 over it and
+/// then hears it on attachment 2: it dials node 1 there too, and what waits for node 1
+/// leaves on the new link, the link over attachment 1 staying up.
 #[tokio::test(start_paused = true)]
-async fn a_peer_heard_on_a_cheaper_network_gets_a_second_link_that_carries_its_queue() -> TestResult
-{
+async fn a_peer_heard_on_a_cheaper_attachment_gets_a_second_link_that_carries_its_queue()
+-> TestResult {
     let segment = Segment::new(2)?;
+    let extra_cost = ExtraCost::new(40)?;
     let on = |attachments: Vec<u32>| Spec {
         attachments,
-        networks: BTreeMap::from([(2, cheap())]),
+        extra_costs: BTreeMap::from([(1, extra_cost)]),
         interface_poll_ms: 100,
         ..Spec::on_attachment_1(1)
     };
@@ -204,7 +206,6 @@ async fn a_peer_heard_on_a_cheaper_network_gets_a_second_link_that_carries_its_q
     running.advance(1_000).await?;
     assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 1);
 
-    segment.nodes.net.lock().map_err(|_| "poisoned")?.network = cheap();
     segment.set_attachment(1, 2, true)?;
     let mut waited = 0;
     while live_links(&segment.nodes.net, 0, 1)? < 2 {
@@ -231,6 +232,48 @@ async fn a_peer_heard_on_a_cheaper_network_gets_a_second_link_that_carries_its_q
         "the notification did not leave on the link over attachment 2"
     );
     assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 2);
+    assert_eq!(
+        links_over(&running, 0),
+        BTreeMap::from([(1, (Some(1), 50)), (2, (Some(2), 10))])
+    );
+    Ok(())
+}
+
+/// The attachment at the other end and the cost of each link of node `i`, by the
+/// attachment it is on.
+fn links_over(running: &Running, i: usize) -> BTreeMap<u32, (Option<u32>, u16)> {
+    let links = running.nodes.get(i).map(|node| node.links());
+    let there = |link: &LinkInfo| link.peer_attachment.map(AttachmentId::as_raw);
+    links
+        .iter()
+        .flatten()
+        .map(|link| {
+            let ends = (there(link), link.cost.as_raw());
+            (link.attachment.as_raw(), ends)
+        })
+        .collect()
+}
+
+/// Neither beacon tells an address, so all the links come from the one static address of
+/// node 0, which it dials from each of its attachments.
+#[tokio::test(start_paused = true)]
+async fn a_static_address_is_dialed_over_every_attachment() -> TestResult {
+    let segment = Segment::new(2)?;
+    let on = |dial: Vec<usize>| Spec {
+        attachments: vec![1, 2],
+        dialable: false,
+        dial,
+        ..Spec::on_attachment_1(1)
+    };
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(0, on(vec![1]))?.0));
+    running.start(Box::new(segment.start_with(1, on(Vec::new()))?.0));
+    running.advance(5_000).await?;
+    let both = BTreeMap::from([(1, (Some(1), 10)), (2, (Some(2), 10))]);
+    assert_eq!(
+        [0, 1].map(|i| links_over(&running, i)),
+        [both.clone(), both]
+    );
     Ok(())
 }
 

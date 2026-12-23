@@ -19,16 +19,18 @@ pub use coordination_proto::{
 use coordination_proto::{Engine, Output, ServerId};
 use messaging_node::discovered;
 pub use messaging_node::{
-    AddressRange, Attached, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError,
-    InterfacePattern, Issuer, ListedNetwork, MemberRecord, MeshConfig, MeshId, Networks,
-    NetworksError, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
-    Seed, StartError as MessagingStartError, Topology, Unheard, public_key,
+    Attached, Attachment, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, Host,
+    Interface, InterfacePattern, InterfacePatternError, InterfaceRule, Issuer, MemberRecord,
+    MeshConfig, MeshId, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError, RuntimeConfig,
+    StartError as MessagingStartError, ThisHost, Topology, UndialableSeed, Unheard, attach,
+    public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{
-    CandidateSource, CandidateState, Cost, Counters as MessagingCounters, DialFailure, LinkInfo,
-    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NetworkName, NetworkNameError, NodeId,
-    PeerCandidate, Route, RuntimeError, StatedNetwork, Status as MessagingStatus,
+    AttachmentId, CandidateSource, CandidateState, CapacityError, Cost,
+    Counters as MessagingCounters, DialFailure, ExtraCost, LinkInfo, LinkOrigin, LinkSample,
+    LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError, StatedAttachment,
+    StatedLink, Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
@@ -149,43 +151,14 @@ impl Runner {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Discoveries {
-    elsewhere: Discovery,
-    on: BTreeMap<NetworkName, Discovery>,
-}
-
-impl From<Discovery> for Discoveries {
-    fn from(everywhere: Discovery) -> Self {
-        Self {
-            elsewhere: everywhere,
-            on: BTreeMap::new(),
-        }
-    }
-}
-
-impl Discoveries {
-    #[must_use]
-    pub fn with(mut self, network: NetworkName, discovery: Discovery) -> Self {
-        self.on.insert(network, discovery);
-        self
-    }
-
-    #[must_use]
-    pub fn of(&self, network: NetworkName) -> &Discovery {
-        self.on.get(&network).unwrap_or(&self.elsewhere)
-    }
-}
-
 pub fn start(
     mesh: &MeshConfig,
     quic: QuicConfig,
-    dial: Vec<Seed>,
-    discovery: impl Into<Discoveries>,
+    seeds: Vec<SocketAddr>,
+    discovery: Discovery,
 ) -> Result<Started, StartError> {
-    let discovery = discovery.into();
-    let beacon = discovered(|network| discovery.of(network).clone());
-    let started = messaging_node::start(mesh, quic, dial, beacon).map_err(StartError::Messaging)?;
+    let started = messaging_node::start(mesh, quic, seeds, discovered(discovery))
+        .map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,

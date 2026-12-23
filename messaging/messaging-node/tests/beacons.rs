@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
-    Attached, AttachmentId, BeaconEvent, Discovery, LinkBeacon, LinkError, LinkErrorKind,
-    MeshConfig, NodeId, QuicConfig, StartError, discovered, start,
+    Attached, AttachmentId, BeaconEvent, Discovery, InterfaceRule, LinkBeacon, LinkError,
+    LinkErrorKind, MeshConfig, NodeId, QuicConfig, StartError, discovered, start,
 };
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
@@ -92,6 +92,15 @@ impl LinkBeacon for Lister {
     }
 }
 
+/// QUIC on 127.0.0.1, with a beacon there: loopback has one only if a rule names it.
+fn on_loopback() -> TestResult<QuicConfig> {
+    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    for name in ["lo", "lo0"] {
+        quic.interfaces.push(InterfaceRule::new(name.parse()?));
+    }
+    Ok(quic)
+}
+
 /// Starts nodes 1 and 2, each with a list that names the other if `told` says so.
 fn listed(told: [bool; 2]) -> TestResult<(Running, NodeId)> {
     listed_as(told, NodeId::from_raw(2), as_listed)
@@ -123,8 +132,7 @@ fn listed_as(
         let own = Arc::clone(own);
         let lister =
             Discovery::custom(move |_: &Attached| Ok::<_, StartError>(Lister::new(&own, says)));
-        let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-        let started = start(&config, quic, Vec::new(), discovered(|_| lister.clone()))?;
+        let started = start(&config, on_loopback()?, Vec::new(), discovered(lister))?;
         let addr = started.bound.local_addr;
         if other_told {
             other.lock().map_err(|_| "poisoned")?.push((listed, addr));
@@ -218,9 +226,8 @@ async fn a_beacon_is_made_once_the_address_quic_listens_on_is_known_and_its_erro
         let ports: Vec<u16> = on.addrs.iter().map(SocketAddr::port).collect();
         Err::<Lister, _>(format!("no beacon for port {ports:?}"))
     };
-    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    let beacon = discovered(|_| Discovery::custom(failing));
-    let refused: StartError = start(&config, quic, Vec::new(), beacon)
+    let beacon = discovered(Discovery::custom(failing));
+    let refused: StartError = start(&config, on_loopback()?, Vec::new(), beacon)
         .err()
         .ok_or("started without its beacon")?;
     let refused = refused.to_string();

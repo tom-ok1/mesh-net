@@ -4,8 +4,8 @@
 //! entities, joined with what messaging-runtime emits by the task's id as `channel`.
 //! The subscriber is model-testkit's capture, as in messaging-runtime's tests. The
 //! nodes run on messaging-link-memory under paused tokio time, A - B - C in a line
-//! or A and C alone, but for the tests of `link_local`, which start QUIC nodes from a
-//! list of networks to read the network each link is on.
+//! or A and C alone, but for the tests of `attachments`, which start QUIC nodes on
+//! interfaces of the host to read the attachment each link is on.
 
 mod members;
 
@@ -1059,16 +1059,15 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
     Ok(())
 }
 
-/// The network of each QUIC link, read from the link spans of two nodes started from a
-/// list of networks alone, over the loopback interface of the host.
-mod networks {
+/// The attachment of each QUIC link, read from the link spans of two nodes on interfaces
+/// of the host.
+mod attachments {
     use std::future::Future;
     use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
     use std::time::Duration;
 
     use coordination_node::{
-        Discoveries, Discovery, ListedNetwork, MeshConfig, NetworkName, Networks, QuicConfig,
-        RuntimeError, Seed,
+        Discovery, Host, Interface, InterfaceRule, MeshConfig, QuicConfig, RuntimeError, ThisHost,
     };
 
     use super::{TestResult, members, node_id, node_in, pass};
@@ -1080,7 +1079,7 @@ mod networks {
 
     type LinkFields<'a> = (Option<&'a str>, Option<&'a str>, bool);
 
-    /// The source, network and closing of each link span of node `of` toward
+    /// The source, attachment and closing of each link span of node `of` toward
     /// `peer`, in the order they opened.
     fn links(seen: &Seen, of: [u8; 32], peer: [u8; 32]) -> Vec<LinkFields<'_>> {
         let (of, peer) = (node_id(of).to_string(), node_id(peer).to_string());
@@ -1089,8 +1088,18 @@ mod networks {
                 span.field("peer") == Some(peer.as_str())
                     && node_in(seen, Some(*at), "node") == Some(of.as_str())
             })
-            .map(|(_, span)| (span.field("source"), span.field("network"), span.closed))
+            .map(|(_, span)| (span.field("source"), span.field("attachment"), span.closed))
             .collect()
+    }
+
+    /// The index of the interface of this host that `is_it` picks, as a span states it.
+    fn index_of(is_it: impl Fn(&Interface) -> bool) -> TestResult<String> {
+        let held = ThisHost.interfaces()?;
+        let it = held
+            .iter()
+            .find(|on| is_it(on))
+            .ok_or("no such interface")?;
+        Ok(it.index.to_string())
     }
 
     /// What was captured once `done` holds of it, within ten seconds.
@@ -1123,16 +1132,11 @@ mod networks {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_link_of_a_node_started_from_a_list_of_networks_names_the_network_it_is_on()
-    -> TestResult {
+    async fn a_link_to_a_seed_names_the_attachment_it_is_on() -> TestResult {
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
-        let this_host = NetworkName::new("this-host")?;
         let start = |seed, listen, seeds| -> TestResult<_> {
-            let mut network = ListedNetwork::new(this_host);
-            network.interfaces = vec!["lo".parse()?, "lo0".parse()?];
-            let mut quic = QuicConfig::new(listen);
-            quic.networks = Networks::Listed(vec![network]);
+            let quic = QuicConfig::new(listen);
             let config = MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
             Ok(coordination_node::start(
                 &config,
@@ -1144,10 +1148,7 @@ mod networks {
         let port = UdpSocket::bind("[::]:0")?.local_addr()?.port();
         let any = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
         let h = start(SH, any(port), Vec::new())?;
-        let there = Seed {
-            network: this_host,
-            addr: SocketAddr::from(([127, 0, 0, 1], port)),
-        };
+        let there = SocketAddr::from(([127, 0, 0, 1], port));
         let l = start(SL, any(0), vec![there])?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
@@ -1160,30 +1161,30 @@ mod networks {
             }),
         )
         .await?;
-        let on = Some("this-host");
+        let loopback = index_of(|on| on.loopback)?;
+        let on = Some(loopback.as_str());
         assert_eq!(links(&seen, SL, SH), [(Some("static"), on, false)]);
         assert_eq!(links(&seen, SH, SL), [(Some("accepted"), on, false)]);
         Ok(())
     }
-    /// Two nodes that know no address of each other link on the network whose discovery is
-    /// multicast, over the interface that carries it.
+
+    /// Two nodes that know no address of each other find each other by multicast, and link
+    /// on the interface that carries it.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "needs an interface with fe80::1 that carries multicast: cargo xtask link-local"]
-    async fn nodes_started_from_a_list_of_networks_find_each_other_by_multicast() -> TestResult {
+    async fn nodes_that_know_no_address_find_each_other_by_multicast() -> TestResult {
         let interface = std::env::var("MESH_LINK_LOCAL_INTERFACE").map_err(
             |_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local",
         )?;
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
-        let radio = NetworkName::new("radio")?;
         let start = |seed| -> TestResult<_> {
-            let mut network = ListedNetwork::new(radio);
-            network.interfaces = vec![interface.parse()?];
             let mut quic = QuicConfig::new(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
-            quic.networks = Networks::Listed(vec![network]);
+            let mut others = InterfaceRule::new("*".parse()?);
+            others.used = false;
+            quic.interfaces = vec![InterfaceRule::new(interface.parse()?), others];
             let config = MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
-            let by_multicast = Discovery::LinkLocal { port: BEACON_PORT };
-            let discovery = Discoveries::from(Discovery::None).with(radio, by_multicast);
+            let discovery = Discovery::LinkLocal { port: BEACON_PORT };
             Ok(coordination_node::start(
                 &config,
                 quic,
@@ -1205,8 +1206,9 @@ mod networks {
         .await?;
         let mut ends = links(&seen, SL, SH);
         ends.extend(links(&seen, SH, SL));
-        let on_radio = |(_, network, _): &LinkFields<'_>| *network == Some("radio");
-        assert!(ends.iter().all(on_radio), "{ends:?}");
+        let there = index_of(|on| on.name == interface)?;
+        let on_it = |(_, attachment, _): &LinkFields<'_>| *attachment == Some(there.as_str());
+        assert!(ends.iter().all(on_it), "{ends:?}");
         let found = |(source, ..): &LinkFields<'_>| *source == Some("discovered");
         assert!(ends.iter().any(found), "{ends:?}");
         Ok(())

@@ -74,7 +74,7 @@ async fn handshake_at_9k6() -> TestResult<Tally> {
     let acceptor = transport(2)?;
     let relay = Relay::bind().await?;
     let relay_addr = relay.addr()?;
-    let acceptor_addr = acceptor.local_addr()?;
+    let acceptor_addr = acceptor.local_addr();
 
     let air = Air::new();
     let limited = Shape {
