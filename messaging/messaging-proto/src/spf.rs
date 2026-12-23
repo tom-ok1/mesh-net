@@ -2,43 +2,37 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use messaging_wire::{LsaBody, NodeId};
-use model::{Cost, NetworkName};
+use model::AttachmentId;
 
 #[cfg(test)]
 mod tests;
 
-const DEGRADED_COST: u32 = 5;
 const HOPS_PER_WORD: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Edge {
     pub(crate) to: NodeId,
-    pub(crate) network: NetworkName,
+    pub(crate) near: AttachmentId,
+    pub(crate) far: AttachmentId,
     pub(crate) cost: u32,
-}
-
-pub(crate) fn edge_cost(near: Cost, far: Cost, degraded: bool) -> u32 {
-    let cost = u32::from(near.max(far).as_raw());
-    if degraded { cost * DEGRADED_COST } else { cost }
 }
 
 pub(crate) fn edges<'a>(
     lsdb: &impl Fn(&NodeId) -> Option<&'a LsaBody>,
     from: NodeId,
 ) -> impl Iterator<Item = Edge> {
-    let networks = lsdb(&from)
+    let rows = lsdb(&from)
         .into_iter()
-        .flat_map(|body| body.networks.iter());
-    networks.flat_map(move |(network, near)| {
-        near.neighbors.as_slice().iter().filter_map(move |&to| {
-            let far = lsdb(&to)?.networks.get(network)?;
-            far.neighbors.contains(&from).then(|| {
-                let degraded = near.neighbors.degraded(to) || far.neighbors.degraded(from);
-                Edge {
-                    to,
-                    network,
-                    cost: edge_cost(near.cost, far.cost, degraded),
-                }
+        .flat_map(|body| body.attachments.iter());
+    rows.flat_map(move |(near, on)| {
+        on.links().filter_map(move |link| {
+            let there = lsdb(&link.peer)?.attachments.get(link.peer_attachment)?;
+            let theirs = there.links.get(&(from, near))?;
+            Some(Edge {
+                to: link.peer,
+                near,
+                far: link.peer_attachment,
+                cost: u32::from(link.cost.max(*theirs).as_raw()),
             })
         })
     })
@@ -65,11 +59,11 @@ pub(crate) fn distances<'a>(
 pub(crate) fn first_hops<'a>(
     me: NodeId,
     lsdb: impl Fn(&NodeId) -> Option<&'a LsaBody>,
-    is_up: impl Fn(NodeId, NetworkName) -> bool,
+    is_up: impl Fn(&Edge) -> bool,
     previous: Option<&BTreeMap<NodeId, NodeId>>,
 ) -> BTreeMap<NodeId, NodeId> {
     let peers: BTreeSet<NodeId> = edges(&lsdb, me)
-        .filter(|edge| is_up(edge.to, edge.network))
+        .filter(|edge| is_up(edge))
         .map(|edge| edge.to)
         .collect();
     let peers: Vec<NodeId> = peers.into_iter().collect();
@@ -83,7 +77,7 @@ pub(crate) fn first_hops<'a>(
         let hops = hops.clone();
         for edge in edges(&lsdb, from) {
             let to = edge.to;
-            if to == me || (from == me && !is_up(to, edge.network)) {
+            if to == me || (from == me && !is_up(&edge)) {
                 continue;
             }
             let candidate = distance + edge.cost;

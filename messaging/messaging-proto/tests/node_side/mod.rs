@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreConfigError, CoreOutput, Cost, Counters, DeliveryTree,
-    Diagnostic, LinkId, LinkInfo, LinkKind, LinkStateRecord, MessageError, NetworkName,
+    AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, Cost, Counters,
+    DeliveryTree, Diagnostic, ExtraCost, LinkId, LinkInfo, LinkKind, LinkStateRecord, MessageError,
     PeeringConfig, RequestError, Run, Sending, Time,
 };
 use messaging_wire::{
-    ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
+    AddrList, CapacityError, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId,
+    ResponseToken, Topic,
 };
 
 /// What the node under test did: what it gave in an output, or a frame one of its
@@ -31,20 +32,8 @@ pub enum Output {
     Peering(CoreOutput),
 }
 
-/// The costs a node of [`NodeSide`] knows networks of, two of each, beside the default.
-const COSTS: [u16; 4] = [1, 5, 10, 20];
-
-/// The network `which` of the two that cost `cost`.
-#[must_use]
-pub fn network(cost: u16, which: char) -> NetworkName {
-    NetworkName::new(&format!("cost-{cost}-{which}")).unwrap_or(NetworkName::DEFAULT)
-}
-
-/// The network of a second link to a peer.
-#[must_use]
-pub fn second() -> NetworkName {
-    network(10, 'a')
-}
+/// The attachment of a second link to a peer.
+pub const SECOND: AttachmentId = AttachmentId::from_raw(1);
 
 /// The name of a link the test never brought up.
 const UNNAMED: LinkId = LinkId::from_raw(u64::MAX);
@@ -55,6 +44,7 @@ pub struct NodeSide {
     core: Core,
     given: BTreeMap<LinkId, LinkId>,
     named: BTreeMap<LinkId, LinkId>,
+    on: BTreeMap<LinkId, AttachmentId>,
 }
 
 impl NodeSide {
@@ -79,11 +69,6 @@ impl NodeSide {
                 members,
                 protocol,
                 peering,
-                networks: COSTS
-                    .into_iter()
-                    .flat_map(|cost| ['a', 'b'].map(|which| (network(cost, which), cost)))
-                    .filter_map(|(name, cost)| Some((name, Cost::new(cost).ok()?)))
-                    .collect(),
                 started_ms,
                 run,
                 rng_seed: 0,
@@ -94,34 +79,50 @@ impl NodeSide {
             core,
             given: BTreeMap::new(),
             named: BTreeMap::new(),
+            on: BTreeMap::new(),
         })
     }
 
     /// Brings up a link to `peer` and names it `link`. A peer without a member
     /// record gets no link, and a later use of `link` does nothing. The link is on the
-    /// default network, or on another that costs the same when one to `peer` is there.
+    /// only attachment, or on [`SECOND`], which costs the same, when one to `peer` is there.
     pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
         let there = self.core.links(now).iter().any(|info| info.peer == peer);
-        let on = if there {
-            second()
-        } else {
-            NetworkName::DEFAULT
-        };
+        let on = if there { SECOND } else { AttachmentId::ONLY };
         self.link_up_on(now, link, peer, on);
     }
 
-    /// Like [`link_up`](Self::link_up), for a link on `network`.
-    pub fn link_up_on(&mut self, now: Time, link: LinkId, peer: NodeId, network: NetworkName) {
+    /// Like [`link_up`](Self::link_up), for a link on `attachment`.
+    pub fn link_up_on(&mut self, now: Time, link: LinkId, peer: NodeId, attachment: AttachmentId) {
         let Some(key) = self.core.membership().key_of(peer) else {
             return;
         };
-        if let Ok((given, _)) = self
-            .core
-            .link_up(now, &key, None, network, LinkKind::Accepted)
-        {
+        if let Ok((given, _)) = self.core.link_up(now, &key, attachment, LinkKind::Accepted) {
             self.given.insert(link, given);
             self.named.insert(given, link);
+            self.on.insert(link, attachment);
         }
+    }
+
+    /// The attachment link `link` came up on.
+    #[must_use]
+    pub fn attachment_of(&self, link: LinkId) -> AttachmentId {
+        self.on.get(&link).copied().unwrap_or(AttachmentId::ONLY)
+    }
+
+    /// Makes every link on `attachment` that was not measured cost `cost`, at least the
+    /// default, for this node.
+    pub fn costs(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        cost: u16,
+    ) -> Result<(), CapacityError> {
+        let extra = ExtraCost::new(cost - Cost::DEFAULT.as_raw())?;
+        let nothing = AddrList::default;
+        self.core
+            .attachment_up(now, attachment, nothing(), nothing(), extra);
+        Ok(())
     }
 
     /// The links the test brought up, by the numbers it gave them.

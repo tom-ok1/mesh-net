@@ -8,12 +8,12 @@ mod lanes;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, NetworkName, PeeringConfig, Run, Time,
+    AttachmentId, Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Run,
+    Time,
 };
-use messaging_testkit::on_default;
+use messaging_testkit::{linked_on, stating};
 use messaging_wire::{
-    Cost, Event, Frame, LsaBody, NeighborList, NetworkStatement, NetworkTable, NodeId, Pattern,
-    Payload, Subscriptions, Topic,
+    Cost, Event, Frame, LsaBody, NodeId, Pattern, Payload, StatedLink, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -77,7 +77,6 @@ impl Net {
                         members: trusted.clone(),
                         protocol: FAST,
                         peering,
-                        networks: BTreeMap::new(),
                         started_ms: 1,
                         run: Run::from_raw(1),
                         rng_seed: 0,
@@ -112,13 +111,7 @@ impl Net {
         let node = self.node(end)?;
         let key = node.membership().key_of(peer).ok_or("no member record")?;
         let (link, _) = node
-            .link_up(
-                Time::ZERO,
-                &key,
-                None,
-                NetworkName::DEFAULT,
-                LinkKind::Accepted,
-            )
+            .link_up(Time::ZERO, &key, AttachmentId::ONLY, LinkKind::Accepted)
             .map_err(|refused| format!("{refused:?}"))?;
         Ok(link)
     }
@@ -392,7 +385,7 @@ fn lsdb(ids: &[NodeId], edges: &[(usize, usize)], choices: &[u8]) -> TestResult<
                 origin: *id,
                 seq: 1,
                 run: 0,
-                networks: on_default(neighbors)?,
+                attachments: linked_on(AttachmentId::ONLY, neighbors)?,
                 subscriptions: Subscriptions::new(subscription(
                     choices.get(i).copied().unwrap_or(0),
                 )?)?,
@@ -536,10 +529,12 @@ fn cheapest(n: usize, links: &BTreeMap<(usize, usize), u32>) -> BTreeMap<(usize,
     all
 }
 
-const NETWORKS: [(&str, u16); 3] = [("cell", 50), ("radio", 10), ("wire", 3)];
+/// What a link costs between the attachments of each number.
+const COSTS: [u16; 3] = [50, 10, 3];
 
-/// Each of `edges` on the networks its bits of `on` say, marked degraded on the networks
-/// the next bits say, by its lower end; the statements, and what each link costs.
+/// Each of `edges` as a link between the attachments of each number its bits of `on` say,
+/// stated at five times its cost on those the next bits say, by its lower end; the
+/// statements, and what the cheapest link of each edge costs.
 type Weighted = (Vec<LsaBody>, BTreeMap<(usize, usize), u32>);
 
 fn weighted(
@@ -549,44 +544,36 @@ fn weighted(
     choices: &[u8],
 ) -> TestResult<Weighted> {
     let mut costs = BTreeMap::new();
-    let mut listed: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
+    let mut listed: BTreeMap<usize, Vec<(AttachmentId, StatedLink)>> = BTreeMap::new();
     for (&(a, b), &bits) in edges.iter().zip(on) {
         let bits = if bits % 8 == 0 { bits | 2 } else { bits };
-        for (i, (_, cost)) in NETWORKS.iter().enumerate() {
+        for (i, cost) in COSTS.iter().enumerate() {
             if bits & (1 << i) == 0 {
                 continue;
             }
             let degraded = bits & (8 << i) != 0;
-            listed.entry((a, i)).or_default().push((b, degraded));
-            listed.entry((b, i)).or_default().push((a, false));
-            let cost = u32::from(*cost) * if degraded { 5 } else { 1 };
+            let attachment = AttachmentId::from_raw(u32::try_from(i)?);
+            let dearer = cost * if degraded { 5 } else { 1 };
+            for (end, peer, cost) in [(a, b, dearer), (b, a, *cost)] {
+                let link = StatedLink {
+                    peer: *ids.get(peer).ok_or("no such node")?,
+                    peer_attachment: attachment,
+                    cost: Cost::new(cost)?,
+                };
+                listed.entry(end).or_default().push((attachment, link));
+            }
+            let cost = u32::from(dearer);
             let cheapest = costs.entry((a, b)).or_insert(cost);
             *cheapest = cost.min(*cheapest);
         }
     }
     let bodies = ids.iter().enumerate().map(|(node, id)| {
-        let mut networks = BTreeMap::new();
-        for (i, (name, cost)) in NETWORKS.iter().enumerate() {
-            let links = listed.get(&(node, i)).cloned().unwrap_or_default();
-            let mut neighbors =
-                NeighborList::new(links.iter().filter_map(|(peer, _)| ids.get(*peer).copied()))?;
-            let marked = links.iter().filter(|(_, degraded)| *degraded);
-            for peer in marked.filter_map(|(peer, _)| ids.get(*peer)) {
-                neighbors.mark_degraded(*peer);
-            }
-            let network = NetworkStatement {
-                cost: Cost::new(*cost)?,
-                neighbors,
-                ..NetworkStatement::default()
-            };
-            networks.insert(NetworkName::new(name)?, network);
-        }
         let choice = choices.get(node).copied().unwrap_or(0);
         Ok(LsaBody {
             origin: *id,
             seq: 1,
             run: 0,
-            networks: NetworkTable::new(networks)?,
+            attachments: stating(listed.get(&node).cloned().unwrap_or_default())?,
             subscriptions: Subscriptions::new(subscription(choice)?)?,
         })
     });
@@ -597,7 +584,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
-    fn when_every_network_costs_the_same_the_tree_is_the_one_hop_counting_gives(
+    fn when_every_link_costs_the_same_the_tree_is_the_one_hop_counting_gives(
         (n, edges) in graph(20),
         choices in proptest::collection::vec(any::<u8>(), 20),
         origin_choice in any::<usize>(),
@@ -608,9 +595,11 @@ proptest! {
         let topic = topic().unwrap();
         let mut lsdb = lsdb(&ids, &edges, &choices).unwrap();
         for body in &mut lsdb {
-            let network = body.networks.get(NetworkName::DEFAULT).unwrap().clone();
-            let network = NetworkStatement { cost: Cost::new(cost).unwrap(), ..network };
-            body.networks = NetworkTable::new([(NetworkName::DEFAULT, network)].into()).unwrap();
+            let links = body.attachments.get(AttachmentId::ONLY);
+            let links: Vec<_> = links.map(|on| on.links().collect()).unwrap_or_default();
+            let cost = Cost::new(cost).unwrap();
+            let at_cost = |link| (AttachmentId::ONLY, StatedLink { cost, ..link });
+            body.attachments = stating(links.into_iter().map(at_cost)).unwrap();
         }
         let subscribers = (0..n)
             .filter(|i| *i != origin && lsdb[*i].subscriptions.matches(&topic))
@@ -623,11 +612,11 @@ proptest! {
         prop_assert_eq!(tree, tree_by_hops(n, &edges, origin, &subscribers));
     }
 
-    /// Over several networks: every subscriber has a way in the tree that costs as
+    /// Over parallel links: every subscriber has a way in the tree that costs as
     /// little as any way there, every leaf subscribes, and the order of the statements
     /// does not change the tree.
     #[test]
-    fn over_several_networks_the_tree_reaches_every_subscriber_by_a_cheapest_way(
+    fn over_parallel_links_the_tree_reaches_every_subscriber_by_a_cheapest_way(
         (n, edges) in graph(16),
         on in proptest::collection::vec(any::<u8>(), 48),
         choices in proptest::collection::vec(any::<u8>(), 16),

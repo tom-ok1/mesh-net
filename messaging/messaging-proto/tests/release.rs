@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    AttachmentId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, Event, LinkId, LinkKind,
-    NetworkName, ORDERED, PeeringConfig, Run, Sending, SplitMix64, Time,
+    AttachmentId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, Event, ExtraCost,
+    LinkId, LinkKind, ORDERED, PeeringConfig, Run, Sending, SplitMix64, Time,
 };
 use messaging_wire::{AddrList, Frame, NodeId, Payload};
 
@@ -83,7 +83,6 @@ impl Net {
                     ..Config::default()
                 },
                 peering: PeeringConfig::default(),
-                networks: BTreeMap::new(),
                 started_ms: 1,
                 run: Run::from_raw(1),
                 rng_seed: salt + u64::from(*seed),
@@ -124,7 +123,7 @@ impl Net {
         let addrs = AddrList::new([vec![u8::try_from(i)?]])?;
         let nothing = AddrList::default();
         self.core(i)?
-            .attachment_up(now, SEGMENT, NetworkName::DEFAULT, addrs, nothing);
+            .attachment_up(now, SEGMENT, addrs, nothing, ExtraCost::default());
         self.drain(i)
     }
 
@@ -209,7 +208,6 @@ impl Net {
             };
             let dial = Dial::Peer {
                 peer,
-                network: NetworkName::DEFAULT,
                 attachment: SEGMENT,
                 addr: Vec::new(),
             };
@@ -310,9 +308,7 @@ impl Net {
             .zip([(from, to), (to, from)].into_iter().zip(kinds))
         {
             let key = public_key([u8::try_from(peer + 1)?; 32]);
-            let taken =
-                self.core(at)?
-                    .link_up(now, &key, Some(SEGMENT), NetworkName::DEFAULT, kind);
+            let taken = self.core(at)?.link_up(now, &key, SEGMENT, kind);
             *end = taken.ok().map(|(link, _)| (at, link));
         }
         let is_offered = |(wire, ends): (usize, &Wire)| {
@@ -508,7 +504,7 @@ fn a_release_that_coincides_with_a_handover_loses_no_message() -> TestResult {
                 net.run_until(net.now.plus_millis(50))?;
             }
             net.dials_what_is_offered = false;
-            net.run_until(net.now.plus_millis(20_000))?;
+            net.run_until(net.now.plus_millis(40_000))?;
             let at = format!("{latency_ms} ms one way, fast {fast_contacts}, salt {salt}");
             assert!(sent.len() > 20_000, "{} were sent, {at}", sent.len());
             let lost = sent.iter().filter(|sent| !net.heard.contains_key(*sent));

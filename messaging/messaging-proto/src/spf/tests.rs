@@ -1,29 +1,24 @@
-use super::{distances, edges, first_hops};
+use super::{Edge, distances, edges, first_hops};
+use messaging_testkit::{linked_on, stating};
 use messaging_wire::{
-    Cost, LsaBody, MAX_NEIGHBORS, NeighborList, NetworkName, NetworkStatement, NetworkTable, NodeId,
+    AttachmentId, AttachmentTable, Cost, LsaBody, MAX_NEIGHBORS, NodeId, StatedLink,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn statement(origin: NodeId, neighbors: NeighborList) -> TestResult<LsaBody> {
-    let network = NetworkStatement {
-        neighbors,
-        ..NetworkStatement::default()
-    };
-    Ok(stating(
-        origin,
-        NetworkTable::new([(NetworkName::DEFAULT, network)].into())?,
-    ))
+fn statement(origin: NodeId, peers: impl IntoIterator<Item = NodeId>) -> TestResult<LsaBody> {
+    let table = linked_on(AttachmentId::ONLY, peers)?;
+    Ok(body(origin, table))
 }
 
-fn stating(origin: NodeId, networks: NetworkTable) -> LsaBody {
+fn body(origin: NodeId, attachments: AttachmentTable) -> LsaBody {
     LsaBody {
         origin,
         seq: 1,
         run: 1,
-        networks,
+        attachments,
         subscriptions: messaging_wire::Subscriptions::default(),
     }
 }
@@ -36,24 +31,24 @@ fn a_shortest_route_can_use_the_last_of_1024_first_peers() -> TestResult {
     let last = NodeId::from_raw(u16::try_from(MAX_NEIGHBORS)?);
     let mut db = BTreeMap::new();
     let peers = (1..=last.as_raw()).map(NodeId::from_raw);
-    db.insert(me, statement(me, NeighborList::new(peers.clone())?)?);
+    db.insert(me, statement(me, peers.clone())?);
     for peer in peers {
-        db.insert(peer, statement(peer, NeighborList::new([me, dst])?)?);
+        db.insert(peer, statement(peer, [me, dst])?);
     }
-    db.insert(
-        dst,
-        statement(
-            dst,
-            NeighborList::new((1..=last.as_raw()).map(NodeId::from_raw))?,
-        )?,
-    );
+    let of_dst = (1..=last.as_raw()).map(NodeId::from_raw);
+    db.insert(dst, statement(dst, of_dst)?);
     let previous = BTreeMap::from([(dst, last)]);
-    let stable = first_hops(me, |peer| db.get(peer), |_, _| true, Some(&previous));
+    let stable = first_hops(me, |peer| db.get(peer), |_| true, Some(&previous));
     assert_eq!(stable.len(), MAX_NEIGHBORS + 1);
     assert_eq!(stable.get(&dst), Some(&last));
-    let fallback = first_hops(me, |peer| db.get(peer), |p, _| p != last, Some(&previous));
+    let fallback = first_hops(
+        me,
+        |peer| db.get(peer),
+        |edge| edge.to != last,
+        Some(&previous),
+    );
     assert_eq!(fallback.get(&dst), Some(&first));
-    let forced = first_hops(me, |peer| db.get(peer), |p, _| p == last, None);
+    let forced = first_hops(me, |peer| db.get(peer), |edge| edge.to == last, None);
     assert_eq!(forced.get(&dst), Some(&last));
     Ok(())
 }
@@ -83,6 +78,14 @@ fn floyd_warshall(edges: &Costs) -> Costs {
     d
 }
 
+fn link_to(peer: NodeId, peer_attachment: AttachmentId, cost: u16) -> StatedLink {
+    StatedLink {
+        peer,
+        peer_attachment,
+        cost: Cost::new(cost).unwrap(),
+    }
+}
+
 fn compare(values: Vec<u8>, old: Vec<u16>, unavailable: u16) -> Result<(), TestCaseError> {
     let me = NodeId::from_raw(0);
     let down = NodeId::from_raw(unavailable);
@@ -97,31 +100,30 @@ fn compare(values: Vec<u8>, old: Vec<u16>, unavailable: u16) -> Result<(), TestC
     let mut db = BTreeMap::new();
     let mut edges = Costs::new();
     for a in ids() {
-        let peers = ids().filter(|&b| a != b && flag(a, b) != 0);
-        let mut neighbors =
-            NeighborList::new(peers).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut links = Vec::new();
         for b in ids().filter(|&b| a != b) {
-            if flag(a, b) == 4 {
-                neighbors.mark_degraded(b);
+            let cost = if flag(a, b) == 4 { 50 } else { 10 };
+            if flag(a, b) != 0 {
+                links.push((AttachmentId::ONLY, link_to(b, AttachmentId::ONLY, cost)));
             }
             if flag(a, b) > 0
                 && flag(b, a) > 0
                 && !((a == me && b == down) || (b == me && a == down))
             {
                 let cost = if flag(a, b) == 4 || flag(b, a) == 4 {
-                    5
+                    50
                 } else {
-                    1
+                    10
                 };
                 edges.insert((a, b), cost);
             }
         }
-        let body = statement(a, neighbors).map_err(|e| TestCaseError::fail(e.to_string()))?;
-        db.insert(a, body);
+        let table = stating(links).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        db.insert(a, body(a, table));
     }
     let d = floyd_warshall(&edges);
     for preference in [None, Some(&previous)] {
-        let actual = first_hops(me, |id| db.get(id), |id, _| id != down, preference);
+        let actual = first_hops(me, |id| db.get(id), |edge| edge.to != down, preference);
         prop_assert!(!actual.contains_key(&me));
         for dst in ids().filter(|&id| id != me) {
             let old = preference.and_then(|p| p.get(&dst));
@@ -154,84 +156,58 @@ proptest! {
     }
 }
 
-const NAMES: [&str; 3] = ["cell", "radio", "wire"];
+const ATTACHMENTS: u16 = 3;
 const COSTS: [u16; 4] = [1, 7, 10, 1_000];
 
-#[derive(Debug, Clone)]
-struct Stated {
-    is_on: bool,
-    cost: Cost,
-    links: Vec<u8>,
-}
+type End = (NodeId, AttachmentId);
 
-fn stated() -> impl Strategy<Value = Stated> {
-    let links = prop::collection::vec(0_u8..=5, usize::from(SIZE));
-    (0_u8..4, 0..COSTS.len(), links).prop_map(|(on, cost, links)| Stated {
-        is_on: on != 0,
-        cost: Cost::new(COSTS[cost]).unwrap(),
-        links,
+fn ends() -> impl Iterator<Item = End> {
+    ids().flat_map(|id| {
+        let attachments = (0..ATTACHMENTS).map(u32::from).map(AttachmentId::from_raw);
+        attachments.map(move |attachment| (id, attachment))
     })
 }
 
-type Mesh = Vec<Vec<Stated>>;
+/// What each end states about a link to each other end: its cost, or that there is none.
+type Mesh = BTreeMap<(End, End), u16>;
 
 fn mesh() -> impl Strategy<Value = Mesh> {
-    prop::collection::vec(
-        prop::collection::vec(stated(), NAMES.len()),
-        usize::from(SIZE),
-    )
-}
-
-fn links(stated: &Stated, to: usize) -> (bool, bool) {
-    let flag = stated.links[to];
-    (stated.is_on && flag > 1, flag == 5)
-}
-
-fn table(stated: &[Stated], me: NodeId) -> TestResult<NetworkTable> {
-    let networks = NAMES.iter().zip(stated).filter(|(_, stated)| stated.is_on);
-    let networks = networks.map(|(name, stated)| {
-        let peers = ids().filter(|id| *id != me);
-        let listed = peers.map(|id| (id, links(stated, usize::from(id.as_raw()))));
-        let listed: Vec<_> = listed.filter(|(_, (lists, _))| *lists).collect();
-        let mut neighbors = NeighborList::new(listed.iter().map(|(id, _)| *id))?;
-        for (id, _) in listed.iter().filter(|(_, (_, degraded))| *degraded) {
-            neighbors.mark_degraded(*id);
-        }
-        let network = NetworkStatement {
-            cost: stated.cost,
-            neighbors,
-            ..NetworkStatement::default()
-        };
-        Ok((NetworkName::new(name)?, network))
-    });
-    Ok(NetworkTable::new(networks.collect::<TestResult<_>>()?)?)
+    let every = usize::from(SIZE * ATTACHMENTS).pow(2);
+    prop::collection::vec((0_u8..5, 0..COSTS.len()), every).prop_map(|stated| {
+        let pairs = ends().flat_map(|a| ends().map(move |b| (a, b)));
+        let stated = pairs.zip(stated);
+        stated
+            .filter(|((a, b), (is_stated, _))| a.0 != b.0 && *is_stated < 2)
+            .map(|(pair, (_, cost))| (pair, COSTS[cost]))
+            .collect()
+    })
 }
 
 fn statements(mesh: &Mesh) -> TestResult<BTreeMap<NodeId, LsaBody>> {
     ids()
-        .zip(mesh)
-        .map(|(id, stated)| Ok((id, stating(id, table(stated, id)?))))
+        .map(|id| {
+            let of_id = mesh.iter().filter(|(((a, _), _), _)| *a == id);
+            let links =
+                of_id.map(|(((_, near), (to, far)), cost)| (*near, link_to(*to, *far, *cost)));
+            Ok((id, body(id, stating(links)?)))
+        })
         .collect()
+}
+
+/// The links both ends state, each at the larger cost of the two.
+fn joined(mesh: &Mesh) -> BTreeMap<(End, End), u32> {
+    let both = mesh.iter().filter_map(|((a, b), cost)| {
+        let larger = (*cost).max(*mesh.get(&(*b, *a))?);
+        Some(((*a, *b), u32::from(larger)))
+    });
+    both.collect()
 }
 
 fn cheapest_links(mesh: &Mesh) -> Costs {
     let mut costs = Costs::new();
-    for a in ids() {
-        for b in ids().filter(|b| *b != a) {
-            let (i, j) = (usize::from(a.as_raw()), usize::from(b.as_raw()));
-            let on_each = mesh[i].iter().zip(&mesh[j]).filter_map(|(near, far)| {
-                let ((a_lists, a_marks), (b_lists, b_marks)) = (links(near, j), links(far, i));
-                let larger = u32::from(near.cost.as_raw()).max(far.cost.as_raw().into());
-                (a_lists && b_lists).then_some(if a_marks || b_marks {
-                    5 * larger
-                } else {
-                    larger
-                })
-            });
-            if let Some(cost) = on_each.min() {
-                costs.insert((a, b), cost);
-            }
-        }
+    for (((a, _), (b, _)), cost) in joined(mesh) {
+        let least = costs.entry((a, b)).or_insert(cost);
+        *least = cost.min(*least);
     }
     costs
 }
@@ -268,7 +244,7 @@ proptest! {
         ..ProptestConfig::default()
     })]
     #[test]
-    fn on_several_networks_every_route_is_the_cheapest_and_none_has_a_loop(
+    fn over_parallel_links_every_route_is_the_cheapest_and_none_has_a_loop(
         mesh in mesh(),
         old in prop::collection::vec(
             prop::collection::vec(0_u16..SIZE, usize::from(SIZE)),
@@ -279,15 +255,11 @@ proptest! {
         let lsdb = |id: &NodeId| db.get(id);
         let links = cheapest_links(&mesh);
         for a in ids() {
-            let mut found = Costs::new();
-            for edge in edges(&lsdb, a) {
-                let cost = found.entry((a, edge.to)).or_insert(edge.cost);
-                *cost = edge.cost.min(*cost);
-            }
-            let of_a: Costs = links.range((a, NodeId::from_raw(0))..=(a, NodeId::from_raw(SIZE)))
-                .map(|(pair, cost)| (*pair, *cost))
+            let found: BTreeMap<_, _> = edges(&lsdb, a)
+                .map(|edge| (((a, edge.near), (edge.to, edge.far)), edge.cost))
                 .collect();
-            prop_assert_eq!(found, of_a);
+            let of_a = joined(&mesh).into_iter().filter(|(((from, _), _), _)| *from == a);
+            prop_assert_eq!(found, of_a.collect::<BTreeMap<_, _>>());
         }
         let all = floyd_warshall(&links);
         for from in ids() {
@@ -301,7 +273,7 @@ proptest! {
                 .zip(&old)
                 .map(|(me, old)| {
                     let old = ids().zip(old.iter().copied().map(NodeId::from_raw)).collect();
-                    (me, first_hops(me, lsdb, |_, _| true, sticky.then_some(&old)))
+                    (me, first_hops(me, lsdb, |_| true, sticky.then_some(&old)))
                 })
                 .collect();
             follow(&routes, &links, &all)?;
@@ -309,26 +281,50 @@ proptest! {
     }
 
     #[test]
-    fn a_first_hop_is_reached_over_the_networks_that_are_up(
+    fn a_first_hop_is_reached_over_the_links_that_are_up(
         mesh in mesh(),
-        down in prop::collection::btree_set((0..NAMES.len(), 1_u16..SIZE), 0..8),
+        down in prop::collection::btree_set((0..ATTACHMENTS, 1_u16..SIZE, 0..ATTACHMENTS), 0..24),
     ) {
         let me = NodeId::from_raw(0);
         let db = statements(&mesh).map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let down: BTreeSet<_> = down
+        let on = |raw: u16| AttachmentId::from_raw(u32::from(raw));
+        let down: BTreeSet<(AttachmentId, NodeId, AttachmentId)> = down
             .into_iter()
-            .map(|(network, peer)| (NAMES[network], NodeId::from_raw(peer)))
+            .map(|(near, peer, far)| (on(near), NodeId::from_raw(peer), on(far)))
             .collect();
-        let up = |peer, network: NetworkName| !down.contains(&(network.as_str(), peer));
+        let up = |edge: &Edge| !down.contains(&(edge.near, edge.to, edge.far));
         let routes = first_hops(me, |id| db.get(id), up, None);
 
         let mut cut = mesh.clone();
-        for (i, name) in NAMES.iter().enumerate() {
-            for peer in ids().filter(|peer| down.contains(&(*name, *peer))) {
-                cut[0][i].links[usize::from(peer.as_raw())] = 0;
-            }
-        }
+        cut.retain(|((a, near), (b, far)), _| *a != me || !down.contains(&(*near, *b, *far)));
         let cut = statements(&cut).map_err(|e| TestCaseError::fail(e.to_string()))?;
-        prop_assert_eq!(routes, first_hops(me, |id| cut.get(id), |_, _| true, None));
+        prop_assert_eq!(routes, first_hops(me, |id| cut.get(id), |_| true, None));
     }
+}
+
+/// Two links between a pair, each stated by both ends, but the one of 0 names the attachment
+/// that is the other's there: a table read by the peer alone would pair them.
+#[test]
+fn an_edge_needs_the_same_two_ends_at_both() -> TestResult {
+    let (a, b) = (NodeId::from_raw(0), NodeId::from_raw(1));
+    let on = AttachmentId::from_raw;
+    let of_b = stating([
+        (on(5), link_to(a, on(1), 30)),
+        (on(6), link_to(a, on(2), 20)),
+    ])?;
+    for (stated, expected) in [
+        (vec![(1, 5, 10), (2, 6, 40)], vec![(1, 5, 30), (2, 6, 40)]),
+        (vec![(1, 6, 10), (2, 5, 40)], vec![]),
+        (vec![(1, 6, 10), (2, 6, 10)], vec![(2, 6, 20)]),
+    ] {
+        let links = stated
+            .into_iter()
+            .map(|(near, far, cost)| (on(near), link_to(b, on(far), cost)));
+        let db = BTreeMap::from([(a, body(a, stating(links)?)), (b, body(b, of_b.clone()))]);
+        let found = edges(&|id: &NodeId| db.get(id), a)
+            .map(|edge| (edge.near.as_raw(), edge.far.as_raw(), edge.cost))
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected);
+    }
+    Ok(())
 }

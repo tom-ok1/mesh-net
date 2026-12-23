@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_wire::{AddrList, Announce, MAX_ANNOUNCE_ADDRS, NodeId};
-use model::{AttachmentId, NetworkName};
+use messaging_wire::{AddrList, Announce, NodeId};
+use model::AttachmentId;
 
 use super::{PeerOn, PeeringConfig, PeeringOutput};
 use crate::node::Statement;
@@ -15,11 +15,9 @@ use crate::time::Time;
 const STATED_EXPIRY_MS: u64 = 24 * 60 * 60 * 1_000;
 const REMEMBERED_RUNS: usize = 4;
 
-type PerAttachment = (NodeId, AttachmentId);
-
 #[derive(Debug, Clone)]
 struct Heard {
-    addrs: AddrList,
+    addrs: Vec<Vec<u8>>,
     last: Time,
 }
 
@@ -161,46 +159,59 @@ struct Finding {
 }
 
 impl Finding {
-    fn expires_at(&self, source: Source, config: &PeeringConfig) -> Time {
-        self.heard.last.plus_millis(match source {
-            Source::Beacon(_) => config.expiry_ms,
-            Source::Statement { .. } => STATED_EXPIRY_MS,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Source {
-    Beacon(AttachmentId),
-    Statement { run: u64 },
-}
-
-impl Source {
-    fn beacon(self) -> Option<AttachmentId> {
-        match self {
-            Source::Beacon(attachment) => Some(attachment),
-            Source::Statement { .. } => None,
+    fn renewed(
+        before: Option<Self>,
+        now: Time,
+        addrs: Vec<Vec<u8>>,
+        last_id: Option<&mut u64>,
+    ) -> Self {
+        let mut ids = before.map(|finding| finding.ids).unwrap_or_default();
+        ids.retain(|addr, _| addrs.contains(addr));
+        if let Some(last_id) = last_id {
+            for addr in &addrs {
+                ids.entry(addr.clone()).or_insert_with(|| {
+                    *last_id += 1;
+                    FindingId(*last_id)
+                });
+            }
+        }
+        Self {
+            heard: Heard { addrs, last: now },
+            ids,
         }
     }
 
-    fn run(self) -> Option<u64> {
-        match self {
-            Source::Beacon(_) => None,
-            Source::Statement { run } => Some(run),
+    fn source(&self) -> Source<'_> {
+        let addrs = self.heard.addrs.iter();
+        Source {
+            last: self.heard.last,
+            addrs: addrs
+                .map(|addr| (addr, self.ids.get(addr).copied()))
+                .collect(),
         }
     }
+}
+
+#[derive(Debug)]
+struct Source<'a> {
+    last: Time,
+    addrs: Vec<(&'a Vec<u8>, Option<FindingId>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Attachment {
-    network: NetworkName,
     addrs: AddrList,
     routable: AddrList,
 }
 
+impl Attachment {
+    fn is_routed(&self) -> bool {
+        !self.routable.as_slice().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Address {
-    pub(super) attachment: AttachmentId,
     pub(super) addr: Vec<u8>,
     pub(super) findings: Vec<FindingId>,
 }
@@ -208,159 +219,108 @@ pub(super) struct Address {
 #[derive(Debug, Default)]
 pub(super) struct Known {
     attachments: BTreeMap<AttachmentId, Attachment>,
-    announced: BTreeMap<PeerOn, BTreeMap<AttachmentId, Heard>>,
-    found: BTreeMap<PeerOn, BTreeMap<Source, Finding>>,
+    announced: BTreeMap<PeerOn, Heard>,
+    beaconed: BTreeMap<PeerOn, Finding>,
+    stated: BTreeMap<NodeId, BTreeMap<u64, Finding>>,
     findings: u64,
     runs: BTreeMap<NodeId, HeardRuns>,
 }
 
 impl Known {
     pub(super) fn contains(&self, peer: PeerOn) -> bool {
-        self.announced.contains_key(&peer) || self.is_found(peer)
+        self.has_announced(peer) || self.is_found(peer)
     }
 
-    pub(super) fn peers(&self) -> impl Iterator<Item = PeerOn> {
-        let on: BTreeSet<NetworkName> = self.networks().collect();
-        let found = self.found.keys().filter(|peer| on.contains(&peer.network));
-        let either: BTreeSet<PeerOn> = self.announced.keys().chain(found).copied().collect();
-        either.into_iter()
+    pub(super) fn peers(&self) -> BTreeSet<PeerOn> {
+        let mut peers = self.found_peers();
+        peers.extend(self.announced.keys());
+        peers
+    }
+
+    pub(super) fn found_peers(&self) -> BTreeSet<PeerOn> {
+        let stated = self.stated.keys().flat_map(|peer| self.stated_on(*peer));
+        self.beaconed.keys().copied().chain(stated).collect()
     }
 
     pub(super) fn nodes(&self) -> BTreeSet<&NodeId> {
-        let announced = self.announced.keys();
-        let found = self.found.keys().filter(|peer| self.is_on(peer.network));
-        announced.chain(found).map(|peer| &peer.peer).collect()
+        let near = self.announced.keys().chain(self.beaconed.keys());
+        let stated = self.stated.keys();
+        let stated = stated.filter(|peer| self.stated_on(**peer).next().is_some());
+        near.map(|on| &on.peer).chain(stated).collect()
     }
 
-    fn networks(&self) -> impl Iterator<Item = NetworkName> {
-        self.attachments
-            .values()
-            .map(|attachment| attachment.network)
+    fn stated_on(&self, peer: NodeId) -> impl Iterator<Item = PeerOn> {
+        self.routed()
+            .map(move |attachment| PeerOn { peer, attachment })
+            .filter(|on| self.stated_to(*on).next().is_some())
     }
 
-    pub(super) fn is_on(&self, network: NetworkName) -> bool {
-        self.attachment_on(network).is_some()
+    fn routed(&self) -> impl Iterator<Item = AttachmentId> {
+        let routed = self.attachments.iter().filter(|(_, on)| on.is_routed());
+        routed.map(|(attachment, _)| *attachment)
     }
 
-    pub(super) fn network_of(&self, attachment: AttachmentId) -> Option<NetworkName> {
-        self.attachments.get(&attachment).map(|on| on.network)
+    pub(super) fn attached(&self) -> BTreeSet<AttachmentId> {
+        self.attachments.keys().copied().collect()
     }
 
-    fn attachment_on(&self, network: NetworkName) -> Option<AttachmentId> {
-        self.attachments
-            .iter()
-            .find(|(_, on)| on.network == network)
-            .map(|(attachment, _)| *attachment)
+    fn is_own(&self, addr: &Vec<u8>) -> bool {
+        let of_each = self.attachments.values();
+        let mut own = of_each.flat_map(|on| [on.addrs.as_slice(), on.routable.as_slice()]);
+        own.any(|own| own.contains(addr))
     }
 
-    pub(super) fn attached(&self) -> BTreeMap<NetworkName, AddrList> {
-        let mut attached: BTreeMap<NetworkName, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for on in self.attachments.values() {
-            let routable = attached.entry(on.network).or_default();
-            routable.extend(on.routable.as_slice().iter().cloned());
-        }
-        attached
-            .into_iter()
-            .map(|(network, addrs)| {
-                let addrs = AddrList::new(addrs.into_iter().take(MAX_ANNOUNCE_ADDRS));
-                (network, addrs.unwrap_or_default())
-            })
-            .collect()
+    fn stated_to(&self, on: PeerOn) -> impl Iterator<Item = (u64, Source<'_>)> {
+        let attached = self.attachments.get(&on.attachment);
+        let is_routed = attached.is_some_and(Attachment::is_routed);
+        let runs = self.stated.get(&on.peer).filter(|_| is_routed);
+        runs.into_iter().flatten().filter_map(|(run, finding)| {
+            let mut source = finding.source();
+            source.addrs.retain(|(addr, _)| !self.is_own(addr));
+            (!source.addrs.is_empty()).then_some((*run, source))
+        })
     }
 
     pub(super) fn addresses(&self, peer: PeerOn, announced_too: bool) -> VecDeque<Address> {
         let highest = self.runs.get(&peer.peer).and_then(HeardRuns::highest);
         let announced = self.announced.get(&peer).filter(|_| announced_too);
-        let announced = announced
-            .into_iter()
-            .flatten()
-            .map(|(attachment, heard)| (false, *attachment, heard, None));
-        let found = self.found(peer).map(|(source, attachment, finding)| {
-            let outnumbered = source.run().is_some_and(|run| Some(run) != highest);
-            (outnumbered, attachment, &finding.heard, Some(&finding.ids))
+        let announced = announced.map(|heard| Source {
+            last: heard.last,
+            addrs: heard.addrs.iter().map(|addr| (addr, None)).collect(),
         });
-        let mut heard: Vec<_> = announced.chain(found).collect();
-        heard.sort_by_key(|(outnumbered, attachment, heard, _)| {
-            (*outnumbered, Reverse(heard.last), *attachment)
-        });
+        let beaconed = self.beaconed.get(&peer).map(Finding::source);
+        let near = announced.into_iter().chain(beaconed);
+        let stated = self.stated_to(peer);
+        let stated = stated.map(|(run, source)| (Some(run) != highest, source));
+        let mut sources: Vec<_> = near.map(|source| (false, source)).chain(stated).collect();
+        sources.sort_by_key(|(outnumbered, source)| (*outnumbered, Reverse(source.last)));
         let mut addresses: VecDeque<Address> = VecDeque::new();
-        for (_, attachment, heard, ids) in heard {
-            for addr in heard.addrs.as_slice() {
-                let finding = ids.and_then(|ids| ids.get(addr)).copied();
-                let named = addresses
-                    .iter_mut()
-                    .find(|named| named.attachment == attachment && named.addr == *addr);
-                if let Some(named) = named {
-                    named.findings.extend(finding);
-                } else {
-                    addresses.push_back(Address {
-                        attachment,
-                        addr: addr.clone(),
-                        findings: finding.into_iter().collect(),
-                    });
-                }
+        for (addr, finding) in sources.into_iter().flat_map(|(_, source)| source.addrs) {
+            if let Some(named) = addresses.iter_mut().find(|named| named.addr == *addr) {
+                named.findings.extend(finding);
+            } else {
+                addresses.push_back(Address {
+                    addr: addr.clone(),
+                    findings: finding.into_iter().collect(),
+                });
             }
         }
         addresses
     }
 
-    fn found(&self, peer: PeerOn) -> impl Iterator<Item = (Source, AttachmentId, &Finding)> {
-        let on = self.found.get(&peer).into_iter().flatten();
-        on.filter_map(move |(source, finding)| {
-            let attachment = source.beacon();
-            let attachment = attachment.or_else(|| self.attachment_on(peer.network))?;
-            Some((*source, attachment, finding))
-        })
-    }
-
     pub(super) fn findings_of(&self, peer: PeerOn) -> impl Iterator<Item = FindingId> {
-        self.found(peer)
-            .flat_map(|(_, _, finding)| finding.ids.values().copied())
+        let stated = self.stated_to(peer).map(|(_, source)| source);
+        let found = self.beaconed.get(&peer).map(Finding::source);
+        let addrs = found.into_iter().chain(stated).flat_map(|held| held.addrs);
+        addrs.filter_map(|(_, finding)| finding)
     }
 
     pub(super) fn findings(&self) -> BTreeSet<FindingId> {
-        self.found
+        self.beaconed
             .values()
-            .flat_map(BTreeMap::values)
+            .chain(self.stated.values().flat_map(BTreeMap::values))
             .flat_map(|finding| finding.ids.values().copied())
             .collect()
-    }
-
-    fn hold_finding(
-        &mut self,
-        now: Time,
-        source: Source,
-        peer: PeerOn,
-        addrs: AddrList,
-        hurried: bool,
-    ) -> Found {
-        let found = if self.is_found(peer) {
-            Found::Again
-        } else {
-            Found::First
-        };
-        let on = self.found.entry(peer).or_default();
-        let mut ids = on
-            .remove(&source)
-            .map(|finding| finding.ids)
-            .unwrap_or_default();
-        ids.retain(|addr, _| addrs.as_slice().contains(addr));
-        if hurried {
-            for addr in addrs.as_slice() {
-                ids.entry(addr.clone()).or_insert_with(|| {
-                    self.findings += 1;
-                    FindingId(self.findings)
-                });
-            }
-        }
-        on.insert(
-            source,
-            Finding {
-                heard: Heard { addrs, last: now },
-                ids,
-            },
-        );
-        found
     }
 
     pub(super) fn has_announced(&self, peer: PeerOn) -> bool {
@@ -370,37 +330,15 @@ impl Known {
     pub(super) fn announced_an_address(&self, peer: PeerOn) -> bool {
         self.announced
             .get(&peer)
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .any(|heard| !heard.addrs.as_slice().is_empty())
+            .is_some_and(|heard| !heard.addrs.is_empty())
     }
 
     pub(super) fn is_found(&self, peer: PeerOn) -> bool {
-        self.found(peer).next().is_some()
+        self.beaconed.contains_key(&peer) || self.stated_to(peer).next().is_some()
     }
 
-    pub(super) fn latest_attachment(&self, peer: PeerOn) -> Option<AttachmentId> {
-        let found = self.found.get(&peer).into_iter().flatten();
-        let found = found.filter_map(|(source, finding)| Some((source.beacon()?, &finding.heard)));
-        self.announced
-            .get(&peer)
-            .into_iter()
-            .flatten()
-            .map(|(attachment, heard)| (*attachment, heard))
-            .chain(found)
-            .min_by_key(|(attachment, heard)| (Reverse(heard.last), *attachment))
-            .map(|(attachment, _)| attachment)
-    }
-
-    fn forget_found(&mut self, peer: PeerOn, source: Source) -> bool {
-        let Some(on) = self.found.get_mut(&peer) else {
-            return false;
-        };
-        let forgot = on.remove(&source).is_some();
-        if on.is_empty() {
-            self.found.remove(&peer);
-        }
-        forgot
+    pub(super) fn is_only_stated(&self, peer: PeerOn) -> bool {
+        !self.has_announced(peer) && !self.beaconed.contains_key(&peer)
     }
 }
 
@@ -475,9 +413,9 @@ pub(super) struct Announcements {
     config: PeeringConfig,
     seq: OwnSeq,
     sent: BTreeMap<AttachmentId, Vec<u8>>,
-    announced_full: BTreeSet<NetworkName>,
+    announced_full: BTreeSet<AttachmentId>,
     known: Known,
-    seen: BTreeMap<PerAttachment, Seen>,
+    seen: BTreeMap<PeerOn, Seen>,
     pacing: Pacing,
     signature_checks: u64,
     rng: SplitMix64,
@@ -521,53 +459,36 @@ impl Announcements {
         &mut self,
         now: Time,
         attachment: AttachmentId,
-        network: NetworkName,
         addrs: AddrList,
         routable: AddrList,
-    ) -> Option<Vec<PeerOn>> {
-        let up = Attachment {
-            network,
-            addrs,
-            routable,
-        };
+    ) -> bool {
+        let up = Attachment { addrs, routable };
         let before = self.known.attachments.get(&attachment);
         if before == Some(&up) {
-            return None;
+            return false;
         }
         if before.is_none_or(|before| before.addrs != up.addrs) {
             self.pacing.start_over(now, &self.config);
         }
-        let joins = !self.known.is_on(network);
         self.known.attachments.insert(attachment, up);
-        let on = self.known.found.keys().copied();
-        Some(on.filter(|peer| joins && peer.network == network).collect())
+        true
     }
 
     #[must_use]
-    pub(super) fn attachment_down(
-        &mut self,
-        attachment: AttachmentId,
-        linked: impl Fn(PeerOn) -> bool,
-    ) -> bool {
+    pub(super) fn attachment_down(&mut self, attachment: AttachmentId) -> bool {
         if self.known.attachments.remove(&attachment).is_none() {
             return false;
         }
         self.sent.remove(&attachment);
-        for ((_, on), seen) in &mut self.seen {
-            if *on == attachment {
+        self.announced_full.remove(&attachment);
+        for (on, seen) in &mut self.seen {
+            if on.attachment == attachment {
                 seen.give_back_due = None;
             }
         }
-        for heard in self.known.announced.values_mut() {
-            heard.remove(&attachment);
-        }
-        self.known
-            .announced
-            .retain(|peer, heard| !heard.is_empty() || linked(*peer));
-        self.known.found.retain(|_, heard| {
-            heard.remove(&Source::Beacon(attachment));
-            !heard.is_empty()
-        });
+        let stays = |on: &PeerOn| on.attachment != attachment;
+        self.known.announced.retain(|on, _| stays(on));
+        self.known.beaconed.retain(|on, _| stays(on));
         true
     }
 
@@ -579,7 +500,7 @@ impl Announcements {
         bytes: &[u8],
         could_link: impl Fn(PeerOn) -> bool,
     ) -> Option<Accepted> {
-        let network = self.known.network_of(attachment)?;
+        self.known.attachments.get(&attachment)?;
         let announce = Announce::decode(bytes).ok()?;
         let origin = announce.body.origin;
         let seq = announce.body.seq;
@@ -593,8 +514,11 @@ impl Announcements {
         if !self.members.contains(&origin) {
             return None;
         }
-        let key = (origin, attachment);
-        if let Some(seen) = self.seen.get_mut(&key)
+        let peer = PeerOn {
+            peer: origin,
+            attachment,
+        };
+        if let Some(seen) = self.seen.get_mut(&peer)
             && let Some(held) = &seen.held
             && held.seq >= seq
         {
@@ -602,29 +526,23 @@ impl Announcements {
             seen.on_stale(now, identical, &self.config, &mut self.rng);
             return None;
         }
-        if !self.may_check(now, key) {
+        if !self.may_check(now, peer) {
             return None;
         }
         let verified = self.members.verify_announce(announce).ok()?;
-        let addrs = verified.into_announce().body.addrs;
-        let seen = self.seen.entry(key).or_default();
+        let addrs = verified.into_announce().body.addrs.into_addrs();
+        let seen = self.seen.entry(peer).or_default();
         seen.held = Some(Held {
             seq,
             bytes: bytes.to_vec(),
         });
         seen.give_back_due = None;
-        let peer = PeerOn {
-            peer: origin,
-            network,
-        };
-        let was_known = self.known.announced.contains_key(&peer);
+        let was_known = self.known.has_announced(peer);
         let addressed_before = self.known.announced_an_address(peer);
-        self.known.forget_found(peer, Source::Beacon(attachment));
+        self.known.beaconed.remove(&peer);
         self.known
             .announced
-            .entry(peer)
-            .or_default()
-            .insert(attachment, Heard { addrs, last: now });
+            .insert(peer, Heard { addrs, last: now });
         let addressed = self.known.announced_an_address(peer);
         if addressed && could_link(peer) {
             self.pacing
@@ -647,98 +565,84 @@ impl Announcements {
         peer: NodeId,
         addrs: AddrList,
     ) -> Option<(PeerOn, Found)> {
-        let network = self.known.network_of(attachment)?;
+        self.known.attachments.get(&attachment)?;
         if peer == self.key.node_id()
             || !self.members.contains(&peer)
             || addrs.as_slice().is_empty()
         {
             return None;
         }
-        let peer = PeerOn { peer, network };
-        let announced = self.known.announced.get(&peer);
-        if announced.is_some_and(|on| on.contains_key(&attachment)) {
+        let peer = PeerOn { peer, attachment };
+        if self.known.has_announced(peer) {
             return None;
         }
-        let source = Source::Beacon(attachment);
-        Some((
-            peer,
-            self.known.hold_finding(now, source, peer, addrs, true),
-        ))
+        let found = if self.known.is_found(peer) {
+            Found::Again
+        } else {
+            Found::First
+        };
+        let before = self.known.beaconed.remove(&peer);
+        let last_id = Some(&mut self.known.findings);
+        let finding = Finding::renewed(before, now, addrs.into_addrs(), last_id);
+        self.known.beaconed.insert(peer, finding);
+        Some((peer, found))
     }
 
     pub(super) fn stated(&mut self, now: Time, statement: Statement) -> Stated {
-        let mut stated = Stated::default();
         let Statement {
             origin: peer,
             run,
             seq,
-            networks,
+            addrs,
         } = statement;
         let runs = self.known.runs.entry(peer).or_default();
         let Some(newer) = runs.hear(now, run, seq) else {
-            return stated;
+            return Stated::default();
         };
-        let source = Source::Statement { run };
-        let of_peer = self.known.found.iter().filter(|(on, _)| on.peer == peer);
-        let gone: Vec<(PeerOn, Source)> = of_peer
-            .flat_map(|(on, sources)| sources.keys().map(|held| (*on, *held)))
-            .filter(|(on, held)| {
-                let still = networks.get(&on.network);
-                let stated_no_more = still.is_none_or(|addrs| addrs.as_slice().is_empty());
-                held.run().is_some_and(|held| {
-                    Some(held) == newer.forgotten_run || (held == run && stated_no_more)
-                })
-            })
-            .collect();
-        for (on, held) in gone {
-            stated.forgot |= self.known.forget_found(on, held);
+        let before: BTreeSet<PeerOn> = self.known.stated_on(peer).collect();
+        let addrs: Vec<Vec<u8>> = addrs.into_iter().collect();
+        let of_peer = self.known.stated.entry(peer).or_default();
+        let forgotten = newer.forgotten_run.and_then(|run| of_peer.remove(&run));
+        let mut forgot = forgotten.is_some();
+        let is_said_again = if let Some(held) = of_peer.get_mut(&run)
+            && held.heard.addrs == addrs
+        {
+            held.heard.last = now;
+            true
+        } else {
+            let held = of_peer.remove(&run);
+            if addrs.is_empty() {
+                forgot |= held.is_some();
+            } else {
+                let last_id = newer.hurried.then_some(&mut self.known.findings);
+                of_peer.insert(run, Finding::renewed(held, now, addrs, last_id));
+            }
+            false
+        };
+        if of_peer.is_empty() {
+            self.known.stated.remove(&peer);
         }
-        for (network, addrs) in networks {
-            if addrs.as_slice().is_empty() {
-                continue;
-            }
-            let on = PeerOn { peer, network };
-            let sources = self.known.found.get_mut(&on);
-            if let Some(held) = sources.and_then(|on| on.get_mut(&source))
-                && held.heard.addrs == addrs
-            {
-                held.heard.last = now;
-                continue;
-            }
-            let found = self
-                .known
-                .hold_finding(now, source, on, addrs, newer.hurried);
-            if self.known.is_on(network) {
-                stated.found.push((on, found));
-            }
-        }
-        stated
-    }
-
-    #[must_use]
-    pub(super) fn expire_unlinked(&mut self, now: Time, peer: PeerOn) -> bool {
-        for (source, finding) in self.known.found.get_mut(&peer).into_iter().flatten() {
-            if source.beacon().is_some() {
-                finding.heard.last = finding.heard.last.max(now);
-            }
-        }
-        match self.known.announced.get_mut(&peer) {
-            Some(heard) if heard.is_empty() => {
-                self.known.announced.remove(&peer);
-                true
-            }
-            Some(heard) => {
-                for h in heard.values_mut() {
-                    h.last = h.last.max(now);
-                }
-                false
-            }
-            None => false,
+        let on_each = self.known.stated_on(peer).filter(|_| !is_said_again);
+        let found = on_each.map(|on| {
+            let is_new = !before.contains(&on) && !self.known.beaconed.contains_key(&on);
+            (on, if is_new { Found::First } else { Found::Again })
+        });
+        Stated {
+            found: found.collect(),
+            forgot,
         }
     }
 
-    pub(super) fn capacity_changed(&mut self, now: Time, network: NetworkName, full: bool) {
-        if full == self.announced_full.contains(&network) {
+    pub(super) fn unlinked(&mut self, now: Time, peer: PeerOn) {
+        let found = self.known.beaconed.get_mut(&peer);
+        let found = found.map(|finding| &mut finding.heard);
+        for heard in found.into_iter().chain(self.known.announced.get_mut(&peer)) {
+            heard.last = heard.last.max(now);
+        }
+    }
+
+    pub(super) fn capacity_changed(&mut self, now: Time, attachment: AttachmentId, full: bool) {
+        if full == self.announced_full.contains(&attachment) {
             return;
         }
         self.pacing
@@ -748,17 +652,17 @@ impl Announcements {
     pub(super) fn handle_timeout(
         &mut self,
         now: Time,
-        is_full: impl Fn(NetworkName) -> bool,
+        is_full: impl Fn(AttachmentId) -> bool,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        for ((_, attachment), seen) in &mut self.seen {
+        for (on, seen) in &mut self.seen {
             if seen.give_back_due.is_none_or(|at| at > now) {
                 continue;
             }
             seen.give_back_due = None;
             if let Some(held) = &seen.held {
                 outputs.push_back(PeeringOutput::Announce {
-                    attachment: *attachment,
+                    attachment: on.attachment,
                     bytes: held.bytes.clone(),
                 });
             }
@@ -772,55 +676,50 @@ impl Announcements {
 
     #[must_use]
     pub(super) fn expire(&mut self, now: Time, linked: impl Fn(PeerOn) -> bool) -> bool {
-        let config = self.config;
-        self.known.runs.retain(|_, runs| {
+        let expiry_ms = self.config.expiry_ms;
+        let is_near =
+            |on: &PeerOn, heard: &Heard| now.millis_since(heard.last) < expiry_ms || linked(*on);
+        let Known {
+            announced,
+            beaconed,
+            stated,
+            runs,
+            ..
+        } = &mut self.known;
+        runs.retain(|_, runs| {
             runs.0
                 .retain(|held| now.millis_since(held.at) < STATED_EXPIRY_MS);
             !runs.0.is_empty()
         });
-        let before = (self.known.announced.len(), self.known.found.len());
-        self.known.announced.retain(|peer, on| {
-            let fresh = |heard: &Heard| now.millis_since(heard.last) < config.expiry_ms;
-            if (!on.is_empty() && on.values().all(fresh)) || linked(*peer) {
-                return true;
-            }
-            on.retain(|_, heard| fresh(heard));
-            !on.is_empty()
+        let before = (announced.len(), beaconed.len(), stated.len());
+        announced.retain(|on, heard| is_near(on, heard));
+        beaconed.retain(|on, finding| is_near(on, &finding.heard));
+        stated.retain(|_, runs| {
+            runs.retain(|_, finding| now.millis_since(finding.heard.last) < STATED_EXPIRY_MS);
+            !runs.is_empty()
         });
-        self.known.found.retain(|peer, on| {
-            on.retain(|source, finding| {
-                now < finding.expires_at(*source, &config)
-                    || (source.beacon().is_some() && linked(*peer))
-            });
-            !on.is_empty()
-        });
-        (self.known.announced.len(), self.known.found.len()) != before
+        (announced.len(), beaconed.len(), stated.len()) != before
     }
 
     pub(super) fn poll_timeout(&self, linked: impl Fn(PeerOn) -> bool) -> Option<Time> {
         let announce = (!self.known.attachments.is_empty()).then_some(self.pacing.next_announce);
         let give_back = self.seen.values().filter_map(|seen| seen.give_back_due);
-        let announced = self.known.announced.iter().flat_map(|(peer, on)| {
-            on.values()
-                .map(|heard| (*peer, heard.last.plus_millis(self.config.expiry_ms), true))
-        });
-        let found = self.known.found.iter().flat_map(|(peer, on)| {
-            on.iter().map(|(source, finding)| {
-                let a_link_holds_it = source.beacon().is_some();
-                let expires_at = finding.expires_at(*source, &self.config);
-                (*peer, expires_at, a_link_holds_it)
-            })
-        });
-        let mut next = give_back.chain(announce).min();
-        for (peer, expires_at, a_link_holds_it) in announced.chain(found) {
-            if next.is_none_or(|next| expires_at < next) && !(a_link_holds_it && linked(peer)) {
+        let stated = self.known.stated.values().flat_map(BTreeMap::values);
+        let stated = stated.map(|finding| finding.heard.last.plus_millis(STATED_EXPIRY_MS));
+        let mut next = give_back.chain(announce).chain(stated).min();
+        let announced = self.known.announced.iter();
+        let beaconed = self.known.beaconed.iter();
+        let near = announced.chain(beaconed.map(|(on, finding)| (on, &finding.heard)));
+        for (on, heard) in near {
+            let expires_at = heard.last.plus_millis(self.config.expiry_ms);
+            if next.is_none_or(|next| expires_at < next) && !linked(*on) {
                 next = Some(expires_at);
             }
         }
         next
     }
 
-    fn may_check(&mut self, now: Time, key: PerAttachment) -> bool {
+    fn may_check(&mut self, now: Time, key: PeerOn) -> bool {
         let check_gap = self.config.startup_interval_ms / 2;
         let seen = self.seen.entry(key).or_default();
         if seen
@@ -841,11 +740,14 @@ impl Announcements {
         announce: Announce,
         bytes: &[u8],
     ) {
-        let me = self.key.node_id();
+        let me = PeerOn {
+            peer: self.key.node_id(),
+            attachment,
+        };
         let seq = announce.body.seq;
         if self.sent.values().any(|sent| sent == bytes)
             || !self.seq.could_jump(seq)
-            || !self.may_check(now, (me, attachment))
+            || !self.may_check(now, me)
         {
             return;
         }
@@ -853,23 +755,20 @@ impl Announcements {
             return;
         }
         self.sent.insert(attachment, bytes.to_vec());
-        self.seen.remove(&(me, attachment));
+        self.seen.remove(&me);
         self.pacing.jumped(now, &self.config);
     }
 
     fn announce(
         &mut self,
-        is_full: impl Fn(NetworkName) -> bool,
+        is_full: impl Fn(AttachmentId) -> bool,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        self.announced_full = self
-            .known
-            .networks()
-            .filter(|network| is_full(*network))
-            .collect();
+        let attachments = self.known.attachments.keys().copied();
+        self.announced_full = attachments.filter(|on| is_full(*on)).collect();
         for (attachment, on) in &self.known.attachments {
             let seq = self.seq.advance();
-            let addrs = if self.announced_full.contains(&on.network) {
+            let addrs = if self.announced_full.contains(attachment) {
                 AddrList::default()
             } else {
                 on.addrs.clone()

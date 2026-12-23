@@ -3,18 +3,20 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use messaging_identity::NodeKey;
-use messaging_testkit::{members, on_default, on_network};
+use messaging_testkit::{linked_on, members, stating};
 use messaging_wire::{
-    AddrList, Announce, ChannelId, ChannelStamp, Class, Cost, Data, Event, Frame, Hello, LsaBody,
-    NetworkTable, NodeId, Offer, Payload, Round, Subscriptions,
+    AddrList, Announce, AttachmentTable, ChannelId, ChannelStamp, Class, Cost, Data, Event, Frame,
+    Hello, LsaBody, NodeId, Offer, Origin, Payload, Round, StatedLink, Subscriptions,
 };
 
-use model::{AttachmentId, CandidateState, NetworkName};
+use model::{AttachmentId, CandidateState, DialFailure, ExtraCost};
 
 use super::adaptive::{Adaptive, Candidate, Crowd};
-use super::{DialTarget, LinkKind, PeerOn, Peering, PeeringConfig, PeeringOutput, Topology};
+use super::{Dial, DialTarget, LinkKind, PeerOn, Peering, PeeringConfig, PeeringOutput, Topology};
 use crate::config::Config;
-use crate::node::{LinkId, Links, Node, Output, Run, Surroundings};
+use crate::node::{
+    Attached, CloseReason, LinkId, Links, Node, Output, Run, Statement, Surroundings,
+};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -65,7 +67,6 @@ fn discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
     d.attachment_up(
         Time::ZERO,
         ATTACHMENT,
-        NetworkName::DEFAULT,
         addrs(&format!("addr-{seed}"))?,
         AddrList::default(),
         &Links::default(),
@@ -180,7 +181,6 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
     d.attachment_up(
         Time::ZERO,
         ATTACHMENT2,
-        NetworkName::DEFAULT,
         addrs("on-2")?,
         AddrList::default(),
         &Links::default(),
@@ -215,16 +215,22 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
 const CROWD: u8 = 16;
 const OFFER_OF_A_PEER: Offer = Offer::from_raw(40);
 
+/// Every peer of the crowd is on the attachment of the same number as this node.
 fn hears(node: &mut Node, now: Time, release: bool) {
-    let hello = Frame::Hello(Hello {
-        heard: true,
-        run: None,
-        release: release.then_some(OFFER_OF_A_PEER),
-    })
-    .encode();
-    let links: Vec<LinkId> = node.links().iter().map(|(link, _)| link).collect();
-    for link in links {
-        node.receive(now, link, &hello);
+    let links: Vec<_> = node
+        .links()
+        .iter()
+        .map(|(id, l)| (id, l.attachment))
+        .collect();
+    for (link, attachment) in links {
+        let hello = Frame::Hello(Hello {
+            heard: true,
+            sent: 0,
+            echo: None,
+            origin: Some(Origin { run: 1, attachment }),
+            release: release.then_some(OFFER_OF_A_PEER),
+        });
+        node.receive(now, link, &hello.encode());
     }
     node.handle_timeout(now);
 }
@@ -234,17 +240,17 @@ fn crowd(topology: Topology) -> TestResult<(Node, Peering)> {
 }
 
 fn crowd_with(topology: Topology, fixture: Option<u8>) -> TestResult<(Node, Peering)> {
-    crowd_on(topology, fixture, &[NetworkName::DEFAULT], |_, me| {
+    crowd_on(topology, fixture, &[ATTACHMENT], |me| {
         let others = (1..=CROWD).filter(|other| *other != me).map(id);
-        Ok(on_default(others)?)
+        Ok(linked_on(ATTACHMENT, others)?)
     })
 }
 
 fn crowd_on(
     topology: Topology,
     fixture: Option<u8>,
-    on: &[NetworkName],
-    states: impl Fn(&[NetworkName], u8) -> TestResult<NetworkTable>,
+    on: &[AttachmentId],
+    states: impl Fn(u8) -> TestResult<AttachmentTable>,
 ) -> TestResult<(Node, Peering)> {
     let everyone: Vec<u8> = (1..=CROWD).collect();
     let config = PeeringConfig {
@@ -255,34 +261,26 @@ fn crowd_on(
     let mut node = node(&everyone, Config::default())?;
     let mut peering = Peering::new(key(1)?, members(&everyone)?, config, 1_000, 1, Time::ZERO)?;
     let mut dialed = None;
-    for (attachment, network) in (1..).map(AttachmentId::from_raw).zip(on) {
-        up(&mut peering, attachment, *network, node.links())?;
+    for attachment in on.iter().copied() {
+        up(&mut peering, attachment, node.links())?;
         if fixture.is_some() {
-            dialed = Some(peering.add_static(Time::ZERO, *network, node.links()));
+            let id = peering.add_static(Time::ZERO, node.links());
+            dialed = Some(DialTarget::Static { id, attachment });
         }
         for peer in 2..=CROWD {
             let kind = match dialed {
-                Some(target) if fixture == Some(peer) => {
-                    LinkKind::Dialed(DialTarget::Static(target))
-                }
+                Some(target) if fixture == Some(peer) => LinkKind::Dialed(target),
                 _ => LinkKind::Accepted,
             };
             let heard = announcement(peer, 1, "remote")?;
             peering.receive(Time::ZERO, attachment, &heard, node.links());
             let link = link_on(attachment, peer);
-            take(
-                &mut node,
-                &mut peering,
-                link,
-                peer,
-                (attachment, *network),
-                kind,
-            )?;
+            take(&mut node, &mut peering, link, peer, attachment, kind)?;
         }
     }
     hears(&mut node, Time::ZERO, false);
     for peer in 2..=CROWD {
-        let lsa = key(peer)?.sign_lsa(1, 1, states(on, peer)?, Subscriptions::default(), 120_000);
+        let lsa = key(peer)?.sign_lsa(1, 1, states(peer)?, Subscriptions::default(), 120_000);
         let link = link_on(ATTACHMENT, peer);
         node.receive(Time::ZERO, link, &Frame::Lsa(lsa.into_lsa()).encode());
     }
@@ -295,7 +293,6 @@ fn node(members_of: &[u8], config: Config) -> TestResult<Node> {
         key(members_of[0])?,
         members(members_of)?,
         config,
-        BTreeMap::new(),
         1_000,
         Run::from_raw(1),
         Time::ZERO,
@@ -306,14 +303,9 @@ fn link_on(attachment: AttachmentId, peer: u8) -> LinkId {
     LinkId::from_raw(u64::from(attachment.as_raw() - 1) * 100 + u64::from(peer))
 }
 
-fn up(
-    peering: &mut Peering,
-    attachment: AttachmentId,
-    network: NetworkName,
-    links: &Links,
-) -> TestResult {
+fn up(peering: &mut Peering, attachment: AttachmentId, links: &Links) -> TestResult {
     let (addrs, routable) = (addrs("here")?, AddrList::default());
-    peering.attachment_up(Time::ZERO, attachment, network, addrs, routable, links);
+    peering.attachment_up(Time::ZERO, attachment, addrs, routable, links);
     Ok(())
 }
 
@@ -322,14 +314,14 @@ fn take(
     peering: &mut Peering,
     link: LinkId,
     peer: u8,
-    (attachment, network): (AttachmentId, NetworkName),
+    attachment: AttachmentId,
     kind: LinkKind,
 ) -> TestResult {
     let on = PeerOn {
         peer: id(peer),
-        network,
+        attachment,
     };
-    let taken = peering.link_up(Time::ZERO, link, on, Some(attachment), kind, node.links());
+    let taken = peering.link_up(Time::ZERO, link, on, kind, node.links());
     let up = taken.map_err(|refused| format!("{refused:?}"))?;
     node.link_up(Time::ZERO, link, up);
     Ok(())
@@ -433,9 +425,11 @@ fn is_closed(node: &mut Node, link: LinkId) -> bool {
 }
 
 fn is_a_neighbour(node: &Node, peer: NodeId) -> bool {
-    let up = node.links().up_peers_on(NETWORK).any(|up| up == peer);
+    let end = (peer, ATTACHMENT);
+    let up = node.links().ends_on(ATTACHMENT).any(|up| up == end);
     let own = node.lsdb().find(|body| body.origin == node.node_id());
-    let stated = own.is_some_and(|own| own.networks.neighbors().contains(&peer));
+    let on = own.and_then(|own| own.attachments.get(ATTACHMENT));
+    let stated = on.is_some_and(|on| on.links.contains_key(&end));
     assert_eq!(up, stated, "a neighbour and stated as one");
     up
 }
@@ -526,7 +520,7 @@ fn what_was_stated_while_a_link_was_retiring_crosses_it_once_it_is_used_again() 
         node.state_changes(now);
         taken(&mut node, now, link)?;
         let far = (2..=CROWD).find(|seed| id(*seed) != peer).ok_or("alone")?;
-        let states = on_default([id(1)])?;
+        let states = linked_on(ATTACHMENT, [id(1)])?;
         let lsa = key(far)?.sign_lsa(2, 1, states, Subscriptions::default(), 120_000);
         let arrives_on = link_on(ATTACHMENT, far);
         node.receive(now, arrives_on, &Frame::Lsa(lsa.into_lsa()).encode());
@@ -579,8 +573,14 @@ fn a_link_retires_only_when_the_node_may_state_it() -> TestResult {
     )?;
     for peer in 2..=4 {
         let link = LinkId::from_raw(u64::from(peer));
-        let on = (ATTACHMENT, NETWORK);
-        take(&mut node, &mut peering, link, peer, on, LinkKind::Accepted)?;
+        take(
+            &mut node,
+            &mut peering,
+            link,
+            peer,
+            ATTACHMENT,
+            LinkKind::Accepted,
+        )?;
     }
     let holddown = Config::default().lsa_holddown_ms;
     let stated = Time::from_millis(holddown);
@@ -625,12 +625,12 @@ fn higher_id_answers(early: bool) -> TestResult {
     let links = Links::default();
     let on = PeerOn {
         peer: id(1),
-        network: NETWORK,
+        attachment: ATTACHMENT,
     };
     let link = LinkId::from_raw(1);
     let mut peering = Peering::new(key(2)?, members(&[1, 2])?, CONFIG, 1_000, 1, Time::ZERO)?;
     let up = peering
-        .link_up(Time::ZERO, link, on, None, LinkKind::Accepted, &links)
+        .link_up(Time::ZERO, link, on, LinkKind::Accepted, &links)
         .map_err(|refused| format!("{refused:?}"))?;
     node.link_up(Time::ZERO, link, up);
     let now = Time::from_millis(2_000);
@@ -669,7 +669,7 @@ fn a_neighbour_whose_link_is_offered_still_takes_a_place() -> TestResult {
     let mut node = node(&everyone, Config::default())?;
     let mut peering = Peering::new(key(1)?, members(&everyone)?, config, 1_000, 1, Time::ZERO)?;
     let link = LinkId::from_raw(1);
-    let place = (ATTACHMENT, NETWORK);
+    let place = ATTACHMENT;
     take(&mut node, &mut peering, link, 2, place, LinkKind::Accepted)?;
     hears(&mut node, Time::ZERO, false);
     for release in [false, true] {
@@ -690,8 +690,6 @@ fn a_neighbour_whose_link_is_offered_still_takes_a_place() -> TestResult {
     Ok(())
 }
 
-const NETWORK: NetworkName = NetworkName::DEFAULT;
-
 fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
     let bridge = if apart == 2 { 3 } else { 2 };
     let everyone: Vec<u8> = (1..=CROWD).collect();
@@ -702,7 +700,7 @@ fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
         &mut peering,
         LinkId::from_raw(1),
         bridge,
-        (ATTACHMENT, NETWORK),
+        ATTACHMENT,
         LinkKind::Accepted,
     )?;
     hears(&mut node, Time::ZERO, false);
@@ -714,7 +712,10 @@ fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
                 origin: id(*peer),
                 seq: 1,
                 run: 1,
-                networks: on_default(joined.iter().filter(|other| *other != peer).map(|p| id(*p)))?,
+                attachments: linked_on(
+                    ATTACHMENT,
+                    joined.iter().filter(|other| *other != peer).map(|p| id(*p)),
+                )?,
                 subscriptions: Subscriptions::default(),
             })
         })
@@ -739,14 +740,14 @@ fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
     adaptive.review(
         Time::ZERO,
         &surroundings,
-        &BTreeMap::from([(NETWORK, crowd)]),
+        &BTreeMap::from([(ATTACHMENT, crowd)]),
     );
     Ok((2..=CROWD)
         .map(id)
         .filter(|peer| {
             adaptive.selects(PeerOn {
                 peer: *peer,
-                network: NETWORK,
+                attachment: ATTACHMENT,
             })
         })
         .collect())
@@ -788,11 +789,11 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
         adaptive.review(
             now,
             &node.surroundings(),
-            &BTreeMap::from([(NETWORK, crowd)]),
+            &BTreeMap::from([(ATTACHMENT, crowd)]),
         );
         let on = |peer| PeerOn {
             peer: id(peer),
-            network: NETWORK,
+            attachment: ATTACHMENT,
         };
         let selected = [2, 3].into_iter().find(|peer| adaptive.selects(on(*peer)));
         if let Some(peer) = selected {
@@ -808,27 +809,32 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
 }
 
 #[test]
-fn a_link_is_released_for_a_detour_on_its_own_network_only() -> TestResult {
-    let [radio, wire] = ["radio", "wire"].map(NetworkName::new);
-    let on = [radio?, wire?];
-    let states = |on: &[NetworkName], me: u8| {
+fn a_link_is_released_for_a_detour_in_its_own_plane_only() -> TestResult {
+    let on = [ATTACHMENT, ATTACHMENT2];
+    let states = |me: u8| {
         let others = (1..=CROWD).filter(|other| *other != me).map(id);
-        let mut networks = BTreeMap::new();
-        for (network, peers) in on.iter().zip([others.collect(), vec![id(1)]]) {
-            let one = on_network(*network, Cost::DEFAULT, peers)?;
-            networks.extend(one.iter().map(|(name, stated)| (name, stated.clone())));
+        let mut links = Vec::new();
+        for (attachment, peers) in on.into_iter().zip([others.collect(), vec![id(1)]]) {
+            links.extend(peers.into_iter().map(|peer| {
+                let link = StatedLink {
+                    peer,
+                    peer_attachment: attachment,
+                    cost: Cost::DEFAULT,
+                };
+                (attachment, link)
+            }));
         }
-        Ok(NetworkTable::new(networks)?)
+        Ok(stating(links)?)
     };
     let (mut node, mut peering) = crowd_on(Topology::Adaptive, None, &on, states)?;
     let offered = offers_within_20_s(&mut node, &mut peering);
-    let networks: BTreeSet<NetworkName> = node
+    let attachments: BTreeSet<AttachmentId> = node
         .links()
         .iter()
         .filter(|(link, _)| offered.contains(link))
-        .map(|(_, link)| link.network)
+        .map(|(_, link)| link.attachment)
         .collect();
-    assert_eq!(networks, BTreeSet::from([on[0]]));
+    assert_eq!(attachments, BTreeSet::from([ATTACHMENT]));
     Ok(())
 }
 
@@ -853,7 +859,6 @@ fn an_adaptive_node_names_a_peer_without_an_address_as_such() -> TestResult {
         d.attachment_up(
             Time::ZERO,
             ATTACHMENT,
-            NetworkName::DEFAULT,
             addrs("here")?,
             AddrList::default(),
             &Links::default(),
@@ -897,7 +902,7 @@ fn a_link_dialed_at_a_static_address_is_offered_like_any_other() -> TestResult {
 }
 
 #[test]
-fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_network() -> TestResult {
+fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_attachment() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
     let offered = offers_within_20_s(&mut node, &mut peering);
     let released = *offered.first().ok_or("nothing offered")?;
@@ -905,8 +910,7 @@ fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_network() -
 
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
     let second = link_on(ATTACHMENT2, peer);
-    let wire = NetworkName::new("wire")?;
-    let on = (ATTACHMENT2, wire);
+    let on = ATTACHMENT2;
     take(
         &mut node,
         &mut peering,
@@ -916,5 +920,286 @@ fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_network() -
         LinkKind::Accepted,
     )?;
     assert_eq!(offers_within_20_s(&mut node, &mut peering), offered);
+    Ok(())
+}
+
+const ACCEPTED: LinkKind = LinkKind::Accepted;
+
+/// A link of node 1 to 2 on [`ATTACHMENT`] whose Hello names the other end.
+fn greeted(
+    node: &mut Node,
+    peering: &mut Peering,
+    link: u64,
+    kind: LinkKind,
+    origin: Origin,
+) -> TestResult<Vec<PeeringOutput>> {
+    let link = LinkId::from_raw(link);
+    take(node, peering, link, 2, ATTACHMENT, kind)?;
+    drain(peering);
+    let hello = Frame::Hello(Hello {
+        heard: false,
+        sent: 0,
+        echo: None,
+        origin: Some(origin),
+        release: None,
+    });
+    node.receive(Time::ZERO, link, &hello.encode());
+    let met = std::iter::from_fn(|| node.poll_output());
+    let met = met.filter(|output| *output == Output::Met(link)).count();
+    assert_eq!(met, 1);
+    peering.met(link, node.links());
+    let decided = drain(peering);
+    if let [PeeringOutput::GiveWay { link }] = decided[..] {
+        node.give_way(Time::ZERO, link);
+    }
+    Ok(decided)
+}
+
+#[test]
+fn rivals_are_told_at_the_first_hello_by_both_ends_and_the_run() -> TestResult {
+    let dialed = LinkKind::Dialed(DialTarget::Peer(PeerOn {
+        peer: id(2),
+        attachment: ATTACHMENT,
+    }));
+    let there = |raw, run| Origin {
+        run,
+        attachment: AttachmentId::from_raw(raw),
+    };
+    let closes = |link| PeeringOutput::Close {
+        link: LinkId::from_raw(link),
+        reason: CloseReason::Replaced,
+    };
+    let gives_way = |link| PeeringOutput::GiveWay {
+        link: LinkId::from_raw(link),
+    };
+    let first = there(1, 1);
+    for (old, new, origin, expected) in [
+        (dialed, ACCEPTED, first, vec![closes(2)]),
+        (ACCEPTED, dialed, first, vec![gives_way(1)]),
+        (ACCEPTED, ACCEPTED, first, vec![gives_way(1)]),
+        (dialed, ACCEPTED, there(2, 1), vec![]),
+        (dialed, ACCEPTED, there(1, 2), vec![]),
+    ] {
+        let mut node = node(&[1, 2], Config::default())?;
+        let mut peering = Peering::new(key(1)?, members(&[1, 2])?, CONFIG, 1, 1, Time::ZERO)?;
+        assert_eq!(greeted(&mut node, &mut peering, 1, old, first)?, []);
+        let decided = greeted(&mut node, &mut peering, 2, new, origin)?;
+        assert_eq!(decided, expected, "{old:?}, then {new:?} of {origin:?}");
+        if expected == [gives_way(1)] {
+            let third = greeted(&mut node, &mut peering, 3, dialed, first)?;
+            assert_eq!(third, [closes(3)], "a third");
+        }
+    }
+    Ok(())
+}
+
+/// Links that never say Hello are nobody's rivals, so a bound of their own ends them.
+#[test]
+fn a_peer_opens_no_more_links_than_it_may_have_attachments_twice_over() -> TestResult {
+    let mut node = node(&[1, 2], Config::default())?;
+    let mut peering = Peering::new(key(1)?, members(&[1, 2])?, CONFIG, 1, 1, Time::ZERO)?;
+    let mut open = 0;
+    while open < 100 {
+        let link = LinkId::from_raw(open);
+        if take(&mut node, &mut peering, link, 2, ATTACHMENT, ACCEPTED).is_err() {
+            break;
+        }
+        open += 1;
+    }
+    assert_eq!(open, 32);
+    Ok(())
+}
+
+fn states(d: &mut Peering, now: Time, (peer, seq): (u8, u64), addrs: &[&str]) {
+    let statement = Statement {
+        origin: id(peer),
+        run: 1,
+        seq,
+        addrs: addrs.iter().map(|addr| addr.as_bytes().to_vec()).collect(),
+    };
+    d.stated(now, statement, &Links::default());
+}
+
+fn dialed_at(d: &mut Peering) -> Vec<(u32, String)> {
+    let dials = drain(d).into_iter().filter_map(|output| match output {
+        PeeringOutput::Dial(Dial::Peer {
+            attachment, addr, ..
+        }) => Some((attachment.as_raw(), String::from_utf8(addr).ok()?)),
+        _ => None,
+    });
+    dials.collect()
+}
+
+fn routed(d: &mut Peering, now: Time, attachment: AttachmentId, addr: &str) -> TestResult {
+    let links = Links::default();
+    d.attachment_up(now, attachment, addrs(addr)?, addrs(addr)?, &links);
+    Ok(())
+}
+
+/// Every machine has the same address on an interface of its own, as with Docker.
+#[test]
+fn an_address_a_peer_states_that_is_one_of_the_node_itself_is_not_dialed() -> TestResult {
+    let mut d = discovery(1, &[1, 2, 3])?;
+    let now = Time::from_millis(10);
+    routed(&mut d, now, ATTACHMENT, "lan-1")?;
+    routed(&mut d, now, ATTACHMENT2, "docker")?;
+    states(&mut d, now, (3, 1), &["docker"]);
+    assert_eq!(d.known().count(), 0);
+    states(&mut d, now, (2, 1), &["docker", "lan-2"]);
+    let everywhere = [(1, "lan-2".into()), (2, "lan-2".into())];
+    assert_eq!(dialed_at(&mut d), everywhere);
+    Ok(())
+}
+
+#[test]
+fn a_stated_address_is_dialed_from_each_attachment_that_is_routed() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let now = Time::from_millis(10);
+    states(&mut d, now, (2, 1), &["there"]);
+    assert_eq!(dialed_at(&mut d), [], "an attachment without an address");
+    routed(&mut d, now, ATTACHMENT2, "here")?;
+    assert_eq!(dialed_at(&mut d), [(2, "there".into())]);
+    d.attachment_down(now, ATTACHMENT2, &Links::default());
+    assert_eq!(d.known().count(), 0);
+    Ok(())
+}
+
+/// Fails each dial at once until `end`. The times of the dials.
+fn fails_until(d: &mut Peering, mut now: Time, end: Time) -> Vec<u64> {
+    let links = Links::default();
+    let mut dials = Vec::new();
+    loop {
+        for output in drain(d) {
+            if let PeeringOutput::Dial(dial) = output {
+                dials.push(now.as_millis());
+                d.dial_failed(now, dial.target(), DialFailure::Unreachable, &links);
+            }
+        }
+        let Some(next) = d.poll_timeout(&links).filter(|next| *next <= end) else {
+            return dials;
+        };
+        now = now.max(next);
+        d.handle_timeout(now, &links);
+    }
+}
+
+const HOUR: u64 = 60 * 60 * 1_000;
+
+/// An address that never answered from here is dialed less and less, down to once in ten
+/// minutes. One that a link came from, or that a beacon found, keeps the longest backoff.
+#[test]
+fn a_peer_known_from_statements_alone_is_dialed_down_to_once_in_ten_minutes() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    routed(&mut d, Time::ZERO, ATTACHMENT, "here")?;
+    states(&mut d, Time::ZERO, (2, 1), &["there"]);
+    let end = |hours| Time::from_millis(hours * HOUR);
+    let dials = fails_until(&mut d, Time::ZERO, end(2));
+    assert!((15..40).contains(&dials.len()), "{} dials", dials.len());
+    let longest = dials.windows(2).map(|pair| pair[1] - pair[0]).max();
+    assert!(
+        longest.is_some_and(|gap| (300_000..=600_000).contains(&gap)),
+        "{longest:?}"
+    );
+
+    let first_after = |d: &mut Peering, now: Time| {
+        let dials = fails_until(d, now, now.plus_millis(60_000));
+        (dials.first().map(|at| at - now.as_millis()), dials.len())
+    };
+    states(&mut d, end(2), (2, 2), &["elsewhere"]);
+    let (first, many) = first_after(&mut d, end(2));
+    assert!(
+        first <= Some(500) && many >= 5,
+        "it moved: {first:?}, {many}"
+    );
+    fails_until(&mut d, end(2), end(4));
+    routed(&mut d, end(4), ATTACHMENT, "moved")?;
+    let (first, many) = first_after(&mut d, end(4));
+    assert!(
+        first <= Some(500) && many >= 5,
+        "the attachment changed: {first:?}, {many}"
+    );
+    fails_until(&mut d, end(4), end(6));
+    let other = PeerOn {
+        peer: id(3),
+        attachment: ATTACHMENT,
+    };
+    let up = d.link_up(
+        end(6),
+        LinkId::from_raw(1),
+        other,
+        ACCEPTED,
+        &Links::default(),
+    );
+    assert!(up.is_ok());
+    let (first, many) = first_after(&mut d, end(6));
+    assert!(
+        first <= Some(500) && many >= 5,
+        "a first link: {first:?}, {many}"
+    );
+
+    let linked = PeerOn {
+        peer: id(2),
+        attachment: ATTACHMENT,
+    };
+    let up = d.link_up(
+        end(6),
+        LinkId::from_raw(2),
+        linked,
+        ACCEPTED,
+        &Links::default(),
+    );
+    assert!(up.is_ok());
+    let dials = fails_until(&mut d, end(6), end(7));
+    let longest = dials.windows(2).map(|pair| pair[1] - pair[0]).max();
+    assert!(
+        longest <= Some(CONFIG.backoff_max_ms),
+        "{longest:?} after a link"
+    );
+    Ok(())
+}
+
+/// More attachments and links than a statement holds: those with links go first.
+#[test]
+fn a_statement_holds_16_attachments_and_those_with_links_first() -> TestResult {
+    let mut node = node(&[1, 2], Config::default())?;
+    let mut peering = Peering::new(key(1)?, members(&[1, 2])?, CONFIG, 1, 1, Time::ZERO)?;
+    for raw in 0..20 {
+        let attached = Attached {
+            routable: if raw == 3 {
+                AddrList::default()
+            } else {
+                addrs("a")?
+            },
+            extra_cost: ExtraCost::default(),
+        };
+        node.attachment_up(Time::ZERO, AttachmentId::from_raw(raw), attached);
+    }
+    let rows = |node: &Node| {
+        let own = node.lsdb().find(|body| body.origin == id(1));
+        let rows = own.into_iter().flat_map(|own| own.attachments.iter());
+        rows.map(|(on, _)| on.as_raw()).collect::<Vec<_>>()
+    };
+    node.state_changes(Time::ZERO);
+    let without_3: Vec<u32> = (0..17).filter(|raw| *raw != 3).collect();
+    assert_eq!(rows(&node), without_3);
+    for raw in [3, 19] {
+        let (link, on) = (LinkId::from_raw(raw.into()), AttachmentId::from_raw(raw));
+        take(&mut node, &mut peering, link, 2, on, ACCEPTED)?;
+    }
+    let now = Time::from_millis(5_000);
+    hears(&mut node, now, false);
+    node.state_changes(now);
+    let with_links: Vec<u32> = (0..15).chain([19]).collect();
+    assert_eq!(rows(&node), with_links);
+
+    for raw in (0..20).filter(|raw| ![3, 19].contains(raw)) {
+        let (link, on) = (LinkId::from_raw(raw.into()), AttachmentId::from_raw(raw));
+        take(&mut node, &mut peering, link, 2, on, ACCEPTED)?;
+    }
+    let now = Time::from_millis(10_000);
+    hears(&mut node, now, false);
+    node.state_changes(now);
+    let first_16: Vec<u32> = (0..16).collect();
+    assert_eq!(rows(&node), first_16, "all 20 have a link");
     Ok(())
 }

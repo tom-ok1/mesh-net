@@ -1,14 +1,12 @@
 mod lanes;
 
-use std::collections::BTreeMap;
-
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
-    LsaRequestDrop, MessageClass, MessageError, NetworkName, PeeringConfig, PublishDrop,
-    RequestError, RequestId, Run, Time, Timeout, Topology, Unroutable,
+    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, PublishDrop, RequestError,
+    RequestId, Run, Time, Timeout, Topology, Unroutable,
 };
-use messaging_testkit::on_default;
+use messaging_testkit::linked_on;
 use messaging_wire::{
     CapacityError, Frame, LsaBody, MeshId, NodeId, Pattern, Subscriptions, Topic,
 };
@@ -32,7 +30,6 @@ fn a_node_sends_on_a_link_that_came_up_and_nothing_on_a_link_it_does_not_know()
             members: trusted,
             protocol: Config::default(),
             peering: PeeringConfig::default(),
-            networks: BTreeMap::new(),
             started_ms: 1_795_000_000_000,
             run: Run::from_raw(0x5eed),
             rng_seed: 0x5eed,
@@ -100,7 +97,7 @@ fn a_delivery_tree_links_the_path_to_a_subscriber_of_the_topic_and_is_empty_with
             origin,
             seq: 1,
             run: 0,
-            networks: on_default(neighbors)?,
+            attachments: linked_on(AttachmentId::ONLY, neighbors)?,
             subscriptions: Subscriptions::new(subscriptions)?,
         })
     };
@@ -182,7 +179,6 @@ fn two_nodes_become_adjacent_once_they_exchange_hellos_and_a_link_down_ends_it()
                 members: trusted.clone(),
                 protocol: Config::default(),
                 peering: PeeringConfig::default(),
-                networks: BTreeMap::new(),
                 started_ms: 1,
                 run: Run::from_raw(run),
                 rng_seed: run,
@@ -270,7 +266,6 @@ fn one_node(trusted: Membership) -> Result<Core, Box<dyn std::error::Error>> {
             members: trusted,
             protocol: Config::default(),
             peering: PeeringConfig::default(),
-            networks: BTreeMap::new(),
             started_ms: 1,
             run: Run::from_raw(1),
             rng_seed: 1,
@@ -285,8 +280,7 @@ fn accept(node: &mut Core, seed: u8) -> Result<(LinkId, NodeId), Box<dyn std::er
     node.link_up(
         Time::ZERO,
         &public_key([seed; 32]),
-        None,
-        NetworkName::DEFAULT,
+        AttachmentId::ONLY,
         LinkKind::Accepted,
     )
     .map_err(|refused| format!("link refused: {refused:?}").into())
