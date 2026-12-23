@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{Discovery, Host as _, MeshConfig, Notices, ThisHost, attach};
+use coordination_node::{Discovery, Host as _, MeshConfig, Notices, ThisHost, Unheld, attach};
 use meshd::cli::{self, Command, Issue};
 use meshd::metrics::{Metrics, serve_metrics};
 use meshd::settings::{LogFormat, Run, SocketConfig};
@@ -87,9 +87,6 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
 }
 
 fn interfaces(run: &Run) -> Result<String, Failure> {
-    if run.quic.interfaces.is_empty() {
-        return Ok(String::new());
-    }
     let here = ThisHost
         .interfaces()
         .map_err(|e| failed("cannot list the interfaces of this machine", &e))?;
@@ -100,10 +97,18 @@ fn interfaces(run: &Run) -> Result<String, Failure> {
             extra => format!("{} (extra cost {extra})", on.interface.name),
         })
         .collect();
-    Ok(match used.as_slice() {
+    let on = match used.as_slice() {
+        _ if run.quic.interfaces.is_empty() => String::new(),
         [] => ", on no interface this machine has now".to_owned(),
         used => format!(", on the interfaces {}", used.join(", ")),
-    })
+    };
+    let refusal = match Unheld::on(run.quic.listen, used.len()) {
+        Some(unheld) => {
+            format!("; but on this machine, as it is now, run would refuse: {unheld}")
+        }
+        None => String::new(),
+    };
+    Ok(on + &refusal)
 }
 
 fn shown(socket: &SocketConfig) -> String {

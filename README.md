@@ -127,7 +127,10 @@ that can be reached is enough, since the rest is learnt from it. Leave out the i
 containers (`docker*`, `veth*`), and give a metered link an `extra_cost`, 0 to 1000, on top
 of what is measured: 10 up to 8 ms, 24 around 50 ms, 520 above a second. The first
 `[[interface]]` whose `name` matches counts, so one file may serve every machine, and
-`check-config` says which interfaces of this one the file leaves.
+`check-config` says which interfaces of this one the file leaves. A `listen` of one address
+needs an interface the node uses that holds it, and only `run`, on the machine itself, finds
+that out for certain: `check-config` still takes the file, for it may be for another machine,
+and says when `run` would refuse it here as things are now.
 
 Each interface gets a QUIC socket of its own, bound to it, so that what is sent over a link
 leaves by its interface whatever the routing table prefers. That holds for a `listen` of one

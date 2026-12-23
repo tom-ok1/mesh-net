@@ -96,9 +96,12 @@ other fails with UNIMPLEMENTED. run refuses a socket others than its user and
 its group may write to, and a group it cannot give a socket to: meshd may give
 a socket only to a group its user is a member of, unless it runs as root.
 `meshd check-config` reads what `meshd run` would, starts nothing, and says
-whether run would take it, but for one thing that only run finds out, before the
-node starts: whether meshd's user may give a socket to its group. When the file
-has an [[interface]], it also says which interfaces of this machine run would use.
+whether run would take it, but for two things that only run finds out, before the
+node starts: whether meshd's user may give a socket to its group, and whether an
+interface the node uses holds the listen address. The file may be for another
+machine, so check-config takes such an address, and says so when run would refuse
+it here as things are now. When the file has an [[interface]], it also says which
+interfaces of this machine run would use.
 `meshd keygen` writes a fresh seed in a file only its owner can read, and prints
 its public key, which `meshd issue --key` takes.
 `meshd status`, `links`, `routes`, `lsdb` and `peers` ask a running meshd what it

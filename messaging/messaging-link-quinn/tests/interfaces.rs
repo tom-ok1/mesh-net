@@ -179,6 +179,14 @@ fn an_attachment_has_only_addresses_the_node_listens_on() -> TestResult {
         ("10.0.0.4:0", &[row(4, 0, None, &["10.0.0.4"])]),
         ("[2001:db8::2]:0", &[row(2, 0, None, &["2001:db8::2"])]),
         ("[fe80::9%3]:0", &[row(3, 0, Some("fe80::9"), &[])]),
+        ("[::ffff:10.0.0.4]:0", &[row(4, 0, None, &["10.0.0.4"])]),
+        (
+            "[::ffff:0.0.0.0]:0",
+            &[
+                row(2, 0, None, &["10.0.0.2"]),
+                row(4, 0, None, &["10.0.0.4"]),
+            ],
+        ),
         ("10.0.0.5:0", &[]),
     ] {
         let attached = attach(&[], &interfaces, listen.parse()?);

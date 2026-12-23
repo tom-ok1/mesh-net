@@ -443,6 +443,42 @@ async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> Tes
     Ok(())
 }
 
+/// Which interfaces a machine has only the machine itself can tell, and the file may be
+/// for another one: `check-config` takes the file, and says that `run` would refuse here
+/// and why, in the words of `run`.
+#[tokio::test]
+async fn check_config_says_that_run_would_refuse_an_address_nothing_here_holds() -> TestResult {
+    let dir = Scratch::new("check-unheld")?;
+    dir.admit("a", 7).await?;
+    let nowhere = "203.0.113.9:0";
+    let unused = [FAST, &loopback("use = false")].concat();
+    for (what, listen, rest) in [
+        ("an address of another machine", nowhere, FAST),
+        (
+            "an interface the file leaves out",
+            "127.0.0.1:0",
+            unused.as_str(),
+        ),
+        ("both", nowhere, unused.as_str()),
+    ] {
+        let config = dir.config("a", "", rest)?;
+        let given = ["--config", &config, "--listen", listen];
+        let checked = meshd(&[&["check-config"][..], &given].concat()).await?;
+        assert!(checked.status.success(), "{what}: {checked:?}");
+        let said = text(&checked.stdout);
+        let (_, refusal) = said
+            .split_once("; but on this machine, as it is now, run would refuse: ")
+            .ok_or_else(|| format!("{what}: {said}"))?;
+        let run = meshd(&[&["run"][..], &given].concat()).await?;
+        assert!(!run.status.success(), "{what}: {run:?}");
+        assert!(
+            text(&run.stderr).contains(refusal.trim_end()),
+            "{what}: {said}{run:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The node listens on 127.0.0.1 and leaves discovery at its default.
 #[tokio::test]
 async fn a_node_that_can_find_no_one_starts_and_check_config_and_the_log_say_so_once() -> TestResult

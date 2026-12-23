@@ -21,7 +21,7 @@ pub use messaging_link::{
 pub use messaging_link_quinn::{
     Attached, Attachment, Closes, DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW,
     Discovery, Host, Interface, InterfaceAddress, InterfacePattern, InterfacePatternError,
-    InterfaceRule, Sockets, ThisHost, Unheard, addresses, attach,
+    InterfaceRule, Sockets, ThisHost, Unheard, Unheld, addresses, attach,
 };
 pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};

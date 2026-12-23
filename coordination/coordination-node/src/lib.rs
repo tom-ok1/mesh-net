@@ -23,7 +23,7 @@ pub use messaging_node::{
     HexError, Host, Interface, InterfacePattern, InterfacePatternError, InterfaceRule, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError,
     RuntimeConfig, Sockets, StartError as MessagingStartError, ThisHost, Topology, UndialableSeed,
-    Unheard, attach, public_key,
+    Unheard, Unheld, attach, public_key,
 };
 use model::Event as MessagingEvent;
 pub use model::{

@@ -193,12 +193,41 @@ fn is_routable(ip: IpAddr, on_loopback: bool) -> bool {
     !link_local && !ip.is_unspecified() && !ip.is_multicast() && (on_loopback || !ip.is_loopback())
 }
 
+pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
+        IpAddr::V6(_) => addr,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unheld(IpAddr);
+
+impl Unheld {
+    #[must_use]
+    pub fn on(listen: SocketAddr, attached: usize) -> Option<Self> {
+        let ip = canonical(listen).ip();
+        (attached == 0 && !ip.is_unspecified()).then_some(Self(ip))
+    }
+}
+
+impl fmt::Display for Unheld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "no interface this node uses holds the address {}",
+            self.0
+        )
+    }
+}
+
 #[must_use]
 pub fn attach(
     rules: &[InterfaceRule],
     interfaces: &[Interface],
     listen: SocketAddr,
 ) -> BTreeMap<AttachmentId, Attachment> {
+    let listen = canonical(listen);
     by_index(interfaces.iter().cloned())
         .into_iter()
         .filter_map(|(index, interface)| {

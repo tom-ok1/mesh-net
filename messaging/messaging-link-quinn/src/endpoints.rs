@@ -11,7 +11,8 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::closing::{self, Closes, Closing, QuicSocket};
 use crate::interfaces::{
-    self, Attachment, Interface, InterfaceAddress, InterfaceRule, attach, shared_bits,
+    self, Attachment, Interface, InterfaceAddress, InterfaceRule, Unheld, attach, canonical,
+    shared_bits,
 };
 use crate::problems::{About, Problem, said_as_one};
 use crate::{Links, SetupError};
@@ -113,13 +114,6 @@ fn scoped(addr: SocketAddr, index: u32) -> SocketAddr {
             SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, index))
         }
         _ => addr,
-    }
-}
-
-fn canonical(addr: SocketAddr) -> SocketAddr {
-    match addr.ip().to_canonical() {
-        IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
-        IpAddr::V6(_) => addr,
     }
 }
 
@@ -242,13 +236,11 @@ impl Endpoints {
         let (open, problems) = endpoints.follow().map_err(SetupError::new)?;
         match said_as_one(&problems) {
             Some(refused) if open.is_empty() => Err(SetupError::new(refused)),
-            None if open.is_empty() && !listen.ip().is_unspecified() => {
-                Err(SetupError::new(format_args!(
-                    "no interface this node uses holds the address {}",
-                    listen.ip()
-                )))
-            }
-            _ => Ok(endpoints),
+            None => match Unheld::on(listen, open.len()) {
+                Some(unheld) => Err(SetupError::new(unheld)),
+                None => Ok(endpoints),
+            },
+            Some(_) => Ok(endpoints),
         }
     }
 

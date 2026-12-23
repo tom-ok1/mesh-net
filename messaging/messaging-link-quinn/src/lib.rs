@@ -15,7 +15,7 @@ pub use discovery::{Attached, Discovery, MakeBeacon, Unheard};
 pub use endpoints::{Host, QuicAddr, ThisHost, addresses};
 pub use interfaces::{
     Attachment, Interface, InterfaceAddress, InterfacePattern, InterfacePatternError,
-    InterfaceRule, attach,
+    InterfaceRule, Unheld, attach,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
