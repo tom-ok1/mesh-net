@@ -14,7 +14,7 @@ use messaging_proto::{Config, Core, MAX_PENDING_REQUESTS, PeeringConfig};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Payload, Publish, PublishBody, Signature};
 use model::{ChannelId, Event, NodeId, Pattern, Topic};
-use model_testkit::capture::{Capture, Seen, SpanSeen};
+use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
 use model_testkit::running::Running;
 use tracing::Level;
 
@@ -1065,6 +1065,36 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
             Some(plan.nodes.ids[0].to_string().as_str())
         );
     }
+    Ok(())
+}
+
+/// An address that answered and stops answering is news again.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_fails_after_a_link_was_up_warns_again() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, MESH_PROTO)?;
+    let peer = plan.nodes.ids[1];
+    let mut running = Running::default();
+    running.start(Box::new(plan.plain(0, vec![1])?));
+    let linked = |s: &model::Status| s.adjacent.contains(&peer);
+    for _ in 0..2 {
+        running.start(Box::new(plan.plain(1, Vec::new())?));
+        assert!(running.advance_until(0, 20_000, linked).await?);
+        running.stop_last();
+        running.advance(10_000).await?;
+    }
+
+    let seen = capture.seen();
+    let warned: Vec<_> = seen
+        .events
+        .iter()
+        .filter(|e| ["dial failed", "link up", "link down"].contains(&e.message()))
+        .filter(|e| seen.node_of(e.span) == Some(plan.nodes.ids[0].to_string().as_str()))
+        .filter(|e| e.level != Level::DEBUG)
+        .map(EventSeen::message)
+        .collect();
+    let each_time = ["link up", "link down", "dial failed"];
+    assert_eq!(warned, [each_time, each_time].concat());
     Ok(())
 }
 
