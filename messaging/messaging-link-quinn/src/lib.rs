@@ -5,6 +5,7 @@ mod endpoints;
 mod interfaces;
 mod networks;
 mod pieces;
+mod problems;
 
 pub use attachments::{Attachments, Listening};
 pub use beacon::{DEFAULT_PORT, GROUP, LinkLocalBeacon, decode_addr, encode_addr};

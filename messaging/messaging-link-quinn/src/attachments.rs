@@ -15,27 +15,11 @@ use crate::beacon::{LinkLocalBeacon, decode_addr, encode_addr, needs_ipv6};
 use crate::endpoints::{Endpoints, Over, QuicAddr};
 use crate::interfaces::{Attachment, attach, attach_any};
 use crate::networks::{AnyBeacon, Attached, Coverage, Discovery};
+use crate::problems::{About, Duty, Problem, Problems, Reported, said_as_one};
 use crate::{SetupError, TARGET};
 
 const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
 const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Duty {
-    Look,
-    Announce,
-    Hear,
-}
-
-impl fmt::Display for Duty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Look => "look again",
-            Self::Announce => "announce this node",
-            Self::Hear => "hear of peers",
-        })
-    }
-}
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
 type Working = Abortable<SelectAll<BoxStream<'static, Done>>>;
@@ -54,7 +38,7 @@ struct State {
     up: BTreeMap<AttachmentId, Up>,
     events: VecDeque<BeaconEvent>,
     started: Vec<Working>,
-    reported: Vec<String>,
+    reported: Reported,
 }
 
 struct Up {
@@ -73,12 +57,6 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.working.abort();
     }
-}
-
-#[derive(Default)]
-struct Problems {
-    fatal_at_start: Vec<String>,
-    passing: Vec<String>,
 }
 
 impl fmt::Debug for Attachments {
@@ -142,10 +120,9 @@ impl Attachments {
             wake: Notify::new(),
         };
         let problems = attachments.follow().map_err(SetupError::new)?;
-        if problems.fatal_at_start.is_empty() {
-            Ok(attachments)
-        } else {
-            Err(SetupError::new(problems.fatal_at_start.join("; ")))
+        match said_as_one(&problems.fatal_at_start) {
+            None => Ok(attachments),
+            Some(fatal) => Err(SetupError::new(fatal)),
         }
     }
 
@@ -166,9 +143,11 @@ impl Attachments {
             },
             Coverage::Networks(networks) => {
                 let matched = attach(networks, &self.endpoints.interfaces()?);
-                problems
-                    .fatal_at_start
-                    .extend(matched.conflicts.iter().map(ToString::to_string));
+                let conflicts = matched.conflicts.iter().map(|conflict| {
+                    let about = About::Conflict(conflict.interface.clone(), conflict.networks);
+                    Problem::new(about, conflict)
+                });
+                problems.fatal_at_start.extend(conflicts);
                 matched.attachments
             }
         };
@@ -349,18 +328,18 @@ impl State {
         }
     }
 
-    fn look_again(&self, problems: &mut Vec<String>) {
+    fn look_again(&self, problems: &mut Vec<Problem>) {
         for up in self.up.values() {
             let Some(running) = &up.beacon else {
                 continue;
             };
             let place = place(&up.attached);
-            problems.extend(
-                running
-                    .failing
-                    .iter()
-                    .map(|(duty, error)| format!("discovery {place} cannot {duty}: {error}")),
-            );
+            problems.extend(running.failing.iter().map(|(duty, error)| {
+                Problem::new(
+                    About::Beacon(up.attached.network, up.attached.attachment, *duty),
+                    format_args!("discovery {place} cannot {duty}: {error}"),
+                )
+            }));
             running.rescans.send_replace(());
         }
     }
@@ -377,8 +356,11 @@ fn place(on: &Attached) -> String {
     }
 }
 
-fn not_discovered(on: &Attached, error: &dyn fmt::Display) -> String {
-    format!("no discovery {}: {error}", place(on))
+fn not_discovered(on: &Attached, error: &dyn fmt::Display) -> Problem {
+    Problem::new(
+        About::Discovery(on.network, on.attachment),
+        format_args!("no discovery {}: {error}", place(on)),
+    )
 }
 
 fn look(
@@ -495,21 +477,17 @@ impl Beacon for Attachments {
                 fatal_at_start.extend(passing);
                 fatal_at_start
             }
-            Err(error) => vec![format!("cannot list the interfaces: {error}")],
+            Err(error) => vec![Problem::new(
+                About::Interfaces,
+                format_args!("cannot list the interfaces: {error}"),
+            )],
         };
         let mut state = self.state();
         state.look_again(&mut problems);
-        if state.reported == problems {
-            return Ok(());
-        }
-        state.reported.clone_from(&problems);
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(LinkError::with_source(
-                LinkErrorKind::Transport,
-                problems.join("; "),
-            ))
+        let news = state.reported.news(problems);
+        match said_as_one(&news) {
+            None => Ok(()),
+            Some(news) => Err(LinkError::with_source(LinkErrorKind::Transport, news)),
         }
     }
 

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -41,6 +41,8 @@ type Held = BTreeMap<String, (u32, Vec<InterfaceAddress>)>;
 struct FakeHost {
     interfaces: Arc<Mutex<Held>>,
     refused: Arc<Mutex<Option<(String, io::ErrorKind)>>>,
+    /// The system does not say which interfaces there are.
+    unlisted: Arc<AtomicBool>,
 }
 
 impl FakeHost {
@@ -79,6 +81,9 @@ impl FakeHost {
 
 impl Host for FakeHost {
     fn interfaces(&self) -> io::Result<Vec<Interface>> {
+        if self.unlisted.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
         let interfaces = self
             .interfaces
             .lock()
@@ -795,8 +800,9 @@ enum Asked {
 /// What a beacon that does one thing wrong was asked, and what lets it go on.
 struct Fault {
     of: Asked,
-    /// It answers with an error at once, or else not before it is let go.
-    fails: bool,
+    /// It answers with an error at once, never the same one, or else not before it is let
+    /// go.
+    fails: AtomicBool,
     asked: Mutex<Vec<(Asked, Vec<u8>)>>,
     let_go: Notify,
 }
@@ -805,22 +811,24 @@ impl Fault {
     fn new(of: Asked, fails: bool) -> Arc<Self> {
         Arc::new(Self {
             of,
-            fails,
+            fails: AtomicBool::new(fails),
             asked: Mutex::default(),
             let_go: Notify::new(),
         })
     }
 
     async fn ask(&self, what: Asked, datagram: Vec<u8>) -> Result<(), LinkError> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((what, datagram));
+        let turn = {
+            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.push((what, datagram));
+            asked.len()
+        };
         if what != self.of {
             return Ok(());
         }
-        if self.fails {
-            return Err(LinkError::with_source(LinkErrorKind::Transport, "no modem"));
+        if self.fails.load(Ordering::Relaxed) {
+            let error = format!("no modem, try {turn}");
+            return Err(LinkError::with_source(LinkErrorKind::Transport, error));
         }
         self.let_go.notified().await;
         Ok(())
@@ -860,6 +868,11 @@ impl Beacon for Faulty {
     }
 }
 
+fn faulty(fault: &Arc<Fault>) -> Discovery {
+    let fault = Arc::clone(fault);
+    Discovery::custom(move |_: &Attached| Ok::<_, &str>(Faulty(Arc::clone(&fault))))
+}
+
 /// A node on both networks: `fault` is what discovers `wan`, and `told` hears what is
 /// announced on `radio`.
 async fn beside(
@@ -867,9 +880,7 @@ async fn beside(
     told: &Arc<Told>,
     host: &FakeHost,
 ) -> TestResult<(QuinnTransport, Attachments)> {
-    let fault = Arc::clone(fault);
-    let faulty = Discovery::custom(move |_: &Attached| Ok::<_, &str>(Faulty(Arc::clone(&fault))));
-    let (transport, attachments) = attached(1, host, networks(listing(told), faulty)?)?;
+    let (transport, attachments) = attached(1, host, networks(listing(told), faulty(fault))?)?;
     for _ in 0..2 {
         let _up = up(&attachments).await?;
     }
@@ -977,6 +988,83 @@ async fn a_beacon_that_always_fails_is_reported_once_and_asked_at_the_pace_of_th
             "{of:?}"
         );
     }
+    Ok(())
+}
+
+type Change<'a> = &'a dyn Fn();
+
+/// The error of each of them reads differently each time. What one network says does not
+/// repeat what another said, and what works again and then fails is news.
+#[tokio::test]
+async fn a_problem_is_said_by_network_and_again_only_after_it_was_gone() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let (on_radio, on_wan) = (
+        Fault::new(Asked::Send, false),
+        Fault::new(Asked::Send, true),
+    );
+    let coverage = networks(faulty(&on_radio), faulty(&on_wan))?;
+    let (_transport, attachments) = attached(1, &host, coverage)?;
+    for _ in 0..2 {
+        let _up = up(&attachments).await?;
+    }
+    let works = |fault: &Fault| {
+        fault.fails.store(false, Ordering::Relaxed);
+        fault.let_go.notify_one();
+    };
+    let fails = |fault: &Fault| {
+        fault.fails.store(true, Ordering::Relaxed);
+        fault.let_go.notify_one();
+    };
+    let turns: [(&str, Change<'_>, &[&str]); 7] = [
+        ("wan fails", &|| works(&on_radio), &["wwan0"]),
+        ("the same", &|| works(&on_radio), &[]),
+        ("radio fails too", &|| fails(&on_radio), &["wlan0"]),
+        ("the same", &|| (), &[]),
+        ("wan works", &|| works(&on_wan), &[]),
+        ("wan fails again", &|| fails(&on_wan), &["wwan0"]),
+        ("the same", &|| (), &[]),
+    ];
+    for (turn, (what, change, expected)) in turns.into_iter().enumerate() {
+        change();
+        for on in [WLAN, WWAN] {
+            attachments.send(on, vec![u8::try_from(turn)?]).await?;
+        }
+        quiet(&attachments).await?;
+        let said = attachments.rescan().await.err();
+        let said = said.map(|said| said.to_string()).unwrap_or_default();
+        for interface in ["wlan0", "wwan0"] {
+            assert_eq!(
+                said.contains(interface),
+                expected.contains(&interface),
+                "{turn}, {what}: {said:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// While the interfaces cannot be listed nothing is known of the rest, so what was said
+/// before is no news afterwards.
+#[tokio::test]
+async fn a_problem_is_not_said_again_because_the_interfaces_could_not_be_listed() -> TestResult {
+    let host = FakeHost::on_both()?;
+    let node = on_both(1, &host).await?;
+    host.refuse(Some(("wlan0", io::ErrorKind::AddrInUse)));
+    host.hold("wlan0", WLAN, "::1", 128)?;
+    let said = node.attachments.rescan().await.err().ok_or("no error")?;
+    assert!(said.to_string().contains("wlan0"), "{said}");
+    host.unlisted.store(true, Ordering::Relaxed);
+    let said = node.attachments.rescan().await.err().ok_or("no error")?;
+    assert!(
+        said.to_string().contains("cannot list the interfaces")
+            && !said.to_string().contains("wlan0"),
+        "{said}"
+    );
+    node.attachments.rescan().await?;
+    host.unlisted.store(false, Ordering::Relaxed);
+    node.attachments.rescan().await?;
+    host.unlisted.store(true, Ordering::Relaxed);
+    assert!(node.attachments.rescan().await.is_err());
     Ok(())
 }
 
