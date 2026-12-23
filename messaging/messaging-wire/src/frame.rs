@@ -1,14 +1,14 @@
+use crate::attachments::AttachmentTable;
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::member::MeshId;
-use crate::network::NetworkTable;
 use crate::reader::Reader;
 use crate::types::{
-    ChannelId, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind, Payload, RequestId,
-    Signature, Subscriptions, Topic,
+    AttachmentId, ChannelId, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind,
+    Payload, RequestId, Signature, Subscriptions, Topic,
 };
 use std::num::NonZeroU64;
 
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 
 pub const MAX_FRAME_LEN: usize = 65_535;
 
@@ -19,9 +19,11 @@ pub(crate) const MAX_DATA_HEADER_LEN: usize =
 pub(crate) const PUBLISH_HEADER_LEN: usize =
     FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 1 + MAX_TOPIC_LEN + Signature::LEN;
 
+const MAX_HELLO_LEN: usize = FRAME_HEADER_LEN + 1 + 2 + 4 + 12 + Offer::LEN;
 const HELLO_HEARD: u8 = 1;
 const HELLO_RELEASES: u8 = 2;
-const HELLO_NAMES_RUN: u8 = 4;
+const HELLO_NAMES_ORIGIN: u8 = 4;
+const HELLO_ECHOES: u8 = 8;
 const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
@@ -57,8 +59,22 @@ pub struct LsaRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     pub heard: bool,
-    pub run: Option<u64>,
+    pub sent: u16,
+    pub echo: Option<Echo>,
+    pub origin: Option<Origin>,
     pub release: Option<Offer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Echo {
+    pub sent: u16,
+    pub held_ms: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    pub run: u64,
+    pub attachment: AttachmentId,
 }
 
 impl Hello {
@@ -67,26 +83,54 @@ impl Hello {
         let flags = [
             (self.heard, HELLO_HEARD),
             (release.is_some(), HELLO_RELEASES),
-            (self.run.is_some(), HELLO_NAMES_RUN),
+            (self.origin.is_some(), HELLO_NAMES_ORIGIN),
+            (self.echo.is_some(), HELLO_ECHOES),
         ];
         let set = flags.into_iter().filter(|(is_set, _)| *is_set);
         out.push(set.fold(0, |all, (_, flag)| all | flag));
-        out.extend(self.run.into_iter().flat_map(u64::to_be_bytes));
+        out.extend_from_slice(&self.sent.to_be_bytes());
+        if let Some(Echo { sent, held_ms }) = self.echo {
+            out.extend_from_slice(&sent.to_be_bytes());
+            out.extend_from_slice(&held_ms.to_be_bytes());
+        }
+        if let Some(Origin { run, attachment }) = self.origin {
+            out.extend_from_slice(&run.to_be_bytes());
+            out.extend_from_slice(&attachment.as_raw().to_be_bytes());
+        }
         out.extend(release.into_iter().flat_map(|offer| offer.0.to_be_bytes()));
     }
 
     fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let flags = r.u8()?;
         let has = |flag| flags & flag != 0;
-        let is_known = flags & !(HELLO_HEARD | HELLO_RELEASES | HELLO_NAMES_RUN) == 0;
+        let is_known =
+            flags & !(HELLO_HEARD | HELLO_RELEASES | HELLO_NAMES_ORIGIN | HELLO_ECHOES) == 0;
         if !is_known || (has(HELLO_RELEASES) && !has(HELLO_HEARD)) {
             return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flags)));
         }
-        let run = has(HELLO_NAMES_RUN).then(|| r.u64()).transpose()?;
+        let sent = r.u16()?;
+        let echo = if has(HELLO_ECHOES) {
+            Some(Echo {
+                sent: r.u16()?,
+                held_ms: r.u16()?,
+            })
+        } else {
+            None
+        };
+        let origin = if has(HELLO_NAMES_ORIGIN) {
+            Some(Origin {
+                run: r.u64()?,
+                attachment: AttachmentId::from_raw(r.u32()?),
+            })
+        } else {
+            None
+        };
         let release = has(HELLO_RELEASES).then(|| r.u32()).transpose()?;
         Ok(Self {
             heard: has(HELLO_HEARD),
-            run,
+            sent,
+            echo,
+            origin,
             release: release.map(Offer),
         })
     }
@@ -120,7 +164,7 @@ pub struct LsaBody {
     pub origin: NodeId,
     pub seq: u64,
     pub run: u64,
-    pub networks: NetworkTable,
+    pub attachments: AttachmentTable,
     pub subscriptions: Subscriptions,
 }
 
@@ -141,14 +185,14 @@ impl LsaBody {
             .iter()
             .map(|p| 2 + p.as_bytes().len())
             .sum();
-        NodeId::LEN + 8 + 8 + self.networks.encoded_len() + 1 + patterns
+        NodeId::LEN + 8 + 8 + self.attachments.encoded_len() + 1 + patterns
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.origin.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.run.to_be_bytes());
-        self.networks.encode_into(out);
+        self.attachments.encode_into(out);
         out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
             out.push(kind_code(pattern.kind()));
@@ -161,13 +205,13 @@ impl LsaBody {
         let origin = NodeId::from_be_bytes(r.array()?);
         let seq = r.u64()?;
         let run = r.u64()?;
-        let networks = NetworkTable::decode_from(r)?;
+        let attachments = AttachmentTable::decode_from(r)?;
         let subscriptions = decode_subscriptions(r)?;
         Ok(Self {
             origin,
             seq,
             run,
-            networks,
+            attachments,
             subscriptions,
         })
     }
@@ -395,7 +439,7 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + 8 + Offer::LEN);
+                let mut out = header(KIND_HELLO, MAX_HELLO_LEN);
                 hello.encode_into(&mut out);
                 out
             }

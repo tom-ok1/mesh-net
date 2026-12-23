@@ -1,19 +1,19 @@
 use std::fmt;
 
+mod cost;
 mod error;
 mod message;
 mod messaging;
-mod network;
 mod topic;
 
+pub use cost::{Cost, ExtraCost};
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};
 pub use messaging::{
     AttachmentId, CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin,
     LinkSample, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
-    RuntimeError, StatedNetwork, Status,
+    RuntimeError, StatedAttachment, StatedLink, Status,
 };
-pub use network::{Cost, MAX_NETWORK_NAME_LEN, NetworkName, NetworkNameError};
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
 pub const MAX_PAYLOAD_LEN: usize = 65_393;

@@ -3,7 +3,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use model::{AttachmentId, LinkSample, NetworkName, NodeId};
+pub use model::{AttachmentId, ExtraCost, LinkSample, NodeId};
 
 pub const MAX_MESSAGE_LEN: usize = 65_535;
 
@@ -150,8 +150,7 @@ pub trait LinkReceiver: Send + 'static {
 
 pub struct Link<S, R> {
     pub peer: PeerKey,
-    pub attachment: Option<AttachmentId>,
-    pub network: NetworkName,
+    pub attachment: AttachmentId,
     pub sender: S,
     pub receiver: R,
 }
@@ -168,6 +167,10 @@ pub trait Transport: Send + Sync + 'static {
     type Addr: Clone + fmt::Debug + Send + Sync + 'static;
     type Sender: LinkSender;
     type Receiver: LinkReceiver;
+
+    fn over(&self, _attachment: AttachmentId, addr: &Self::Addr) -> Self::Addr {
+        addr.clone()
+    }
 
     fn accept(
         &self,
@@ -214,9 +217,9 @@ pub enum BeaconEvent {
     },
     AttachmentUp {
         attachment: AttachmentId,
-        network: NetworkName,
         addrs: Vec<Vec<u8>>,
         routable: Vec<Vec<u8>>,
+        extra_cost: ExtraCost,
     },
     AttachmentDown {
         attachment: AttachmentId,
@@ -279,10 +282,10 @@ impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
             return std::future::pending().await;
         }
         Ok(BeaconEvent::AttachmentUp {
-            attachment: AttachmentId::from_raw(0),
-            network: NetworkName::DEFAULT,
+            attachment: AttachmentId::ONLY,
             addrs: Vec::new(),
             routable: Vec::new(),
+            extra_cost: ExtraCost::default(),
         })
     }
 }

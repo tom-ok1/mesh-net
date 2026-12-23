@@ -16,12 +16,11 @@ pub enum DecodeErrorKind {
     InvalidClass(u8),
     InvalidChannelFlag(u8),
     ZeroChannelNumber,
-    TooManyNetworks,
-    NetworksNotCanonical,
-    InvalidNetworkName,
+    TooManyAttachments,
+    AttachmentsNotCanonical,
     InvalidCost(u16),
-    TooManyNeighbors,
-    NeighborsNotCanonical,
+    TooManyLinks,
+    LinksNotCanonical,
     TooManyPatterns,
     PatternsNotCanonical,
     InvalidPatternKind(u8),
@@ -57,19 +56,22 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::InvalidClass(c) => write!(f, "invalid Data class {c}"),
             DecodeErrorKind::InvalidChannelFlag(b) => write!(f, "invalid Data channel flag {b}"),
             DecodeErrorKind::ZeroChannelNumber => f.write_str("Data channel number 0"),
-            DecodeErrorKind::TooManyNetworks => {
-                write!(f, "LSA lists more than {} networks", crate::MAX_NETWORKS)
+            DecodeErrorKind::TooManyAttachments => {
+                write!(
+                    f,
+                    "LSA lists more than {} attachments",
+                    crate::MAX_ATTACHMENTS
+                )
             }
-            DecodeErrorKind::NetworksNotCanonical => {
-                f.write_str("LSA networks are not strictly ascending by name")
+            DecodeErrorKind::AttachmentsNotCanonical => {
+                f.write_str("LSA attachments are not strictly ascending")
             }
-            DecodeErrorKind::InvalidNetworkName => f.write_str("invalid network name"),
-            DecodeErrorKind::InvalidCost(cost) => write!(f, "invalid network cost {cost}"),
-            DecodeErrorKind::TooManyNeighbors => {
-                write!(f, "LSA lists more than {} neighbors", crate::MAX_NEIGHBORS)
+            DecodeErrorKind::InvalidCost(cost) => write!(f, "invalid link cost {cost}"),
+            DecodeErrorKind::TooManyLinks => {
+                write!(f, "LSA lists more than {} links", crate::MAX_NEIGHBORS)
             }
-            DecodeErrorKind::NeighborsNotCanonical => {
-                f.write_str("LSA neighbors are not strictly ascending")
+            DecodeErrorKind::LinksNotCanonical => {
+                f.write_str("LSA links are not strictly ascending")
             }
             DecodeErrorKind::TooManyPatterns => write!(
                 f,
@@ -94,7 +96,7 @@ impl fmt::Display for DecodeError {
                 crate::MAX_ADDR_LEN
             ),
             DecodeErrorKind::AddrsNotCanonical => {
-                f.write_str("LSA addresses of a network are not strictly ascending")
+                f.write_str("LSA addresses of an attachment are not strictly ascending")
             }
         }
     }
