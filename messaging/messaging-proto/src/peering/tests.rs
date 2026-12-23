@@ -1191,5 +1191,15 @@ fn a_statement_holds_16_attachments_and_those_with_links_first() -> TestResult {
     node.state_changes(now);
     let with_links: Vec<u32> = (0..15).chain([19]).collect();
     assert_eq!(rows(&node), with_links);
+
+    for raw in (0..20).filter(|raw| ![3, 19].contains(raw)) {
+        let (link, on) = (LinkId::from_raw(raw.into()), AttachmentId::from_raw(raw));
+        take(&mut node, &mut peering, link, 2, on, ACCEPTED)?;
+    }
+    let now = Time::from_millis(10_000);
+    hears(&mut node, now, false);
+    node.state_changes(now);
+    let first_16: Vec<u32> = (0..16).collect();
+    assert_eq!(rows(&node), first_16, "all 20 have a link");
     Ok(())
 }

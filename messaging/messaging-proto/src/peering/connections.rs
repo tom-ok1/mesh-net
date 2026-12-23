@@ -87,7 +87,7 @@ impl Connections {
     }
 
     fn place_seeds(&mut self, now: Time, known: &Known) {
-        let on = known.dials_seeds();
+        let on = known.attached();
         let fresh = self.fresh(now);
         self.seeds
             .retain(|(_, attachment), _| on.contains(attachment));

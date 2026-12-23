@@ -413,15 +413,17 @@ fn seeded(dials: &[Dial]) -> Vec<(StaticId, u32)> {
     seeds.collect()
 }
 
+/// An attachment that states no address, as one of loopback or without discovery, dials
+/// seeds too.
 #[test]
-fn a_seed_is_dialed_from_each_attachment_with_a_routable_address() -> TestResult {
+fn a_seed_is_dialed_from_each_attachment() -> TestResult {
     let mut node = core(1, 1, Time::ZERO)?;
     let seed = node.add_static(Time::ZERO);
     assert_eq!(dials(&mut node), [], "without an attachment");
     up(&mut node, Time::ZERO, 1, &["a"])?;
     up(&mut node, Time::ZERO, 2, &[])?;
     up(&mut node, Time::ZERO, 3, &["c"])?;
-    assert_eq!(seeded(&dials(&mut node)), [(seed, 1), (seed, 3)]);
+    assert_eq!(seeded(&dials(&mut node)), [(seed, 1), (seed, 2), (seed, 3)]);
 
     let target = DialTarget::Static {
         id: seed,
@@ -439,21 +441,17 @@ fn a_seed_is_dialed_from_each_attachment_with_a_routable_address() -> TestResult
         states(&node),
         [
             (1, Some(id(2)), CandidateState::Linked),
+            (2, None, CandidateState::Dialing),
             (3, None, CandidateState::Dialing)
         ]
     );
     node.attachment_down(Time::ZERO, on(1));
-    assert_eq!(states(&node), [(3, None, CandidateState::Dialing)]);
-    Ok(())
-}
-
-/// A transport without discovery has one attachment and names no address of it, and a node
-/// that listens on loopback has one nobody else can reach.
-#[test]
-fn a_seed_is_dialed_from_every_attachment_of_a_node_without_a_routable_address() -> TestResult {
-    let mut node = core(1, 1, Time::ZERO)?;
-    let seed = node.add_static(Time::ZERO);
-    up(&mut node, Time::ZERO, 0, &[])?;
-    assert_eq!(seeded(&dials(&mut node)), [(seed, 0)]);
+    assert_eq!(
+        states(&node),
+        [
+            (2, None, CandidateState::Dialing),
+            (3, None, CandidateState::Dialing)
+        ]
+    );
     Ok(())
 }

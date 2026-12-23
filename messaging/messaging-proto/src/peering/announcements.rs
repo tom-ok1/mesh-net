@@ -260,13 +260,8 @@ impl Known {
         routed.map(|(attachment, _)| *attachment)
     }
 
-    pub(super) fn dials_seeds(&self) -> BTreeSet<AttachmentId> {
-        let routed: BTreeSet<AttachmentId> = self.routed().collect();
-        if routed.is_empty() {
-            self.attachments.keys().copied().collect()
-        } else {
-            routed
-        }
+    pub(super) fn attached(&self) -> BTreeSet<AttachmentId> {
+        self.attachments.keys().copied().collect()
     }
 
     fn is_own(&self, addr: &Vec<u8>) -> bool {
