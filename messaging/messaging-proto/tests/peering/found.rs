@@ -2,6 +2,8 @@
 //! and what the word of a beacon cannot do, replace a signed address or dial without a
 //! backoff.
 
+use std::collections::BTreeSet;
+
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
     dials, drain, id, key, link, peering_side, peering_side_with, run, two_seeds_low_first,
@@ -14,6 +16,9 @@ use messaging_wire::{AddrList, Frame, Hello, NeighborList, NodeId, Subscriptions
 
 /// How long the higher id leaves the first dial to the lower.
 const PATIENCE_MS: u64 = CONFIG.select_hold_ms + CONFIG.announce_interval_ms;
+
+/// How long a dial of a peer that is gone takes to fail.
+const DEAD_DIAL_MS: u64 = 18_000;
 
 fn at(ms: u64) -> Time {
     Time::from_millis(ms)
@@ -1411,5 +1416,70 @@ fn a_mesh_known_from_beacons_alone_does_not_dial_back_the_links_it_released() ->
     let (closed, dialed) = listing(&mut d, &online)?;
     assert!(closed.len() >= 4, "released only {closed:?}");
     assert_eq!(dialed, []);
+    Ok(())
+}
+
+/// Runs node 1, of the default config, among `dead` peers that are known all along, by
+/// their announcement if `signed` and by a beacon if not, at `addresses` addresses that
+/// each take [`DEAD_DIAL_MS`] to fail. A live peer of a higher id announces itself from
+/// `from` on; returns how long after that it is first dialed.
+fn first_dial_past_the_dead(
+    dead: u8,
+    addresses: u8,
+    signed: bool,
+    from: u64,
+) -> TestResult<Option<u64>> {
+    let live = dead + 2;
+    let trust: Vec<u8> = (1..=live).collect();
+    let mut d = peering_side_with(1, &trust, PeeringConfig::default())?;
+    let gone = AddrList::new((0..addresses).map(|n| vec![n]))?;
+    let mut fails = BTreeSet::new();
+    for ms in (0..from + 540_000).step_by(100) {
+        if ms % 5_000 == 0 {
+            for peer in 2..live {
+                if signed {
+                    let announce = key(peer)?.sign_announce(ms + 1, gone.clone());
+                    d.receive(at(ms), ATTACHMENT, &announce.as_announce().encode());
+                } else {
+                    d.found(at(ms), ATTACHMENT, id(peer), gone.clone());
+                }
+            }
+            if ms >= from {
+                d.receive(at(ms), ATTACHMENT, &announcement(live, ms + 1, "live")?);
+            }
+        }
+        while let Some(&(due, peer)) = fails.first().filter(|(due, _)| *due <= ms) {
+            fails.remove(&(due, peer));
+            d.dial_failed(at(ms), DialTarget::Peer(peer));
+        }
+        d.handle_timeout(at(ms));
+        for (peer, _) in dials(&drain(&mut d)) {
+            if peer == id(live) {
+                return Ok(Some(ms - from));
+            }
+            fails.insert((ms + DEAD_DIAL_MS, peer));
+        }
+    }
+    Ok(None)
+}
+
+/// Twenty dead peers take the ten slots in two turns at most before a live one of a
+/// higher id has its own, however they became known.
+#[test]
+fn dead_peers_of_lower_ids_do_not_keep_a_live_one_from_its_turn() -> TestResult {
+    let config = PeeringConfig::default();
+    assert_eq!(config.max_neighbors, 10);
+    for signed in [false, true] {
+        for addresses in [1, 2] {
+            let case = format!("signed: {signed}, addresses: {addresses}");
+            let waited = first_dial_past_the_dead(20, addresses, signed, 60_000)?
+                .ok_or_else(|| format!("never dialed, {case}"))?;
+            let turns = 2 * u64::from(addresses) * DEAD_DIAL_MS;
+            assert!(
+                waited <= config.select_hold_ms + turns,
+                "{waited} ms, {case}"
+            );
+        }
+    }
     Ok(())
 }
