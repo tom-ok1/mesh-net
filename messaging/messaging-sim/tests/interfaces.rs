@@ -541,7 +541,8 @@ fn costs_on(sim: &Sim, medium: usize) -> BTreeSet<u16> {
     links.flatten().map(|link| link.cost.as_raw()).collect()
 }
 
-/// P5. Jitter inside a step moves no route in five minutes, nor does a burst of 20 s: of
+/// P5. Jitter inside a step moves no route in five minutes, jitter whose smallest round trip
+/// falls on either side of an edge (32 ms) changes no cost either, nor does a burst of 20 s: of
 /// their own messages, more than the network that carries takes, or of others that make each
 /// crossing take 200 ms longer. A lasting change of the latency moves each route to the
 /// faster network and back, and the cost follows the round trip.
@@ -556,6 +557,14 @@ fn p5_the_cost_follows_the_round_trip_and_neither_jitter_nor_a_burst_moves_a_rou
         let rest = |_: &mut Sim| Ok(());
         let jitter = watched(&mut sim, &mut routes, 300_000, rest)?;
         assert_eq!(jitter, 0, "seed {seed}: jitter");
+        sim.set_path(first, Path::new(16, 8, 0)?);
+        let across_a_step = watched(&mut sim, &mut routes, 300_000, |sim| {
+            assert_eq!(costs_on(sim, first), BTreeSet::from([16]), "seed {seed}");
+            Ok(())
+        })?;
+        assert_eq!(across_a_step, 0, "seed {seed}: jitter across a step");
+        sim.set_path(first, Path::new(9, 3, 0)?);
+        sim.run_for(SETTLE_MS)?;
 
         let rate = NonZeroU64::new(20_000).ok_or("rate")?;
         for node in 0..6 {
@@ -778,6 +787,8 @@ fn p9_a_stated_address_that_is_another_nodes_here_makes_no_link_to_that_one() ->
         };
         let linked = [media(0, 1), media(1, 2), media(0, 2)];
         assert_eq!(linked, [vec![lan], vec![here], vec![]], "seed {seed}");
+        let made = sim.links_created();
+        assert!(made <= 4, "seed {seed}: {made} links made, two needed");
         let candidates = sim.node(1).ok_or("no node")?.peering(sim.now());
         reached += candidates
             .iter()
