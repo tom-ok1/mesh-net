@@ -22,6 +22,7 @@ pub(crate) struct Link {
     pub(crate) network: NetworkName,
     cost: Cost,
     hello: Option<Hello>,
+    was_heard: bool,
     release: Release,
     listing: Listing,
     gives_way: bool,
@@ -65,6 +66,7 @@ impl Link {
             network,
             cost: Cost::DEFAULT,
             hello: None,
+            was_heard: false,
             release: Release::new(me, peer),
             listing: Listing::NotYet,
             gives_way: false,
@@ -80,9 +82,8 @@ impl Link {
         }
     }
 
-    pub(crate) fn is_heard(&self) -> bool {
-        let hello = self.hello.as_ref();
-        hello.is_some_and(|hello| hello.state != HelloState::Unheard)
+    pub(crate) fn was_heard(&self) -> bool {
+        self.was_heard
     }
 
     pub(crate) fn gives_way(&self) -> bool {
@@ -412,6 +413,7 @@ impl Links {
                 return;
             };
             hello.window.observe();
+            link.was_heard = true;
             if hello.state == HelloState::Unheard {
                 hello.owed = true;
             }

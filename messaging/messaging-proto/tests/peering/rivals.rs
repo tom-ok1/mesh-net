@@ -2,10 +2,10 @@
 //! it carried already it goes on until the other does, and closes empty.
 
 use crate::{
-    ATTACHMENT, PeeringOutput, PeeringSide, TestResult, drain, id, link, on, peering_side, run,
-    two_seeds_low_first,
+    ATTACHMENT, CONFIG, PeeringOutput, PeeringSide, TestResult, drain, id, key, link, on,
+    peering_side, run, trusted, two_seeds_low_first,
 };
-use messaging_proto::{Dial, DialTarget, LinkKind, NetworkName, Time};
+use messaging_proto::{Config, Dial, DialTarget, LinkKind, NetworkName, Time};
 use messaging_testkit::on_default;
 use messaging_wire::{Frame, Hello, Offer, Round};
 
@@ -183,6 +183,31 @@ fn a_seed_that_brought_a_third_link_is_not_dialed_while_the_pair_is_linked() -> 
         dials.contains(&PeeringOutput::Dial(Dial::Static(seed))),
         "{dials:?}"
     );
+    Ok(())
+}
+
+/// With fast contacts a link is silent after four short periods, long before it is dead,
+/// and what the peer sent on it may still arrive.
+#[test]
+fn a_link_that_went_silent_is_not_closed_when_another_comes() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let protocol = Config {
+        fast_contacts: true,
+        ..Config::default()
+    };
+    let mut d = PeeringSide::with(protocol, key(low)?, trusted(&[1, 2])?, CONFIG, 1, 1, at(0))?;
+    let there = Some(ATTACHMENT);
+    assert!(d.link_up(at(0), link(OLD), id(high), there, LinkKind::Accepted));
+    d.link_adjacent(at(0), link(OLD));
+    for ms in (0..=1_000).step_by(50) {
+        d.handle_timeout(at(ms));
+    }
+    let heard = |d: &PeeringSide| d.core.links(at(1_000)).first().map(|link| link.heard);
+    assert_eq!(heard(&d), Some(false), "not silent");
+    drain(&mut d);
+    let dialed = LinkKind::Dialed(DialTarget::Peer(on(id(high))));
+    assert!(d.link_up(at(1_000), link(NEW), id(high), there, dialed));
+    assert_eq!(drain(&mut d), [], "a link that carried was closed");
     Ok(())
 }
 

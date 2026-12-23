@@ -290,7 +290,7 @@ impl Connections {
             Some((old, link)) if is_third || link.dialed_by(self.me) < dialed_by => {
                 (old, Some(close(id)))
             }
-            Some((old, link)) if link.is_heard() => {
+            Some((old, link)) if link.was_heard() => {
                 (id, Some(PeeringOutput::GiveWay { link: old }))
             }
             Some((old, _)) => (id, Some(close(old))),

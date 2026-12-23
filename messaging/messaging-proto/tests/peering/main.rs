@@ -74,11 +74,24 @@ impl PeeringSide {
         rng_seed: u64,
         now: Time,
     ) -> Result<Self, CoreConfigError> {
+        Self::with(QUIET_NODE, key, members, peering, start_seq, rng_seed, now)
+    }
+
+    /// Like [`new`](Self::new), with a node side of `protocol`.
+    fn with(
+        protocol: Config,
+        key: NodeKey,
+        members: Membership,
+        peering: PeeringConfig,
+        start_seq: u64,
+        rng_seed: u64,
+        now: Time,
+    ) -> Result<Self, CoreConfigError> {
         let core = Core::new(
             CoreConfig {
                 key,
                 members,
-                protocol: QUIET_NODE,
+                protocol,
                 peering,
                 networks: BTreeMap::new(),
                 started_ms: start_seq,
