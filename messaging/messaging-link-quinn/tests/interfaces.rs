@@ -359,3 +359,54 @@ fn a_list_of_networks_that_cannot_be_told_apart_is_refused_with_the_reason() -> 
     assert!(said.contains("[::]:7300"), "{said}");
     Ok(())
 }
+
+/// What the system lists for eth0 with a second address under a label (`ip addr add
+/// 10.9.0.1/24 dev eth0 label eth0:1`): two names, one number. In either order it is eth0,
+/// with every address it holds.
+#[test]
+fn an_address_under_a_label_is_one_more_of_its_interface() -> TestResult {
+    let mut held = [
+        interface(2, "eth0", &["fe80::7/64", "10.0.0.7/24"])?,
+        interface(2, "eth0:1", &["10.9.0.1/24"])?,
+    ];
+    for _ in 0..2 {
+        for pattern in ["eth*", "eth0"] {
+            let matched = attach(&[network("wire", &[pattern], &[])?], &held);
+            assert_eq!(
+                on(&matched),
+                [row(2, "wire", Some("fe80::7"), &["10.0.0.7", "10.9.0.1"])],
+                "{pattern}"
+            );
+            let names: Vec<_> = matched
+                .attachments
+                .values()
+                .map(|on| on.interface.name.as_str())
+                .collect();
+            assert_eq!(names, ["eth0"]);
+        }
+        held.reverse();
+    }
+    Ok(())
+}
+
+#[test]
+fn an_address_under_a_label_of_another_network_is_a_conflict() -> TestResult {
+    let held = [
+        interface(2, "eth0", &["fe80::7/64", "10.0.0.7/24"])?,
+        interface(2, "eth0:1", &["10.9.0.1/24"])?,
+    ];
+    let networks = [
+        network("wire", &["eth0"], &[])?,
+        network("wan", &[], &["10.9.0.0/16"])?,
+    ];
+    let matched = attach(&networks, &held);
+    assert_eq!(on(&matched), []);
+    let said: Vec<_> = matched.conflicts.iter().map(ToString::to_string).collect();
+    let [said] = said.as_slice() else {
+        return Err(format!("{said:?}").into());
+    };
+    for needle in ["interface eth0 ", "wire", "wan"] {
+        assert!(said.contains(needle), "{needle}: {said}");
+    }
+    Ok(())
+}
