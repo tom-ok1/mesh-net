@@ -168,7 +168,7 @@ fn one_way_blackout_invalidates_both_directions_then_restores_the_same_link() ->
 }
 
 #[test]
-fn a_silent_faster_transport_does_not_withdraw_its_parallel_peer() -> Result {
+fn a_silent_cheaper_transport_does_not_withdraw_its_parallel_peer() -> Result {
     let mut s = Sim::with_peering(94, 2, config(true), PeeringConfig::default())?;
     // Even while its Hellos were missed, the faster link costs less than the slower: 50 to 72.
     s.add_cable(Path::new(70, 0, 0)?);

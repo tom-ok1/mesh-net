@@ -520,7 +520,7 @@ fn backed_off_dial_bound(window_ms: u64) -> u64 {
 /// on, and node 0's dials of node 1 over eth0, which it still holds for its linked
 /// peer, back off: over 20 seeds.
 #[test]
-fn two_nodes_heard_on_a_faster_network_last_link_over_it_and_fall_back_when_it_is_cut()
+fn two_nodes_heard_on_a_cheaper_network_last_link_over_it_and_fall_back_when_it_is_cut()
 -> Result<(), String> {
     let window_ms = 60_000;
     for seed in 0..20 {
@@ -589,7 +589,7 @@ fn two_nodes_that_disagree_on_a_cost_send_over_the_same_link() -> Result<(), Str
 /// linked over the faster one and both ends send over it, whichever medium the first
 /// link after the restart took: over 20 seeds, the lower id restarted and the higher.
 #[test]
-fn a_node_links_over_the_faster_network_again_after_a_restart() -> Result<(), String> {
+fn a_node_links_over_the_cheaper_network_again_after_a_restart() -> Result<(), String> {
     for seed in 0..20 {
         for restarted in [0, 1] {
             let (mut sim, _, eth0, _) = heard_on_eth0_last(seed)?;
@@ -610,7 +610,7 @@ fn a_node_links_over_the_faster_network_again_after_a_restart() -> Result<(), St
 /// one gives way to the other, and no longer once one is left. A link on each of two cables
 /// is no violation.
 #[test]
-fn two_links_between_a_pair_on_one_cable_violate_the_check() -> Result<(), String> {
+fn two_links_between_a_pair_on_one_network_violate_the_check() -> Result<(), String> {
     let seed = 0;
     for (on_the_same, flagged, left) in [(true, true, 1), (false, false, 2)] {
         let mut sim = at(

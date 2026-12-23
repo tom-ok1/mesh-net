@@ -906,7 +906,8 @@ fn beside_a_faster_cable(seed: u64) -> TestResult<(Sim, usize)> {
 /// what each node sends the other, though it was connected second; when it is cut,
 /// the other carries it at once.
 #[test]
-fn of_two_links_between_two_nodes_the_faster_is_their_next_hop() -> Result<(), String> {
+fn of_two_links_between_two_nodes_the_one_on_the_cheaper_network_is_their_next_hop()
+-> Result<(), String> {
     for seed in SEEDS {
         let (mut sim, faster) = at(seed, beside_a_faster_cable(seed))?;
         let plain = sim.connect(0, 1);

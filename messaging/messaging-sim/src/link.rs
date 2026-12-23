@@ -986,8 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_link_of_a_pair_is_flagged_between_the_same_ends_and_not_on_a_second_medium()
-    -> TestResult {
+    fn a_second_link_of_a_pair_is_flagged_on_one_network_and_not_on_two() -> TestResult {
         for (medium, flagged) in [(0, true), (1, false)] {
             let (mut sim, _) = linked_on_the_first_of_two_media()?;
             for node in [0, 1] {
@@ -1015,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_that_hears_each_other_is_flagged_on_each_medium_it_is_not_linked_on() -> TestResult {
+    fn a_pair_that_hears_each_other_is_flagged_on_each_network_it_is_not_linked_on() -> TestResult {
         let (mut sim, _) = linked_on_the_first_of_two_media()?;
         sim.check_links_maximal()?;
         for node in [0, 1] {
