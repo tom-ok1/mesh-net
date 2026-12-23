@@ -105,41 +105,67 @@ impl Connections {
         known: &Known,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let Some(mut adaptive) = self.adaptive.take() else {
+        let links = surroundings.links;
+        let candidates: Vec<Candidate> = known
+            .peers()
+            .filter_map(|peer| {
+                let target = DialTarget::Peer(*peer);
+                let schedule = self.targets.get(&target)?;
+                (schedule.next_attempt <= now
+                    && !self.in_flight.contains_key(&target)
+                    && !self.is_linked(links, *peer)
+                    && self.dialable(*peer, known, links).next().is_some())
+                .then_some(Candidate {
+                    peer: *peer,
+                    failed: schedule.failed.is_some(),
+                })
+            })
+            .collect();
+        let releasable = self.releasable(now, links);
+        let Some(adaptive) = &mut self.adaptive else {
             return;
         };
         let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
-        let links = surroundings.links;
-        let candidates = known.peers().filter_map(|peer| {
-            let target = DialTarget::Peer(*peer);
-            let schedule = self.targets.get(&target)?;
-            (schedule.next_attempt <= now
-                && !self.in_flight.contains_key(&target)
-                && !self.is_linked(links, *peer)
-                && self.dialable(*peer, known, links).next().is_some())
-            .then_some(Candidate {
-                peer: *peer,
-                failed: schedule.failed.is_some(),
-            })
-        });
-        let releasable = self.releasable(now, links);
         let releases = adaptive.review(
             next,
             self.me,
             surroundings,
             known.peers().count(),
-            candidates,
+            candidates.into_iter(),
             &releasable,
         );
         for (id, link) in self.linked(links) {
             let release = releases.contains(&id);
-            if release && link.peer_offers_release() {
+            if (release && link.peer_offers_release()) || self.crosses(id, link, links) {
                 outputs.push_back(PeeringOutput::Close { link: id });
             } else if link.offers_release() != release {
                 outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
             }
         }
-        self.adaptive = Some(adaptive);
+    }
+
+    fn crosses(&self, id: LinkId, own: &Link, links: &Links) -> bool {
+        let on = own
+            .attachment
+            .and_then(|attachment| self.attachments.get(&attachment).copied())
+            .unwrap_or(own.preference);
+        let wanted = own.preference.max(on);
+        own.dialed_by(self.me) == self.me
+            && own.peer < self.me
+            && !self.serves_static(id)
+            && self.linked(links).any(|(_, link)| {
+                link.dialed_by(self.me) == own.peer
+                    && link.two_way_since().is_some()
+                    && link.preference >= wanted
+            })
+    }
+
+    fn serves_static(&self, id: LinkId) -> bool {
+        self.serves.get(&id).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|target| matches!(target, DialTarget::Static(_)))
+        })
     }
 
     fn releasable(&self, now: Time, links: &Links) -> Vec<(LinkId, NodeId)> {
