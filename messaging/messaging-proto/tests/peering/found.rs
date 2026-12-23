@@ -2,7 +2,7 @@
 //! and what the word of a beacon cannot do, replace a signed address or dial without a
 //! backoff.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
@@ -13,8 +13,8 @@ use messaging_proto::{
     AttachmentId, CandidateSource, DialFailure, DialTarget, LinkId, LinkKind, NetworkName, PeerOn,
     PeeringConfig, Time, Topology,
 };
-use messaging_testkit::on_default;
-use messaging_wire::{AddrList, Frame, Hello, NodeId, Offer, Round};
+use messaging_testkit::{on_default, on_network};
+use messaging_wire::{AddrList, Cost, Frame, Hello, NodeId, Offer, Round};
 
 /// How long the higher id leaves the first dial to the lower.
 const PATIENCE_MS: u64 = CONFIG.select_hold_ms + CONFIG.announce_interval_ms;
@@ -1391,6 +1391,36 @@ fn an_offline_member_a_beacon_lists_closes_no_link_of_a_full_mesh() -> TestResul
     Ok(())
 }
 
+/// The ninth member is online and linked to each of the eight, on another network. It is
+/// not on theirs, where a beacon lists it, so they are still few enough there.
+#[test]
+fn a_member_reached_over_another_network_closes_no_link_of_a_full_mesh() -> TestResult {
+    let online: Vec<u8> = (1..=8).collect();
+    let trust: Vec<u8> = (1..=9).collect();
+    for me in &online {
+        let mut d = meshed(*me, &online, &trust)?;
+        d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("there")?);
+        let there = link(9);
+        assert!(d.link_up(
+            Time::ZERO,
+            there,
+            id(9),
+            Some(ATTACHMENT2),
+            LinkKind::Accepted
+        ));
+        d.link_adjacent(Time::ZERO, there);
+        let eight = online.iter().map(|member| id(*member));
+        let networks = on_network(other_network(), Cost::DEFAULT, eight)?;
+        d.states(Time::ZERO, there, (9, 1, u32::MAX), networks)?;
+        assert!(d.core.reachable().any(|node| node == id(9)));
+        let everyone: Vec<u8> = trust.iter().copied().filter(|peer| peer != me).collect();
+        let (closed, dialed) = listing(&mut d, *me, &everyone)?;
+        assert_eq!(closed, [], "closed by {me}");
+        assert!(dialed.contains(&id(9)), "{me} never tried the ninth");
+    }
+    Ok(())
+}
+
 /// A mesh that only beacons made known counts the members it reaches over others: a
 /// node that released links down to few neighbours does not dial them back.
 #[test]
@@ -1400,6 +1430,53 @@ fn a_mesh_known_from_beacons_alone_does_not_dial_back_the_links_it_released() ->
     let (closed, dialed) = listing(&mut d, 1, &online)?;
     assert!(closed.len() >= 4, "released only {closed:?}");
     assert_eq!(dialed, []);
+    Ok(())
+}
+
+/// A peer found on two networks takes its turn on each apart: a crowd that cannot be
+/// dialed on one of them holds up its dials there and not on the other.
+#[test]
+fn a_found_peer_that_failed_has_its_turn_on_each_network() -> TestResult {
+    let config = PeeringConfig {
+        topology: Topology::Adaptive,
+        ..CONFIG
+    };
+    let trust: Vec<u8> = (1..=12).collect();
+    let mut d = peering_side_with(1, &trust, config)?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("there")?);
+    let mut made = BTreeMap::from([(on(id(2)), vec![]), (elsewhere(id(2)), vec![])]);
+    for ms in (0..120_000).step_by(10) {
+        if ms % 1_000 == 0 {
+            for way in [ATTACHMENT, ATTACHMENT2] {
+                d.found(at(ms), way, id(2), addrs("found")?);
+            }
+        }
+        if ms % 2_000 == 0 {
+            for other in 3..=12 {
+                d.receive(at(ms), ATTACHMENT, &announcement(other, ms + 1, "gone")?);
+            }
+        }
+        d.handle_timeout(at(ms));
+        for output in drain(&mut d) {
+            if let PeeringOutput::Dial(dial) = output
+                && let DialTarget::Peer(peer) = dial.target()
+            {
+                if let Some(made) = made.get_mut(&peer) {
+                    made.push(ms);
+                }
+                d.dial_failed(at(ms), dial.target());
+            }
+        }
+    }
+    let longest = |peer: PeerOn| made[&peer].windows(2).map(|two| two[1] - two[0]).max();
+    let crowded = longest(on(id(2)));
+    assert!(crowded.is_some_and(|gap| gap <= 20_000), "{made:?}");
+    let backoff_and_review = CONFIG.backoff_max_ms * 3 / 2 + 1_500;
+    let alone = longest(elsewhere(id(2)));
+    assert!(
+        alone.is_some_and(|gap| gap <= backoff_and_review),
+        "{made:?}"
+    );
     Ok(())
 }
 
