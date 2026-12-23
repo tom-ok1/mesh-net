@@ -15,13 +15,14 @@ pub use self::core::{Core, CoreConfig, CoreConfigError, CoreOutput, Refused};
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use message::{
-    MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,
+    LATE_COPY_MS, MAX_KEPT_REQUESTS, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
+    MessageError, RETRY_BURST,
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::{
     AttachmentId, CandidateSource, CandidateState, Cost, Counters, DialFailure, ExtraCost,
-    LinkInfo, LinkOrigin, LinkStateRecord, PeerCandidate, RequestError, Route, StatedAttachment,
-    StatedLink,
+    IncomingEvent, LinkInfo, LinkOrigin, LinkStateRecord, PeerCandidate, ReplyError, ReplyHandle,
+    RequestError, ResponseScope, Route, StatedAttachment, StatedLink,
 };
 pub use node::{CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, Sending};
 pub use peering::{

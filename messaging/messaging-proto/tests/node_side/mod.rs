@@ -41,7 +41,8 @@ const UNNAMED: LinkId = LinkId::from_raw(u64::MAX);
 /// A `Core` driven through its node side, with the links the test numbered.
 #[derive(Debug)]
 pub struct NodeSide {
-    core: Core,
+    pub core: Core,
+    replies: BTreeMap<ResponseToken, model::ReplyHandle>,
     given: BTreeMap<LinkId, LinkId>,
     named: BTreeMap<LinkId, LinkId>,
     on: BTreeMap<LinkId, AttachmentId>,
@@ -77,6 +78,7 @@ impl NodeSide {
         )?;
         Ok(Self {
             core,
+            replies: BTreeMap::new(),
             given: BTreeMap::new(),
             named: BTreeMap::new(),
             on: BTreeMap::new(),
@@ -181,7 +183,7 @@ impl NodeSide {
     /// for its owner.
     pub fn poll_output(&mut self) -> Option<Output> {
         let Some(output) = self.core.poll_output() else {
-            return self.core.poll_event().map(Output::Event);
+            return self.poll_event().map(Output::Event);
         };
         Some(match output {
             CoreOutput::Close { link, .. } => Output::Close {
@@ -193,7 +195,21 @@ impl NodeSide {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.core.poll_event()
+        let event = self.core.poll_event(Time::ZERO)?;
+        let snapshot = event.snapshot();
+        if let Event::Request { token, .. } = event {
+            self.replies.insert(token.token(), token);
+        }
+        Some(snapshot)
+    }
+
+    pub fn take_reply(
+        &mut self,
+        token: ResponseToken,
+    ) -> Result<model::ReplyHandle, model::ReplyError> {
+        self.replies
+            .remove(&token)
+            .ok_or(model::ReplyError::Unavailable)
     }
 
     /// Drains the outputs, then lets every link the test brought up take every frame
@@ -250,8 +266,13 @@ impl NodeSide {
         now: Time,
         token: ResponseToken,
         payload: Payload,
-    ) -> Result<(), MessageError> {
-        self.core.respond(now, token, payload)
+    ) -> Result<(), model::ReplyError> {
+        // A fabricated token still exercises the core's rejection path.
+        let handle = self
+            .replies
+            .remove(&token)
+            .unwrap_or_else(|| model::ReplyHandle::new(token, u64::MAX));
+        self.core.respond(now, handle, payload)
     }
 
     pub fn notify(

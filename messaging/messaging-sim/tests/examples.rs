@@ -132,15 +132,13 @@ fn a_request_answered_by_its_peer_ends_with_the_response_and_leaves_nothing_pend
     sim.run_for(5_000)?;
     let request = sim.request(0, 1, None, b"ping", 10_000)?;
     sim.run_for(100)?;
-    let token = sim
-        .events(1)
-        .iter()
-        .find_map(|(_, e)| match e {
-            Event::Request { token, .. } => Some(*token),
+    let handle = std::iter::from_fn(|| sim.poll_event(1))
+        .find_map(|e| match e {
+            Event::Request { token, .. } => Some(token),
             _ => None,
         })
         .unwrap();
-    sim.respond(1, token, b"pong")?;
+    sim.respond(1, handle, b"pong")?;
     sim.run_for(100)?;
     assert!(sim.events(0).iter().any(|(_, e)| *e
         == Event::Answered {

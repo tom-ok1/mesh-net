@@ -16,6 +16,7 @@ use crate::rng::SplitMix64;
 use crate::time::Time;
 
 const UNPROVEN_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
+const DETACHED_DIALS_MS: u64 = 10 * 60 * 1_000;
 const MAX_LINKS_TO_A_PEER: usize = 2 * messaging_wire::MAX_ATTACHMENTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,14 +25,12 @@ struct Schedule {
     not_before: Time,
     backoff_ms: u64,
     failed: Option<DialFailure>,
-    tried: Option<Time>,
     has_linked: bool,
 }
 
 impl Schedule {
     fn start_over(&mut self, fresh: Self) {
         *self = Self {
-            tried: self.tried,
             has_linked: self.has_linked,
             ..fresh
         };
@@ -55,6 +54,7 @@ pub(super) struct Connections {
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, VecDeque<Address>>,
+    last_dialed: BTreeMap<DialTarget, Time>,
     tried: BTreeSet<(AttachmentId, FindingId)>,
     rng: SplitMix64,
     adaptive: Option<Adaptive>,
@@ -74,6 +74,7 @@ impl Connections {
             statics: 0,
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            last_dialed: BTreeMap::new(),
             tried: BTreeSet::new(),
             rng,
         }
@@ -196,7 +197,8 @@ impl Connections {
             {
                 crowd.candidates.push(Candidate {
                     peer: peer.peer,
-                    failed: schedule.failed.is_some(),
+                    last_dialed: self.last_dialed.get(&target).copied(),
+                    failed: schedule.failed.is_some() && !known.is_found(peer),
                 });
             }
         }
@@ -434,6 +436,7 @@ impl Connections {
         known: &Known,
     ) {
         self.place_seeds(now, known);
+        self.forget_dials(now, known);
         let fresh = self.fresh(now);
         for (on, seed) in &mut self.seeds {
             let itself = seed.reached == Some(self.me);
@@ -451,6 +454,18 @@ impl Connections {
             }
         }
         self.retry_unproven(now, attachment, known);
+    }
+
+    #[cfg(test)]
+    pub(super) fn remembered_dials(&self) -> usize {
+        self.last_dialed.len()
+    }
+
+    fn forget_dials(&mut self, now: Time, known: &Known) {
+        let attached = known.attached();
+        self.last_dialed.retain(|target, at| {
+            attached.contains(&target.attachment()) || now.millis_since(*at) < DETACHED_DIALS_MS
+        });
     }
 
     fn retry_unproven(&mut self, now: Time, attachment: AttachmentId, known: &Known) {
@@ -532,7 +547,7 @@ impl Connections {
 
     pub(super) fn reselect(&mut self, now: Time, known: &Known) {
         if let Some(adaptive) = &mut self.adaptive {
-            adaptive.peers_changed(now, known);
+            adaptive.peers_changed(now);
         }
         let fresh = self.fresh(now.plus_millis(self.config.select_hold_ms));
         let chosen: BTreeSet<DialTarget> =
@@ -557,7 +572,10 @@ impl Connections {
             .targets
             .iter()
             .filter(|(_, schedule)| schedule.next_attempt <= now)
-            .map(|(target, schedule)| (schedule.tried, schedule.next_attempt, *target))
+            .map(|(target, schedule)| {
+                let last_dialed = self.last_dialed.get(target).copied();
+                (last_dialed, schedule.next_attempt, *target)
+            })
             .collect();
         for (_, _, target) in due {
             if !self.can_dial(target, known, links) {
@@ -565,7 +583,6 @@ impl Connections {
             }
             let peer = match target {
                 DialTarget::Static { id, attachment } => {
-                    self.tried_at(now, target);
                     outputs.push_back(PeeringOutput::Dial(Dial::Static { id, attachment }));
                     self.in_flight.insert(target, VecDeque::new());
                     continue;
@@ -576,18 +593,12 @@ impl Connections {
             let Some(first) = next.pop_front() else {
                 continue;
             };
-            self.tried_at(now, target);
+            self.last_dialed.insert(target, now);
             outputs.push_back(self.dial_peer(peer, first));
             if let Some(adaptive) = &mut self.adaptive {
-                adaptive.dialed(now, peer);
+                adaptive.dialed(peer);
             }
             self.in_flight.insert(target, next);
-        }
-    }
-
-    fn tried_at(&mut self, now: Time, target: DialTarget) {
-        if let Some(schedule) = self.targets.get_mut(&target) {
-            schedule.tried = Some(now);
         }
     }
 
@@ -626,7 +637,6 @@ impl Connections {
             not_before: Time::ZERO,
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
-            tried: None,
             has_linked: false,
         }
     }

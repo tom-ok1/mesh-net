@@ -165,6 +165,8 @@ message MessagingCounters {
   uint64 lsa_requests_forwarded = 27;
   // Requests for an LSA this node neither answered nor sent on.
   uint64 lsa_requests_dropped = 28;
+  // Incoming copies refused because the request or reply cache was full.
+  uint64 incoming_requests_full = 29;
 }
 
 // Counts of the coordination layer: entities and tasks.

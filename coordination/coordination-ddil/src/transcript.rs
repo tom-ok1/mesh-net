@@ -33,7 +33,7 @@ pub enum Command {
         work: Option<Work>,
         cancel_after: Option<Millis>,
     },
-    Agent {
+    Policy {
         policy: Policy,
     },
     Sample,
@@ -103,9 +103,11 @@ pub struct Held {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEvent {
     Offered,
+    Accepted,
+    Reported,
+    AgentSample,
     Changed,
     CancelRequested,
-    Lost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -119,7 +121,7 @@ pub enum State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Failure {
-    Agent,
+    Application,
     Expired,
     KindNotAccepted,
     SpecUndecodable,
@@ -147,7 +149,6 @@ pub struct TaskRec {
     pub(crate) owner: usize,
     pub(crate) assignee: String,
     pub state: State,
-    pub(crate) lost: bool,
     pub(crate) cancel: bool,
     pub(crate) detail: Vec<u8>,
 }
@@ -166,13 +167,14 @@ pub enum Op {
     Create,
     Update,
     Cancel,
-    Agent,
+    Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub op: Op,
     pub target: String,
+    pub started: Option<Millis>,
     pub lifetime: Option<Millis>,
     pub result: Result<Answer, String>,
 }
@@ -347,7 +349,7 @@ impl fmt::Display for State {
             State::Running => "running",
             State::Ok => "ok",
             State::Cancelled => "cancelled",
-            State::Failed(Failure::Agent) => "failed:agent",
+            State::Failed(Failure::Application) => "failed:application",
             State::Failed(Failure::Expired) => "failed:expired",
             State::Failed(Failure::KindNotAccepted) => "failed:kind-not-accepted",
             State::Failed(Failure::SpecUndecodable) => "failed:spec-undecodable",
@@ -364,7 +366,7 @@ impl FromStr for State {
             "running" => State::Running,
             "ok" => State::Ok,
             "cancelled" => State::Cancelled,
-            "failed:agent" => State::Failed(Failure::Agent),
+            "failed:application" => State::Failed(Failure::Application),
             "failed:expired" => State::Failed(Failure::Expired),
             "failed:kind-not-accepted" => State::Failed(Failure::KindNotAccepted),
             "failed:spec-undecodable" => State::Failed(Failure::SpecUndecodable),
@@ -377,13 +379,12 @@ impl fmt::Display for TaskRec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "task={} author=n{} owner=n{} assignee={} state={} lost={} cancel={} detail={}",
+            "task={} author=n{} owner=n{} assignee={} state={} cancel={} detail={}",
             self.task,
             self.author,
             self.owner,
             self.assignee,
             self.state,
-            flag(self.lost),
             flag(self.cancel),
             hex(&self.detail)
         )
@@ -398,7 +399,6 @@ impl TaskRec {
             owner: fields.node("owner")?,
             assignee: fields.string("assignee")?,
             state: fields.text("state")?.parse()?,
-            lost: fields.flag("lost")?,
             cancel: fields.flag("cancel")?,
             detail: fields.bytes("detail")?,
         })
@@ -437,7 +437,7 @@ impl Op {
             Op::Create => "create",
             Op::Update => "update",
             Op::Cancel => "cancel",
-            Op::Agent => "agent",
+            Op::Policy => "execution",
         }
     }
 }
@@ -452,7 +452,7 @@ impl FromStr for Op {
             Op::Create,
             Op::Update,
             Op::Cancel,
-            Op::Agent,
+            Op::Policy,
         ]
         .into_iter()
         .find(|op| op.name() == s)
@@ -463,6 +463,9 @@ impl FromStr for Op {
 impl fmt::Display for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "op={} target={}", self.op.name(), self.target)?;
+        if let Some(started) = self.started {
+            write!(f, " started={started}")?;
+        }
         if let Some(lifetime) = self.lifetime {
             write!(f, " lifetime={lifetime}")?;
         }
@@ -497,6 +500,7 @@ impl Call {
         Ok(Self {
             op: fields.text("op")?.parse()?,
             target: fields.string("target")?,
+            started: fields.maybe_number("started")?,
             lifetime: fields.maybe_number("lifetime")?,
             result,
         })
@@ -582,10 +586,12 @@ impl Counters {
 impl TaskEvent {
     fn tag(self) -> &'static str {
         match self {
+            TaskEvent::Accepted => "task-accepted",
+            TaskEvent::Reported => "task-reported",
+            TaskEvent::AgentSample => "agent-task",
             TaskEvent::Offered => "task-offered",
             TaskEvent::Changed => "task-changed",
             TaskEvent::CancelRequested => "task-cancel-requested",
-            TaskEvent::Lost => "task-lost",
         }
     }
 }
@@ -697,10 +703,12 @@ impl FromStr for Record {
                 id: fields.string("id")?,
                 owner: fields.node("owner")?,
             },
+            "task-accepted" => task_event(TaskEvent::Accepted)?,
+            "task-reported" => task_event(TaskEvent::Reported)?,
+            "agent-task" => task_event(TaskEvent::AgentSample)?,
             "task-offered" => task_event(TaskEvent::Offered)?,
             "task-changed" => task_event(TaskEvent::Changed)?,
             "task-cancel-requested" => task_event(TaskEvent::CancelRequested)?,
-            "task-lost" => task_event(TaskEvent::Lost)?,
             "call" => What::Call(Call::parse(&fields)?),
             "status" => What::Status(Status::parse(&fields)?),
             "counters" => What::Counters(Counters::parse(&fields)?),
@@ -772,7 +780,7 @@ impl fmt::Display for Command {
                 }
                 Ok(())
             }
-            Command::Agent { policy } => write!(f, "agent {policy}"),
+            Command::Policy { policy } => write!(f, "execution {policy}"),
             Command::Sample => f.write_str("sample"),
             Command::Final => f.write_str("final"),
             Command::Stop => f.write_str("stop"),
@@ -803,7 +811,7 @@ impl FromStr for Command {
                 work: fields.maybe("work").map(str::parse).transpose()?,
                 cancel_after: fields.maybe_number("cancel_after")?,
             },
-            "agent" => Command::Agent {
+            "execution" => Command::Policy {
                 policy: match fields.text("policy")? {
                     "never" => Policy::Never,
                     "take" => Policy::Take(fields.text("work")?.parse()?),
@@ -843,18 +851,18 @@ mod tests {
 6 n2 mark-stop
 7 n2 entity-changed id=ddil/e1 owner=n1 version=1764300000000012 live=1
 8 n2 entity-expired id=ddil/e1 owner=n1
-9 n4 task-offered task=0011223344556677889900aabbccddeeff author=n0 owner=n4 assignee=ddil/e4 state=pending lost=0 cancel=0 detail=-
-9 n0 task-changed task=0011223344556677889900aabbccddeeff author=n0 owner=n4 assignee=ddil/e4 state=running lost=0 cancel=0 detail=00000002
-9 n4 task-cancel-requested task=00 author=n0 owner=n4 assignee=ddil/e4 state=running lost=0 cancel=1 detail=-
-9 n0 task-lost task=00 author=n0 owner=n4 assignee=ddil/e4 state=failed:expired lost=1 cancel=1 detail=-
-10 n0 call op=create target=ddil/e4 lifetime=60000 result=ok task=00 author=n0 owner=n4 assignee=ddil/e4 state=pending lost=0 cancel=0 detail=-
+9 n4 task-offered task=0011223344556677889900aabbccddeeff author=n0 owner=n4 assignee=ddil/e4 state=pending cancel=0 detail=-
+9 n0 task-changed task=0011223344556677889900aabbccddeeff author=n0 owner=n4 assignee=ddil/e4 state=running cancel=0 detail=00000002
+9 n4 task-cancel-requested task=00 author=n0 owner=n4 assignee=ddil/e4 state=running cancel=1 detail=-
+9 n0 task-changed task=00 author=n0 owner=n4 assignee=ddil/e4 state=failed:expired cancel=1 detail=-
+10 n0 call op=create target=ddil/e4 lifetime=60000 result=ok task=00 author=n0 owner=n4 assignee=ddil/e4 state=pending cancel=0 detail=-
 10 n0 call op=create target=ddil/e9 lifetime=60000 result=unknown-assignee
 10 n0 call op=publish target=ddil/e0 lifetime=10000 result=ok version=17
 10 n0 call op=subscribe target=ddil/** result=ok
 10 n0 call op=update target=00 result=invalid-transition
 11 n0 status last=1 adjacent=n1 reachable=n1,n2,n3 pending_requests=1 open_channels=2 links_ended_full_queue=0 publishes_dropped=3 publishes_without_subscriber=4 requests_timed_out=5 request_retransmissions=6 frames_unroutable=7 messages_old_run=8 skipped=9
 11 n0 counters entities_dropped=1 creates_dropped=2 cancels_dropped=3 statuses_dropped=4 answers_dropped=5 undecodable=6 unsubscribed=7
-11 n0 task task=00 author=n0 owner=n4 assignee=ddil/e4 state=cancelled lost=0 cancel=1 detail=0a
+11 n0 task task=00 author=n0 owner=n4 assignee=ddil/e4 state=cancelled cancel=1 detail=0a
 11 n0 entity id=ddil/e0 owner=n0 version=17 live=0
 11 n0 memory peak_kib=20480
 12 n3 note the runner stopped: an error with spaces
@@ -923,10 +931,10 @@ mod tests {
                 }),
                 cancel_after: Some(5_000),
             },
-            Command::Agent {
+            Command::Policy {
                 policy: Policy::Never,
             },
-            Command::Agent {
+            Command::Policy {
                 policy: Policy::Take(Work {
                     reports: 3,
                     every: 1_000,
@@ -953,12 +961,12 @@ mod tests {
             "1 n0 mark-out peer=3",
             "1 n0 entity id=a owner=n1 version=x live=1",
             "1 n0 entity id=a owner=n1 version=1 live=2",
-            "1 n0 task task=0 author=n0 owner=n1 assignee=a state=gone lost=0 cancel=0 detail=-",
-            "1 n0 task task=0 author=n0 owner=n1 assignee=a state=ok lost=0 cancel=0 detail=abc",
+            "1 n0 task task=0 author=n0 owner=n1 assignee=a state=gone cancel=0 detail=-",
+            "1 n0 task task=0 author=n0 owner=n1 assignee=a state=ok cancel=0 detail=abc",
         ] {
             assert!(line.parse::<Record>().is_err(), "{line}");
         }
-        for line in ["", "publish entity=a", "agent policy=sometimes", "fly"] {
+        for line in ["", "publish entity=a", "execution policy=sometimes", "fly"] {
             assert!(line.parse::<Command>().is_err(), "{line}");
         }
     }

@@ -155,12 +155,12 @@ impl Net {
                 CoreOutput::Diagnostic(_) => {}
             }
         }
-        while let Some(event) = self.core(i)?.poll_event() {
+        let now = self.now;
+        while let Some(event) = self.core(i)?.poll_event(now) {
             if let Event::Notification { payload, .. } = event {
                 *self.heard.entry(payload).or_default() += 1;
             }
         }
-        let now = self.now;
         for (wire, ends) in self.wires.clone().into_iter().enumerate() {
             let [Some(a), Some(b)] = ends else { continue };
             for ((from, link), (to, far)) in [(a, b), (b, a)] {

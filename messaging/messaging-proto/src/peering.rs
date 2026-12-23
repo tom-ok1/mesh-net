@@ -338,6 +338,10 @@ impl Peering {
         self.dial_due(now, links);
     }
 
+    pub(crate) fn may_find(&self, attachment: AttachmentId, peer: NodeId) -> bool {
+        self.announcements.may_find(attachment, peer)
+    }
+
     pub(crate) fn found(
         &mut self,
         now: Time,
@@ -381,6 +385,11 @@ impl Peering {
     #[cfg(test)]
     fn signature_checks(&self) -> u64 {
         self.announcements.signature_checks()
+    }
+
+    #[cfg(test)]
+    fn remembered_dials(&self) -> usize {
+        self.connections.remembered_dials()
     }
 
     pub(crate) fn link_down(&mut self, now: Time, id: LinkId, link: &Link, links: &Links) {

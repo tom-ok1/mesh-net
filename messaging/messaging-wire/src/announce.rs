@@ -36,7 +36,7 @@ impl AddrList {
     }
 
     #[must_use]
-    pub fn first_usable(addrs: impl IntoIterator<Item = Vec<u8>>) -> (Self, usize) {
+    pub fn first_usable(addrs: impl IntoIterator<Item = Vec<u8>>) -> (Option<Self>, usize) {
         let mut kept = Vec::new();
         let mut left_out = 0;
         for addr in addrs {
@@ -46,7 +46,8 @@ impl AddrList {
                 left_out += 1;
             }
         }
-        (Self { addrs: kept }, left_out)
+        let usable = !kept.is_empty() || left_out == 0;
+        (usable.then_some(Self { addrs: kept }), left_out)
     }
 
     #[must_use]

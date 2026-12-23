@@ -373,7 +373,7 @@ impl Pair {
                 CoreOutput::Diagnostic(_) => {}
             }
         }
-        while let Some(event) = self.cores[i].poll_event() {
+        while let Some(event) = self.cores[i].poll_event(self.now) {
             match event {
                 Event::Notification { payload, .. } => {
                     self.doubled += usize::from(!self.heard.insert(payload));

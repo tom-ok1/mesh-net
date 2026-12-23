@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use coordination_node::{
-    Issuer, MemberRecord, MeshId, Messaging, MessagingStartError, NodeId, StartedOn, public_key,
+    Issuer, MemberRecord, MeshId, Messaging, NodeId, StartError, StartedOn, public_key,
 };
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
@@ -57,7 +57,7 @@ pub trait Radio {
         node: usize,
         config: &MeshConfig,
         dial: Vec<usize>,
-    ) -> Result<Box<dyn Messaging>, MessagingStartError>;
+    ) -> Result<Box<dyn Messaging>, StartError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +234,7 @@ impl Stage<'_> {
             .radio
             .start(node, &config, dial)
             .map_err(|e| failed(e.to_string()))?;
-        let StartedOn { handle, runner, .. } =
-            coordination_node::start_on(messaging).map_err(|e| failed(e.to_string()))?;
+        let StartedOn { handle, runner, .. } = coordination_node::start_on(messaging);
         let run = self.runs.get(node).copied().unwrap_or(0);
         if let Some(runs) = self.runs.get_mut(node) {
             *runs += 1;

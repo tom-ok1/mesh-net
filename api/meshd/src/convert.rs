@@ -4,11 +4,10 @@ use std::time::Duration;
 use api_grpc::mesh::admin::v1 as admin;
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    AttachmentId, CancelError, CandidateSource, CandidateState, Cause, Counters, CreateError,
-    DialFailure, EntityId, EntityKind, EntityRecord, Error, LinkInfo, LinkOrigin, LinkSample,
-    LinkStateRecord, MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route,
+    AttachmentId, CandidateSource, CandidateState, Cause, Counters, DialFailure, EntityId,
+    EntityKind, EntityRecord, Error, Fault, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
+    MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route,
     StatedAttachment, StatedLink, SubscribeError, TaskId, TaskKind, TaskState, TaskView,
-    UpdateError,
 };
 use tonic::{Code, Status};
 
@@ -50,6 +49,7 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
             requests_timed_out: counters.requests_timed_out,
             requests_timed_out_early: counters.requests_timed_out_early,
             request_retransmissions: counters.request_retransmissions,
+            incoming_requests_full: counters.incoming_requests_full,
             responses_unmatched: counters.responses_unmatched,
             responses_stale: counters.responses_stale,
             notifications_stale: counters.notifications_stale,
@@ -262,7 +262,7 @@ impl Names {
             spec: view.spec,
             detail: view.detail,
             cancel_requested: view.cancel_requested,
-            lost: view.lost,
+            revision: view.revision,
         }
     }
 }
@@ -328,33 +328,53 @@ fn state(state: TaskState) -> (pb::TaskState, pb::Outcome, pb::Cause) {
 
 fn failure(cause: Cause) -> pb::Cause {
     match cause {
-        Cause::Agent => pb::Cause::Agent,
+        Cause::Application => pb::Cause::Application,
         Cause::Expired => pb::Cause::Expired,
         Cause::KindNotAccepted => pb::Cause::KindNotAccepted,
         Cause::SpecUndecodable => pb::Cause::SpecUndecodable,
     }
 }
 
-pub(crate) fn requested_state(update: &pb::Update) -> Result<TaskState, Status> {
-    let invalid = |what: &str| Status::invalid_argument(what.to_owned());
-    match update.state() {
-        pb::TaskState::Running => Ok(TaskState::Running),
-        pb::TaskState::Done => {
-            let outcome = match update.outcome() {
-                pb::Outcome::Ok => Outcome::Ok,
-                pb::Outcome::Cancelled => Outcome::Cancelled,
-                pb::Outcome::Failed => Outcome::Failed(match update.cause() {
-                    pb::Cause::Unspecified | pb::Cause::Agent => Cause::Agent,
-                    pb::Cause::Expired => Cause::Expired,
-                    pb::Cause::KindNotAccepted => Cause::KindNotAccepted,
-                    pb::Cause::SpecUndecodable => Cause::SpecUndecodable,
-                }),
-                pb::Outcome::Unspecified => return Err(invalid("a DONE update names no outcome")),
-            };
-            Ok(TaskState::Done(outcome))
+pub(crate) fn requested_state(report: &pb::Report) -> Result<TaskState, Status> {
+    use pb::{Cause as Reason, Outcome as ResultCode, TaskState as State};
+    let invalid = || Status::invalid_argument("invalid report state, outcome or cause");
+    let outcome = ResultCode::try_from(report.outcome).map_err(|_| invalid())?;
+    let cause = Reason::try_from(report.cause).map_err(|_| invalid())?;
+    let result = match (report.state(), outcome, cause) {
+        (State::Running, ResultCode::Unspecified, Reason::Unspecified) => {
+            return Ok(TaskState::Running);
         }
-        pb::TaskState::Pending | pb::TaskState::Unspecified => {
-            Err(invalid("an update moves a task to RUNNING or DONE"))
+        (State::Done, ResultCode::Ok, Reason::Unspecified) => Outcome::Ok,
+        (State::Done, ResultCode::Cancelled, Reason::Unspecified) => Outcome::Cancelled,
+        (State::Done, ResultCode::Failed, reason) => Outcome::Failed(match reason {
+            Reason::Unspecified | Reason::Application => Cause::Application,
+            Reason::Expired => Cause::Expired,
+            Reason::KindNotAccepted => Cause::KindNotAccepted,
+            Reason::SpecUndecodable => Cause::SpecUndecodable,
+        }),
+        _ => return Err(invalid()),
+    };
+    Ok(TaskState::Done(result))
+}
+
+pub(crate) fn fault(error: Fault) -> Status {
+    match error {
+        Fault::Missing => Status::not_found("unknown task or entity"),
+        Fault::UnknownAssignee => Status::not_found("no record of the assignee"),
+        Fault::Forbidden => Status::permission_denied("foreign task"),
+        Fault::InvalidSpec => Status::invalid_argument("task spec cannot be decoded"),
+        Fault::KindNotAccepted => {
+            Status::failed_precondition("entity does not accept this task kind")
+        }
+        Fault::Invalid => Status::failed_precondition("invalid task request"),
+        Fault::TooLarge => Status::invalid_argument("task exceeds mesh payload"),
+        Fault::Timeout => Status::deadline_exceeded("task deadline exceeded"),
+        Fault::Unavailable => Status::unavailable("owner unavailable"),
+        Fault::Busy => Status::resource_exhausted("request capacity reached"),
+        Fault::Rejected => Status::failed_precondition("agent rejected request"),
+        Fault::Conflict => Status::already_exists("task ID conflict"),
+        Fault::CancelPending => {
+            Status::failed_precondition("an earlier cancel still waits for the agent")
         }
     }
 }
@@ -365,18 +385,13 @@ pub(crate) fn status(error: &Error) -> Status {
 
 fn code(error: &Error) -> Code {
     match error {
-        Error::Publish(PublishError::OwnedElsewhere(_))
-        | Error::Create(CreateError::KindNotAccepted)
-        | Error::Update(UpdateError::InvalidTransition { .. })
-        | Error::Cancel(CancelError::Ended) => Code::FailedPrecondition,
-        Error::Publish(PublishError::TooLarge)
-        | Error::Create(CreateError::TooLarge)
-        | Error::Update(UpdateError::TooLarge) => Code::InvalidArgument,
-        Error::Create(CreateError::UnknownAssignee)
-        | Error::Update(UpdateError::UnknownTask)
-        | Error::Cancel(CancelError::UnknownTask) => Code::NotFound,
+        Error::Publish(PublishError::InvalidSession | PublishError::OwnedElsewhere(_)) => {
+            Code::FailedPrecondition
+        }
+        Error::Publish(PublishError::TooLarge) => Code::InvalidArgument,
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
+        Error::Task(f) => fault(*f).code(),
         Error::Stopped => Code::Unavailable,
         _ => Code::Unknown,
     }
@@ -433,6 +448,7 @@ mod tests {
         c.requests_timed_out = 203;
         c.requests_timed_out_early = 204;
         c.request_retransmissions = 205;
+        c.incoming_requests_full = 305;
         c.responses_unmatched = 206;
         c.responses_stale = 207;
         c.notifications_stale = 208;
@@ -492,6 +508,7 @@ mod tests {
                     requests_timed_out: 203,
                     requests_timed_out_early: 204,
                     request_retransmissions: 205,
+                    incoming_requests_full: 305,
                     responses_unmatched: 206,
                     responses_stale: 207,
                     notifications_stale: 208,
@@ -821,18 +838,18 @@ mod tests {
             TaskState::Running,
             TaskState::Done(Outcome::Ok),
             TaskState::Done(Outcome::Cancelled),
-            TaskState::Done(Outcome::Failed(Cause::Agent)),
+            TaskState::Done(Outcome::Failed(Cause::Application)),
             TaskState::Done(Outcome::Failed(Cause::Expired)),
             TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
             TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
         ];
         for wanted in states {
             let (state, outcome, cause) = state(wanted);
-            let update = pb::Update {
+            let update = pb::Report {
                 state: state.into(),
                 outcome: outcome.into(),
                 cause: cause.into(),
-                ..pb::Update::default()
+                ..pb::Report::default()
             };
             assert_eq!(requested_state(&update).ok(), Some(wanted));
         }
@@ -847,48 +864,68 @@ mod tests {
     }
 
     #[test]
+    fn a_report_cannot_hide_an_outcome_or_an_unknown_failure_code() {
+        for (state, outcome, cause) in [
+            (pb::TaskState::Running, pb::Outcome::Ok, 0),
+            (pb::TaskState::Done, pb::Outcome::Ok, 1),
+            (pb::TaskState::Done, pb::Outcome::Failed, 999),
+        ] {
+            let report = pb::Report {
+                state: state.into(),
+                outcome: outcome.into(),
+                cause,
+                ..Default::default()
+            };
+            assert_eq!(
+                requested_state(&report).err().map(|e| e.code()),
+                Some(Code::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
     fn an_update_without_an_outcome_or_to_pending_is_invalid() {
-        let done = pb::Update {
+        let done = pb::Report {
             state: pb::TaskState::Done.into(),
-            ..pb::Update::default()
+            ..pb::Report::default()
         };
-        let pending = pb::Update {
+        let pending = pb::Report {
             state: pb::TaskState::Pending.into(),
-            ..pb::Update::default()
+            ..pb::Report::default()
         };
-        let failed = pb::Update {
+        let failed = pb::Report {
             state: pb::TaskState::Done.into(),
             outcome: pb::Outcome::Failed.into(),
-            ..pb::Update::default()
+            ..pb::Report::default()
         };
-        for update in [done, pending, pb::Update::default()] {
+        for update in [done, pending, pb::Report::default()] {
             let refused = requested_state(&update).map_err(|s| s.code());
             assert_eq!(refused, Err(Code::InvalidArgument), "{update:?}");
         }
         assert_eq!(
             requested_state(&failed).ok(),
-            Some(TaskState::Done(Outcome::Failed(Cause::Agent)))
+            Some(TaskState::Done(Outcome::Failed(Cause::Application)))
         );
     }
 
     #[test]
     fn each_error_of_the_node_has_the_code_the_contract_names() {
         let cases = [
-            (Error::Create(CreateError::UnknownAssignee), Code::NotFound),
-            (Error::Update(UpdateError::UnknownTask), Code::NotFound),
-            (Error::Cancel(CancelError::UnknownTask), Code::NotFound),
+            (Error::Task(Fault::Missing), Code::NotFound),
+            (Error::Task(Fault::UnknownAssignee), Code::NotFound),
+            (Error::Task(Fault::Forbidden), Code::PermissionDenied),
+            (Error::Task(Fault::InvalidSpec), Code::InvalidArgument),
+            (Error::Task(Fault::Busy), Code::ResourceExhausted),
+            (Error::Task(Fault::Unavailable), Code::Unavailable),
+            (Error::Task(Fault::Timeout), Code::DeadlineExceeded),
+            (Error::Task(Fault::Conflict), Code::AlreadyExists),
             (
-                Error::Update(UpdateError::InvalidTransition {
-                    from: TaskState::Pending,
-                    to: TaskState::Done(Outcome::Cancelled),
-                }),
+                Error::Task(Fault::KindNotAccepted),
                 Code::FailedPrecondition,
             ),
-            (
-                Error::Create(CreateError::KindNotAccepted),
-                Code::FailedPrecondition,
-            ),
-            (Error::Cancel(CancelError::Ended), Code::FailedPrecondition),
+            (Error::Task(Fault::Invalid), Code::FailedPrecondition),
+            (Error::Task(Fault::CancelPending), Code::FailedPrecondition),
+            (Error::Task(Fault::Rejected), Code::FailedPrecondition),
             (
                 Error::Publish(PublishError::OwnedElsewhere(NodeId::from_raw(1))),
                 Code::FailedPrecondition,
@@ -897,8 +934,7 @@ mod tests {
                 Error::Publish(PublishError::TooLarge),
                 Code::InvalidArgument,
             ),
-            (Error::Create(CreateError::TooLarge), Code::InvalidArgument),
-            (Error::Update(UpdateError::TooLarge), Code::InvalidArgument),
+            (Error::Task(Fault::TooLarge), Code::InvalidArgument),
             (
                 Error::Subscribe(SubscribeError::TooManyPatterns),
                 Code::ResourceExhausted,

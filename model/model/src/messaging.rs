@@ -3,9 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::{
-    ChannelId, Cost, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, ResponseToken, Topic,
-};
+use crate::{ChannelId, Cost, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, Topic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -141,6 +139,7 @@ pub struct Counters {
     pub requests_timed_out: u64,
     pub requests_timed_out_early: u64,
     pub request_retransmissions: u64,
+    pub incoming_requests_full: u64,
     pub responses_unmatched: u64,
     pub responses_stale: u64,
     pub notifications_stale: u64,
@@ -220,7 +219,9 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-pub type NextEvent<'a> = Pin<Box<dyn Future<Output = Result<Event, RuntimeError>> + Send + 'a>>;
+pub type IncomingEvent = Event<crate::ReplyHandle>;
+pub type NextEvent<'a> =
+    Pin<Box<dyn Future<Output = Result<IncomingEvent, RuntimeError>> + Send + 'a>>;
 
 pub trait Messaging: Send {
     fn node_id(&self) -> NodeId;
@@ -242,7 +243,25 @@ pub trait Messaging: Send {
         payload: Vec<u8>,
     ) -> Result<(), RequestError>;
 
-    fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError>;
+    fn set_reply_reservation(&mut self, bytes: usize);
+
+    fn assign_reply(
+        &mut self,
+        handle: &crate::ReplyHandle,
+        scope: crate::ResponseScope,
+    ) -> Result<(), crate::ReplyError>;
+
+    fn respond(
+        &mut self,
+        handle: crate::ReplyHandle,
+        payload: Vec<u8>,
+    ) -> Result<(), crate::ReplyError>;
+
+    fn close_reply_scope(
+        &mut self,
+        scope: crate::ResponseScope,
+        payload: Vec<u8>,
+    ) -> Result<(), crate::ReplyError>;
 
     fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), RequestError>;
 

@@ -141,6 +141,30 @@ fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_droppe
 }
 
 #[test]
+fn the_dials_of_attachments_long_gone_are_forgotten() -> TestResult {
+    const ATTACHMENTS: u32 = 200;
+    let links = Links::default();
+    let mut d = discovery(1, &[1, 2, 3])?;
+    let mut now = Time::ZERO;
+    let mut dialed = 0;
+    for attachment in (10..10 + ATTACHMENTS).map(AttachmentId::from_raw) {
+        d.attachment_up(now, attachment, addrs("me")?, AddrList::default(), &links);
+        for peer in [2, 3] {
+            d.found(now, attachment, id(peer), addrs("gone")?, &links);
+        }
+        let outputs = drain(&mut d);
+        let is_dial = |output: &&PeeringOutput| matches!(output, PeeringOutput::Dial(_));
+        dialed += outputs.iter().filter(is_dial).count();
+        now = now.plus_millis(60_000);
+        d.attachment_down(now, attachment, &links);
+        assert!(d.remembered_dials() <= 2 * 11, "{}", d.remembered_dials());
+    }
+    assert_eq!(dialed, 2 * usize::try_from(ATTACHMENTS)?);
+    assert!(d.remembered_dials() >= 2 * 9, "{}", d.remembered_dials());
+    Ok(())
+}
+
+#[test]
 fn a_flood_of_forged_own_copies_costs_few_signature_checks() -> TestResult {
     let mut d = discovery(1, &[1, 2])?;
     let before = d.signature_checks();
@@ -730,6 +754,7 @@ fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
         candidates: candidates
             .map(|peer| Candidate {
                 peer: id(peer),
+                last_dialed: None,
                 failed: peer == failed,
             })
             .collect(),
@@ -774,9 +799,11 @@ fn a_peer_whose_last_dial_failed_is_selected_after_the_others() -> TestResult {
 fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail() -> TestResult {
     let node = node(&[1, 2, 3], Config::default())?;
     let mut adaptive = Adaptive::default();
+    let mut last_dialed = BTreeMap::new();
     let mut select = |now: u64, failed: Option<u8>| {
         let candidates = [2, 3].map(|peer| Candidate {
             peer: id(peer),
+            last_dialed: last_dialed.get(&peer).copied(),
             failed: failed == Some(peer),
         });
         let crowd = Crowd {
@@ -796,7 +823,8 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
         };
         let selected = [2, 3].into_iter().find(|peer| adaptive.selects(on(*peer)));
         if let Some(peer) = selected {
-            adaptive.dialed(now, on(peer));
+            adaptive.dialed(on(peer));
+            last_dialed.insert(peer, now);
         }
         selected.ok_or("none selected")
     };

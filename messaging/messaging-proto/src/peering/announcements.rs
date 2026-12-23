@@ -227,10 +227,6 @@ pub(super) struct Known {
 }
 
 impl Known {
-    pub(super) fn contains(&self, peer: PeerOn) -> bool {
-        self.has_announced(peer) || self.is_found(peer)
-    }
-
     pub(super) fn peers(&self) -> BTreeSet<PeerOn> {
         let mut peers = self.found_peers();
         peers.extend(self.announced.keys());
@@ -557,6 +553,12 @@ impl Announcements {
         })
     }
 
+    pub(super) fn may_find(&self, attachment: AttachmentId, peer: NodeId) -> bool {
+        self.known.attachments.contains_key(&attachment)
+            && peer != self.key.node_id()
+            && self.members.contains(&peer)
+    }
+
     #[must_use]
     pub(super) fn found(
         &mut self,
@@ -565,11 +567,7 @@ impl Announcements {
         peer: NodeId,
         addrs: AddrList,
     ) -> Option<(PeerOn, Found)> {
-        self.known.attachments.get(&attachment)?;
-        if peer == self.key.node_id()
-            || !self.members.contains(&peer)
-            || addrs.as_slice().is_empty()
-        {
+        if !self.may_find(attachment, peer) || addrs.as_slice().is_empty() {
             return None;
         }
         let peer = PeerOn { peer, attachment };
