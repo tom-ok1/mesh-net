@@ -1419,33 +1419,55 @@ fn a_mesh_known_from_beacons_alone_does_not_dial_back_the_links_it_released() ->
     Ok(())
 }
 
-/// Runs node 1, of the default config, among `dead` peers that are known all along, by
-/// their announcement if `signed` and by a beacon if not, at `addresses` addresses that
-/// each take [`DEAD_DIAL_MS`] to fail. A live peer of a higher id announces itself from
-/// `from` on; returns how long after that it is first dialed.
-fn first_dial_past_the_dead(
-    dead: u8,
+/// When the live peer of a [`Crowd`] starts to announce itself.
+const COMES_MS: u64 = 60_000;
+
+/// What a live peer announces at a time that is a multiple of five seconds, if anything.
+type Word = fn(u64) -> TestResult<Option<AddrList>>;
+
+/// The members node 1 cannot reach and the live peer it has to find a slot for.
+#[derive(Debug, Clone, Copy)]
+struct Crowd {
+    /// The id of the live peer; the 20 others up to 22 are gone, and node 1 knows them
+    /// all along.
+    live: u8,
+    /// How many addresses each peer that is gone has, each taking [`DEAD_DIAL_MS`] to fail.
     addresses: u8,
+    /// Whether they are known by their announcement or by a beacon.
     signed: bool,
-    from: u64,
-) -> TestResult<Option<u64>> {
-    let live = dead + 2;
-    let trust: Vec<u8> = (1..=live).collect();
+}
+
+impl Crowd {
+    /// How long the peers that are gone hold the ten slots before each is free again.
+    fn turn_ms(self) -> u64 {
+        u64::from(self.addresses) * DEAD_DIAL_MS
+    }
+}
+
+/// Runs node 1, of the default config, in `crowd` from zero to `until`, and returns the
+/// time and peer of each dial. The live peer announces `word` from [`COMES_MS`] on, and
+/// a dial of it fails as those of the others do.
+fn dials_in(crowd: Crowd, until: u64, word: Word) -> TestResult<Vec<(u64, NodeId)>> {
+    let trust: Vec<u8> = (1..=22).collect();
     let mut d = peering_side_with(1, &trust, PeeringConfig::default())?;
-    let gone = AddrList::new((0..addresses).map(|n| vec![n]))?;
+    let gone = AddrList::new((0..crowd.addresses).map(|n| vec![n]))?;
     let mut fails = BTreeSet::new();
-    for ms in (0..from + 540_000).step_by(100) {
+    let mut made = Vec::new();
+    for ms in (0..until).step_by(100) {
         if ms % 5_000 == 0 {
-            for peer in 2..live {
-                if signed {
+            for peer in (2..=22).filter(|peer| *peer != crowd.live) {
+                if crowd.signed {
                     let announce = key(peer)?.sign_announce(ms + 1, gone.clone());
                     d.receive(at(ms), ATTACHMENT, &announce.as_announce().encode());
                 } else {
                     d.found(at(ms), ATTACHMENT, id(peer), gone.clone());
                 }
             }
-            if ms >= from {
-                d.receive(at(ms), ATTACHMENT, &announcement(live, ms + 1, "live")?);
+            if ms >= COMES_MS
+                && let Some(addrs) = word(ms)?
+            {
+                let announce = key(crowd.live)?.sign_announce(ms + 1, addrs);
+                d.receive(at(ms), ATTACHMENT, &announce.as_announce().encode());
             }
         }
         while let Some(&(due, peer)) = fails.first().filter(|(due, _)| *due <= ms) {
@@ -1454,32 +1476,109 @@ fn first_dial_past_the_dead(
         }
         d.handle_timeout(at(ms));
         for (peer, _) in dials(&drain(&mut d)) {
-            if peer == id(live) {
-                return Ok(Some(ms - from));
-            }
+            made.push((ms, peer));
             fails.insert((ms + DEAD_DIAL_MS, peer));
         }
     }
-    Ok(None)
+    Ok(made)
 }
 
-/// Twenty dead peers take the ten slots in two turns at most before a live one of a
-/// higher id has its own, however they became known.
+/// How long the live peer of each crowd, below or above the ids of those that are gone,
+/// waits for its first dial when it announces `word`.
+fn waits(word: Word) -> TestResult<Vec<(Crowd, Option<u64>)>> {
+    let mut waits = Vec::new();
+    for live in [2, 22] {
+        for addresses in [1, 2] {
+            for signed in [false, true] {
+                let crowd = Crowd {
+                    live,
+                    addresses,
+                    signed,
+                };
+                let made = dials_in(crowd, COMES_MS + 180_000, word)?;
+                let first = made.iter().find(|(_, peer)| *peer == id(live));
+                waits.push((crowd, first.map(|(ms, _)| ms - COMES_MS)));
+            }
+        }
+    }
+    Ok(waits)
+}
+
+/// Once each dead peer was tried, a live one that was not has the first slot that they give
+/// up, whatever its id and however the dead became known.
 #[test]
 fn dead_peers_of_lower_ids_do_not_keep_a_live_one_from_its_turn() -> TestResult {
-    let config = PeeringConfig::default();
-    assert_eq!(config.max_neighbors, 10);
-    for signed in [false, true] {
-        for addresses in [1, 2] {
-            let case = format!("signed: {signed}, addresses: {addresses}");
-            let waited = first_dial_past_the_dead(20, addresses, signed, 60_000)?
-                .ok_or_else(|| format!("never dialed, {case}"))?;
-            let turns = 2 * u64::from(addresses) * DEAD_DIAL_MS;
-            assert!(
-                waited <= config.select_hold_ms + turns,
-                "{waited} ms, {case}"
-            );
+    let hold = PeeringConfig::default().select_hold_ms;
+    for (crowd, waited) in waits(|_| Ok(Some(addrs("live")?)))? {
+        assert!(
+            waited.is_some_and(|ms| ms <= hold + crowd.turn_ms()),
+            "{waited:?} ms, {crowd:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A live peer that keeps coming back, because it has room again or was not heard for a
+/// while, keeps its place. A slot may free while it has no address, so it can miss a
+/// turn or two.
+#[test]
+fn a_peer_that_keeps_coming_back_keeps_its_turn_among_dead_ones() -> TestResult {
+    let words: [(&str, Word); 3] = [
+        ("an address, then none", |ms| {
+            let full = ms % 10_000 != 0;
+            Ok(Some(if full {
+                AddrList::default()
+            } else {
+                addrs("live")?
+            }))
+        }),
+        ("an address twice, then none", |ms| {
+            let full = ms % 15_000 == 10_000;
+            Ok(Some(if full {
+                AddrList::default()
+            } else {
+                addrs("live")?
+            }))
+        }),
+        ("heard again only after it expired", |ms| {
+            (ms % 20_000 == 0).then(|| addrs("live")).transpose()
+        }),
+    ];
+    let hold = PeeringConfig::default().select_hold_ms;
+    let mut late = Vec::new();
+    for (name, word) in words {
+        for (crowd, waited) in waits(word)? {
+            if waited.is_none_or(|ms| ms > hold + 3 * crowd.turn_ms()) {
+                late.push(format!("{name}: {waited:?} ms, {crowd:?}"));
+            }
         }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+    Ok(())
+}
+
+/// Twenty-one peers that all fail share ten slots in three turns, so none of them, of a
+/// low or a high id, waits longer than that for its next dial.
+#[test]
+fn every_peer_that_fails_is_dialed_again_in_its_turn() -> TestResult {
+    const UNTIL: u64 = 600_000;
+    let crowd = Crowd {
+        live: 22,
+        addresses: 1,
+        signed: true,
+    };
+    let made = dials_in(crowd, UNTIL, |_| Ok(Some(addrs("live")?)))?;
+    for peer in 2..=22 {
+        let of_peer = made.iter().filter(|(_, dialed)| *dialed == id(peer));
+        let mut times: Vec<u64> = of_peer.map(|(ms, _)| *ms).collect();
+        times.push(UNTIL);
+        assert!(
+            times.len() > 2
+                && times
+                    .windows(2)
+                    .all(|two| two[1] - two[0] <= 3 * crowd.turn_ms()),
+            "{peer} was dialed at {times:?}"
+        );
     }
     Ok(())
 }

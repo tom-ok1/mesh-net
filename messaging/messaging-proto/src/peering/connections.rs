@@ -39,6 +39,7 @@ pub(super) struct Connections {
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, InFlight>,
+    last_dialed: BTreeMap<DialTarget, Time>,
     tried: BTreeSet<FindingId>,
     rng: SplitMix64,
     adaptive: Option<Adaptive>,
@@ -60,6 +61,7 @@ impl Connections {
             statics: 0,
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            last_dialed: BTreeMap::new(),
             tried: BTreeSet::new(),
             rng,
         }
@@ -408,11 +410,11 @@ impl Connections {
         links: &Links,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let due: BTreeSet<(Time, DialTarget)> = self
+        let due: BTreeSet<(Option<Time>, DialTarget)> = self
             .targets
             .iter()
             .filter(|(_, schedule)| schedule.next_attempt <= now)
-            .map(|(target, schedule)| (schedule.next_attempt, *target))
+            .map(|(target, _)| (self.last_dialed.get(target).copied(), *target))
             .collect();
         for (_, target) in due {
             if !self.can_dial(target, known, links) {
@@ -444,6 +446,7 @@ impl Connections {
                 continue;
             };
             outputs.push_back(self.dial_peer(peer, attachment, addr, known));
+            self.last_dialed.insert(target, now);
             if let Some(adaptive) = &mut self.adaptive {
                 adaptive.dialed(now, peer);
             }
