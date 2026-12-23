@@ -2,7 +2,7 @@
 //! about them, which addresses of a statement it dials and for how long, and when it
 //! dials the static addresses, the seeds, of a network.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
@@ -508,57 +508,258 @@ fn a_newer_statement_replaces_the_addresses_of_the_one_before() -> TestResult {
     Ok(())
 }
 
-/// Node 3 states where it is, moves, states that, and is heard of no more until both
-/// statements have expired here. Then it is heard of again: `again` is the run, the number
-/// and the address of what it stated. Gives where it is dialed from then on.
-fn dialed_after(again: (u64, u64, &str)) -> TestResult<Vec<String>> {
-    let mut d = linked_beside_a_routed_network(1, 2, &[1, 2, 3], CONFIG)?;
-    let there = |addr: &str| table(&[(other_network(), &[addr], &[])]);
-    let before = [(1, 7, "first run"), (2, 5, "old"), (2, 9, "new")];
-    for (ms, (run, seq, addr)) in (10..).zip(before) {
-        d.states_in_run(run, at(ms), link(1), (3, seq, LIFETIME_MS), there(addr)?)?;
+/// What a node stated: the run, the number and the address on the other network.
+type Said<'a> = (u64, u64, &'a str);
+
+/// Node 1, linked to 2 on the default network, over which it hears what 3 said.
+struct Listener {
+    side: PeeringSide,
+    now: u64,
+    dialed: Vec<(u64, String)>,
+}
+
+impl Listener {
+    fn new() -> TestResult<Self> {
+        Ok(Self {
+            side: linked_beside_a_routed_network(1, 2, &[1, 2, 3], CONFIG)?,
+            now: 0,
+            dialed: Vec::new(),
+        })
     }
-    let fail = |d: &mut PeeringSide, now: Time| -> TestResult<Vec<String>> {
-        d.handle_timeout(now);
-        let dialed = dialed_at(&drain(d), id(3)).into_iter();
-        let dialed = dialed.map(|(_, addr)| Ok(String::from_utf8(addr)?));
-        let dialed = dialed.collect::<TestResult<Vec<_>>>()?;
-        for _ in &dialed {
-            d.dial_failed(now, DialTarget::Peer(elsewhere(id(3))));
+
+    fn hears(&mut self, (run, seq, addr): Said<'_>, lifetime_ms: u32) -> TestResult {
+        self.wait(10)?;
+        let networks = table(&[(other_network(), &[addr], &[])])?;
+        let statement = (3, seq, lifetime_ms);
+        self.side
+            .states_in_run(run, at(self.now), link(1), statement, networks)
+    }
+
+    /// Lets `ms` pass, in which each dial of 3 fails.
+    fn wait(&mut self, ms: u64) -> TestResult {
+        let until = self.now + ms;
+        while self.now < until {
+            self.now = (self.now + 100).min(until);
+            self.side.handle_timeout(at(self.now));
+            for (_, addr) in dialed_at(&drain(&mut self.side), id(3)) {
+                self.dialed.push((self.now, String::from_utf8(addr)?));
+                let target = DialTarget::Peer(elsewhere(id(3)));
+                self.side.dial_failed(at(self.now), target);
+            }
         }
-        Ok(dialed)
-    };
-    for ms in (100..200_000).step_by(100) {
-        fail(&mut d, at(ms))?;
+        Ok(())
     }
-    assert!(d.core.lsdb().all(|body| body.origin != id(3)));
-    let (run, seq, addr) = again;
-    let heard = at(200_000);
-    d.states_in_run(run, heard, link(1), (3, seq, LIFETIME_MS), there(addr)?)?;
-    let mut dialed = Vec::new();
-    for ms in (200_000..260_000).step_by(100) {
-        dialed.extend(fail(&mut d, at(ms))?);
+
+    /// When each round of dials but the first began, and at which address. The dials of one
+    /// round are a step apart.
+    fn rounds(&self) -> Vec<(u64, &str)> {
+        let next = self.dialed.iter().skip(1);
+        let pairs = self.dialed.iter().zip(next);
+        let starts = pairs.filter(|((before, _), (ms, _))| *ms > before + 200);
+        starts.map(|(_, (ms, addr))| (*ms, addr.as_str())).collect()
     }
-    dialed.dedup();
-    Ok(dialed)
+
+    /// The addresses 3 is dialed at in the next half minute, once the round under way and
+    /// the longest backoff are over.
+    fn dials(&mut self) -> TestResult<BTreeSet<String>> {
+        self.wait(2 * CONFIG.backoff_max_ms)?;
+        self.dialed.clear();
+        self.wait(30_000)?;
+        Ok(self.dialed.iter().map(|(_, addr)| addr.clone()).collect())
+    }
+}
+
+fn set(addrs: &[&str]) -> BTreeSet<String> {
+    addrs.iter().map(|addr| (*addr).to_owned()).collect()
+}
+
+/// Node 3 states where it is, starts again, states that, moves, and is heard of no more
+/// until every statement has expired here. Then it is heard of again. Gives where it is
+/// dialed from then on.
+fn dialed_after(again: Said<'_>) -> TestResult<BTreeSet<String>> {
+    let mut d = Listener::new()?;
+    for said in [(1, 7, "first run"), (2, 5, "old"), (2, 9, "new")] {
+        d.hears(said, 1)?;
+    }
+    d.wait(200_000)?;
+    assert!(d.side.core.lsdb().all(|body| body.origin != id(3)));
+    d.hears(again, LIFETIME_MS)?;
+    d.dials()
 }
 
 /// Signed statements can be played again. Once the newest has expired the link state takes
-/// any of them, and the addresses remembered stay those of the newest.
+/// any of them, and the addresses remembered stay those of the newest of each run.
 #[test]
 fn an_older_statement_played_again_does_not_replace_the_addresses_remembered() -> TestResult {
     for older in [(2, 5, "old"), (1, 7, "first run")] {
-        assert_eq!(dialed_after(older)?, ["new"], "{older:?}");
+        assert_eq!(
+            dialed_after(older)?,
+            set(&["first run", "new"]),
+            "{older:?}"
+        );
     }
     Ok(())
 }
 
 /// The numbers of a node start over in each run, so what a new run states counts with a
-/// lower number than the last one had.
+/// lower number than the last one had. Nothing tells it from an old run played again, so
+/// the address of the last run stays dialed too; within a run the older address goes.
 #[test]
 fn a_node_that_started_again_is_dialed_where_it_says_now() -> TestResult {
-    assert_eq!(dialed_after((3, 1, "moved"))?, ["moved"]);
-    assert_eq!(dialed_after((2, 10, "moved"))?, ["moved"]);
+    let both_runs = set(&["first run", "moved", "new"]);
+    assert_eq!(dialed_after((3, 1, "moved"))?, both_runs);
+    let one_run = set(&["first run", "moved"]);
+    assert_eq!(dialed_after((2, 10, "moved"))?, one_run);
+    Ok(())
+}
+
+/// A run stated while this node was away is played again, before and after the newest
+/// statement has expired here.
+#[test]
+fn a_run_never_heard_that_is_played_again_leaves_the_newest_address_dialed() -> TestResult {
+    for wait in [100, 200_000] {
+        let mut d = Listener::new()?;
+        d.hears((1, 7, "first"), LIFETIME_MS)?;
+        d.hears((3, 8, "new"), LIFETIME_MS)?;
+        d.wait(wait)?;
+        d.hears((2, 9, "old"), LIFETIME_MS)?;
+        assert_eq!(d.dials()?, set(&["first", "new", "old"]), "after {wait} ms");
+    }
+    Ok(())
+}
+
+/// Somebody plays the thirty runs before the newest again, over and over, five statements
+/// a second for ten minutes. Each round of dials begins with the newest address and
+/// has at most those of four runs, and the rounds stay a backoff apart.
+#[test]
+fn old_runs_played_again_without_end_neither_push_out_the_newest_nor_hurry_the_dials() -> TestResult
+{
+    let mut d = Listener::new()?;
+    d.hears((31, 1_000, "new"), 1)?;
+    d.wait(60_000)?;
+    d.dialed.clear();
+    let from = d.now;
+    let mut played = (0..60).cycle();
+    while d.now < from + 600_000 {
+        let nth = played.next().ok_or("no end")?;
+        let run = nth % 30 + 1;
+        let seq = run * 10 + nth / 30;
+        d.hears((run, seq, &format!("old {run} {seq}")), 1)?;
+        d.wait(190)?;
+    }
+    let rounds = d.rounds();
+    assert!(
+        rounds.iter().all(|(_, first)| *first == "new"),
+        "{rounds:?}"
+    );
+    let longest = rounds.windows(2).map(|two| two[1].0 - two[0].0).max();
+    assert!(longest <= Some(2 * CONFIG.backoff_max_ms), "{longest:?}");
+    let settled = rounds.iter().filter(|(ms, _)| *ms >= from + 60_000);
+    let settled = settled.count();
+    let backoffs = usize::try_from(540_000 / (CONFIG.backoff_max_ms / 2))?;
+    assert!(settled <= backoffs, "{settled} rounds in nine minutes");
+    let dials = d.dialed.len();
+    assert!(dials <= 4 * (rounds.len() + 1), "{dials} dials");
+    Ok(())
+}
+
+/// The clock of the node was set back, so its new run has lower numbers than the old ones
+/// played again after it. It stays dialed while fewer than three runs were heard since.
+#[test]
+fn a_run_with_a_clock_set_back_stays_dialed_through_two_runs_played_again() -> TestResult {
+    let mut d = Listener::new()?;
+    for said in [(1, 100, "a"), (2, 200, "b"), (3, 300, "c"), (4, 400, "d")] {
+        d.hears(said, 1)?;
+    }
+    d.wait(1_000)?;
+    for said in [(9, 1, "new"), (5, 50, "e"), (6, 60, "f")] {
+        d.hears(said, 1)?;
+        d.wait(1_000)?;
+    }
+    assert_eq!(d.dials()?, set(&["d", "e", "f", "new"]));
+    Ok(())
+}
+
+/// Of runs with the same number the first heard counts as the newest: those played again
+/// after it are bounded and hurry nothing.
+#[test]
+fn runs_with_the_same_number_are_bounded_too() -> TestResult {
+    let mut d = Listener::new()?;
+    for run in 1..=8 {
+        d.hears((run, 5, &format!("run {run}")), 1)?;
+        d.wait(1_000)?;
+    }
+    assert_eq!(d.dials()?, set(&["run 1", "run 6", "run 7", "run 8"]));
+    Ok(())
+}
+
+/// The same address in the statements of two runs is one dial, and it backs off. Both are
+/// heard between two dials, so the one dial is that of either.
+#[test]
+fn an_address_two_runs_state_is_dialed_as_one() -> TestResult {
+    let mut d = Listener::new()?;
+    for said in [(2, 20, "gone"), (3, 30, "same"), (1, 10, "same")] {
+        d.hears(said, 1)?;
+    }
+    assert_eq!(d.dials()?, set(&["gone", "same"]));
+    let rounds = d.rounds();
+    assert!(rounds.iter().all(|(_, first)| *first == "same"));
+    let shortest = rounds.windows(2).map(|two| two[1].0 - two[0].0).min();
+    assert!(shortest >= Some(CONFIG.backoff_max_ms / 2), "{shortest:?}");
+    Ok(())
+}
+
+/// Four runs are remembered and none answers, so the node waits the longest between
+/// dials. A fifth with the highest number is dialed soon all the same.
+#[test]
+fn a_new_run_is_dialed_soon_however_many_were_heard() -> TestResult {
+    let mut d = Listener::new()?;
+    for (run, addr) in (1..).zip(["a", "b", "c", "d"]) {
+        d.hears((run, run, addr), 1)?;
+    }
+    for (run, addr) in (5..).zip(["e", "f", "g"]) {
+        d.dials()?;
+        d.dialed.clear();
+        d.hears((run, run, addr), 1)?;
+        d.wait(CONFIG.backoff_min_ms + 400)?;
+        let dialed = d.dialed.iter().any(|(_, dialed)| dialed == addr);
+        assert!(dialed, "{:?}", d.dialed);
+    }
+    Ok(())
+}
+
+/// The first run after a clock was set back has a lower number than the last one, and no
+/// other was heard. It is dialed as soon as one with a higher number.
+#[test]
+fn a_run_with_a_clock_set_back_is_dialed_soon() -> TestResult {
+    let mut d = Listener::new()?;
+    d.hears((1, 100, "old"), 1)?;
+    d.dials()?;
+    d.dialed.clear();
+    d.hears((2, 1, "new"), 1)?;
+    d.wait(CONFIG.backoff_min_ms + 400)?;
+    assert!(
+        d.dialed.iter().any(|(_, addr)| addr == "new"),
+        "{:?}",
+        d.dialed
+    );
+    Ok(())
+}
+
+/// Each run is remembered for a day from its own last statement.
+#[test]
+fn a_run_is_forgotten_a_day_after_its_last_statement() -> TestResult {
+    let mut d = Listener::new()?;
+    d.hears((1, 1, "first"), 1)?;
+    d.wait(DAY_MS / 2)?;
+    d.hears((2, 2, "second"), 1)?;
+    d.hears((1, 1, "first"), 1)?;
+    assert_eq!(d.dials()?, set(&["first", "second"]));
+    d.wait(DAY_MS / 2 - 30_000)?;
+    assert_eq!(d.dials()?, set(&["second"]));
+    d.wait(DAY_MS / 2)?;
+    assert_eq!(d.dials()?, set(&[]));
+    assert_eq!(d.side.known().filter(|node| **node == id(3)).count(), 0);
     Ok(())
 }
 

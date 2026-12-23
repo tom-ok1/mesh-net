@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -14,7 +13,7 @@ use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;
 
 const STATED_EXPIRY_MS: u64 = 24 * 60 * 60 * 1_000;
-const PAST_RUNS: usize = 8;
+const REMEMBERED_RUNS: usize = 4;
 
 type PerAttachment = (NodeId, AttachmentId);
 
@@ -165,7 +164,7 @@ impl Finding {
     fn expires_at(&self, source: Source, config: &PeeringConfig) -> Time {
         self.heard.last.plus_millis(match source {
             Source::Beacon(_) => config.expiry_ms,
-            Source::Statement => STATED_EXPIRY_MS,
+            Source::Statement { .. } => STATED_EXPIRY_MS,
         })
     }
 }
@@ -173,7 +172,23 @@ impl Finding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     Beacon(AttachmentId),
-    Statement,
+    Statement { run: u64 },
+}
+
+impl Source {
+    fn beacon(self) -> Option<AttachmentId> {
+        match self {
+            Source::Beacon(attachment) => Some(attachment),
+            Source::Statement { .. } => None,
+        }
+    }
+
+    fn run(self) -> Option<u64> {
+        match self {
+            Source::Beacon(_) => None,
+            Source::Statement { run } => Some(run),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +211,7 @@ pub(super) struct Known {
     announced: BTreeMap<PeerOn, BTreeMap<AttachmentId, Heard>>,
     found: BTreeMap<PeerOn, BTreeMap<Source, Finding>>,
     findings: u64,
+    runs: BTreeMap<NodeId, HeardRuns>,
 }
 
 impl Known {
@@ -253,20 +269,22 @@ impl Known {
     }
 
     pub(super) fn addresses(&self, peer: PeerOn, announced_too: bool) -> VecDeque<Address> {
+        let highest = self.runs.get(&peer.peer).and_then(HeardRuns::highest);
         let announced = self.announced.get(&peer).filter(|_| announced_too);
         let announced = announced
             .into_iter()
             .flatten()
-            .map(|(attachment, heard)| (*attachment, heard, None));
-        let mut heard: Vec<_> = announced
-            .chain(
-                self.found(peer)
-                    .map(|(attachment, finding)| (attachment, &finding.heard, Some(&finding.ids))),
-            )
-            .collect();
-        heard.sort_by_key(|(attachment, heard, _)| (Reverse(heard.last), *attachment));
+            .map(|(attachment, heard)| (false, *attachment, heard, None));
+        let found = self.found(peer).map(|(source, attachment, finding)| {
+            let outnumbered = source.run().is_some_and(|run| Some(run) != highest);
+            (outnumbered, attachment, &finding.heard, Some(&finding.ids))
+        });
+        let mut heard: Vec<_> = announced.chain(found).collect();
+        heard.sort_by_key(|(outnumbered, attachment, heard, _)| {
+            (*outnumbered, Reverse(heard.last), *attachment)
+        });
         let mut addresses: VecDeque<Address> = VecDeque::new();
-        for (attachment, heard, ids) in heard {
+        for (_, attachment, heard, ids) in heard {
             for addr in heard.addrs.as_slice() {
                 let finding = ids.and_then(|ids| ids.get(addr)).copied();
                 let named = addresses
@@ -286,20 +304,18 @@ impl Known {
         addresses
     }
 
-    fn found(&self, peer: PeerOn) -> impl Iterator<Item = (AttachmentId, &Finding)> {
+    fn found(&self, peer: PeerOn) -> impl Iterator<Item = (Source, AttachmentId, &Finding)> {
         let on = self.found.get(&peer).into_iter().flatten();
         on.filter_map(move |(source, finding)| {
-            let attachment = match source {
-                Source::Beacon(attachment) => *attachment,
-                Source::Statement => self.attachment_on(peer.network)?,
-            };
-            Some((attachment, finding))
+            let attachment = source.beacon();
+            let attachment = attachment.or_else(|| self.attachment_on(peer.network))?;
+            Some((*source, attachment, finding))
         })
     }
 
     pub(super) fn findings_of(&self, peer: PeerOn) -> impl Iterator<Item = FindingId> {
         self.found(peer)
-            .flat_map(|(_, finding)| finding.ids.values().copied())
+            .flat_map(|(_, _, finding)| finding.ids.values().copied())
     }
 
     pub(super) fn findings(&self) -> BTreeSet<FindingId> {
@@ -310,25 +326,32 @@ impl Known {
             .collect()
     }
 
-    fn hold_finding(&mut self, now: Time, source: Source, peer: PeerOn, addrs: AddrList) -> Found {
+    fn hold_finding(
+        &mut self,
+        now: Time,
+        source: Source,
+        peer: PeerOn,
+        addrs: AddrList,
+        hurried: bool,
+    ) -> Found {
         let found = if self.is_found(peer) {
             Found::Again
         } else {
             Found::First
         };
         let on = self.found.entry(peer).or_default();
-        let before = on
+        let mut ids = on
             .remove(&source)
             .map(|finding| finding.ids)
             .unwrap_or_default();
-        let mut ids = BTreeMap::new();
-        for addr in addrs.as_slice() {
-            ids.entry(addr.clone()).or_insert_with(|| {
-                before.get(addr).copied().unwrap_or_else(|| {
+        ids.retain(|addr, _| addrs.as_slice().contains(addr));
+        if hurried {
+            for addr in addrs.as_slice() {
+                ids.entry(addr.clone()).or_insert_with(|| {
                     self.findings += 1;
                     FindingId(self.findings)
-                })
-            });
+                });
+            }
         }
         on.insert(
             source,
@@ -354,10 +377,7 @@ impl Known {
 
     pub(super) fn latest_attachment(&self, peer: PeerOn) -> Option<AttachmentId> {
         let found = self.found.get(&peer).into_iter().flatten();
-        let found = found.filter_map(|(source, finding)| match source {
-            Source::Beacon(attachment) => Some((*attachment, &finding.heard)),
-            Source::Statement => None,
-        });
+        let found = found.filter_map(|(source, finding)| Some((source.beacon()?, &finding.heard)));
         self.announced
             .get(&peer)
             .into_iter()
@@ -394,41 +414,47 @@ pub(super) enum Found {
 }
 
 #[derive(Debug)]
-struct Latest {
+struct HeardRun {
     run: u64,
     seq: u64,
-    past_runs: VecDeque<u64>,
     at: Time,
 }
 
-impl Latest {
-    fn new(now: Time, statement: &Statement) -> Self {
-        Self {
-            run: statement.run,
-            seq: statement.seq,
-            past_runs: VecDeque::new(),
-            at: now,
-        }
+#[derive(Debug, Default)]
+struct HeardRuns(VecDeque<HeardRun>);
+
+#[derive(Debug)]
+struct Newer {
+    forgotten_run: Option<u64>,
+    hurried: bool,
+}
+
+impl HeardRuns {
+    fn highest(&self) -> Option<u64> {
+        let from_the_last = self.0.iter().rev();
+        from_the_last
+            .max_by_key(|held| held.seq)
+            .map(|held| held.run)
     }
 
-    fn is_before(&self, statement: &Statement) -> bool {
-        if statement.run == self.run {
-            statement.seq > self.seq
-        } else {
-            !self.past_runs.contains(&statement.run)
+    fn hear(&mut self, now: Time, run: u64, seq: u64) -> Option<Newer> {
+        let stale = |held: &HeardRun| held.run == run && held.seq >= seq;
+        if self.0.iter().any(stale) {
+            return None;
         }
-    }
-
-    fn advance(&mut self, now: Time, statement: &Statement) {
-        if statement.run != self.run {
-            self.past_runs.push_back(self.run);
-            if self.past_runs.len() > PAST_RUNS {
-                self.past_runs.pop_front();
-            }
-        }
-        self.run = statement.run;
-        self.seq = statement.seq;
-        self.at = now;
+        self.0.retain(|held| held.run != run);
+        self.0.push_back(HeardRun { run, seq, at: now });
+        let highest = self.highest();
+        let hurried = highest == Some(run) || self.0.len() < REMEMBERED_RUNS;
+        let full = self.0.len() > REMEMBERED_RUNS;
+        let outnumbered = |held: &HeardRun| full && Some(held.run) != highest;
+        let forgotten = self.0.iter().position(outnumbered);
+        let forgotten = forgotten.and_then(|oldest| self.0.remove(oldest));
+        let forgotten_run = forgotten.map(|held| held.run);
+        Some(Newer {
+            forgotten_run,
+            hurried,
+        })
     }
 }
 
@@ -447,7 +473,6 @@ pub(super) struct Announcements {
     sent: BTreeMap<AttachmentId, Vec<u8>>,
     announced_full: BTreeSet<NetworkName>,
     known: Known,
-    latest: BTreeMap<NodeId, Latest>,
     seen: BTreeMap<PerAttachment, Seen>,
     pacing: Pacing,
     signature_checks: u64,
@@ -471,7 +496,6 @@ impl Announcements {
             sent: BTreeMap::new(),
             announced_full: BTreeSet::new(),
             known: Known::default(),
-            latest: BTreeMap::new(),
             seen: BTreeMap::new(),
             pacing: Pacing::new(now),
             signature_checks: 0,
@@ -632,37 +656,38 @@ impl Announcements {
             return None;
         }
         let source = Source::Beacon(attachment);
-        Some((peer, self.known.hold_finding(now, source, peer, addrs)))
+        Some((
+            peer,
+            self.known.hold_finding(now, source, peer, addrs, true),
+        ))
     }
 
     pub(super) fn stated(&mut self, now: Time, statement: Statement) -> Stated {
         let mut stated = Stated::default();
-        match self.latest.entry(statement.origin) {
-            Entry::Vacant(unheard) => {
-                unheard.insert(Latest::new(now, &statement));
-            }
-            Entry::Occupied(mut latest) if latest.get().is_before(&statement) => {
-                latest.get_mut().advance(now, &statement);
-            }
-            Entry::Occupied(_) => return stated,
-        }
         let Statement {
             origin: peer,
+            run,
+            seq,
             networks,
-            ..
         } = statement;
-        let held: Vec<PeerOn> = self
-            .known
-            .found
-            .iter()
-            .filter(|(on, sources)| on.peer == peer && sources.contains_key(&Source::Statement))
-            .map(|(on, _)| *on)
+        let runs = self.known.runs.entry(peer).or_default();
+        let Some(newer) = runs.hear(now, run, seq) else {
+            return stated;
+        };
+        let source = Source::Statement { run };
+        let of_peer = self.known.found.iter().filter(|(on, _)| on.peer == peer);
+        let gone: Vec<(PeerOn, Source)> = of_peer
+            .flat_map(|(on, sources)| sources.keys().map(|held| (*on, *held)))
+            .filter(|(on, held)| {
+                let still = networks.get(&on.network);
+                let stated_no_more = still.is_none_or(|addrs| addrs.as_slice().is_empty());
+                held.run().is_some_and(|held| {
+                    Some(held) == newer.forgotten_run || (held == run && stated_no_more)
+                })
+            })
             .collect();
-        for on in held {
-            let still = networks.get(&on.network);
-            if still.is_none_or(|addrs| addrs.as_slice().is_empty()) {
-                stated.forgot |= self.known.forget_found(on, Source::Statement);
-            }
+        for (on, held) in gone {
+            stated.forgot |= self.known.forget_found(on, held);
         }
         for (network, addrs) in networks {
             if addrs.as_slice().is_empty() {
@@ -670,13 +695,15 @@ impl Announcements {
             }
             let on = PeerOn { peer, network };
             let sources = self.known.found.get_mut(&on);
-            if let Some(held) = sources.and_then(|on| on.get_mut(&Source::Statement))
+            if let Some(held) = sources.and_then(|on| on.get_mut(&source))
                 && held.heard.addrs == addrs
             {
                 held.heard.last = now;
                 continue;
             }
-            let found = self.known.hold_finding(now, Source::Statement, on, addrs);
+            let found = self
+                .known
+                .hold_finding(now, source, on, addrs, newer.hurried);
             if self.known.is_on(network) {
                 stated.found.push((on, found));
             }
@@ -687,7 +714,7 @@ impl Announcements {
     #[must_use]
     pub(super) fn expire_unlinked(&mut self, now: Time, peer: PeerOn) -> bool {
         for (source, finding) in self.known.found.get_mut(&peer).into_iter().flatten() {
-            if *source != Source::Statement {
+            if source.beacon().is_some() {
                 finding.heard.last = finding.heard.last.max(now);
             }
         }
@@ -742,8 +769,11 @@ impl Announcements {
     #[must_use]
     pub(super) fn expire(&mut self, now: Time, linked: impl Fn(PeerOn) -> bool) -> bool {
         let config = self.config;
-        self.latest
-            .retain(|_, latest| now.millis_since(latest.at) < STATED_EXPIRY_MS);
+        self.known.runs.retain(|_, runs| {
+            runs.0
+                .retain(|held| now.millis_since(held.at) < STATED_EXPIRY_MS);
+            !runs.0.is_empty()
+        });
         let before = (self.known.announced.len(), self.known.found.len());
         self.known.announced.retain(|peer, on| {
             let fresh = |heard: &Heard| now.millis_since(heard.last) < config.expiry_ms;
@@ -756,7 +786,7 @@ impl Announcements {
         self.known.found.retain(|peer, on| {
             on.retain(|source, finding| {
                 now < finding.expires_at(*source, &config)
-                    || (*source != Source::Statement && linked(*peer))
+                    || (source.beacon().is_some() && linked(*peer))
             });
             !on.is_empty()
         });
@@ -772,7 +802,7 @@ impl Announcements {
         });
         let found = self.known.found.iter().flat_map(|(peer, on)| {
             on.iter().map(|(source, finding)| {
-                let a_link_holds_it = *source != Source::Statement;
+                let a_link_holds_it = source.beacon().is_some();
                 let expires_at = finding.expires_at(*source, &self.config);
                 (*peer, expires_at, a_link_holds_it)
             })
