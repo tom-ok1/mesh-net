@@ -338,6 +338,9 @@ impl Connections {
             self.serves.entry(rival).or_default().extend(served);
             return None;
         }
+        if let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer)) {
+            schedule.has_linked = true;
+        }
         let stable = link
             .adjacent_at
             .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms);
