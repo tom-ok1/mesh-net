@@ -508,6 +508,60 @@ fn a_newer_statement_replaces_the_addresses_of_the_one_before() -> TestResult {
     Ok(())
 }
 
+/// Node 3 states where it is, moves, states that, and is heard of no more until both
+/// statements have expired here. Then it is heard of again: `again` is the run, the number
+/// and the address of what it stated. Gives where it is dialed from then on.
+fn dialed_after(again: (u64, u64, &str)) -> TestResult<Vec<String>> {
+    let mut d = linked_beside_a_routed_network(1, 2, &[1, 2, 3], CONFIG)?;
+    let there = |addr: &str| table(&[(other_network(), &[addr], &[])]);
+    let before = [(1, 7, "first run"), (2, 5, "old"), (2, 9, "new")];
+    for (ms, (run, seq, addr)) in (10..).zip(before) {
+        d.states_in_run(run, at(ms), link(1), (3, seq, LIFETIME_MS), there(addr)?)?;
+    }
+    let fail = |d: &mut PeeringSide, now: Time| -> TestResult<Vec<String>> {
+        d.handle_timeout(now);
+        let dialed = dialed_at(&drain(d), id(3)).into_iter();
+        let dialed = dialed.map(|(_, addr)| Ok(String::from_utf8(addr)?));
+        let dialed = dialed.collect::<TestResult<Vec<_>>>()?;
+        for _ in &dialed {
+            d.dial_failed(now, DialTarget::Peer(elsewhere(id(3))));
+        }
+        Ok(dialed)
+    };
+    for ms in (100..200_000).step_by(100) {
+        fail(&mut d, at(ms))?;
+    }
+    assert!(d.core.lsdb().all(|body| body.origin != id(3)));
+    let (run, seq, addr) = again;
+    let heard = at(200_000);
+    d.states_in_run(run, heard, link(1), (3, seq, LIFETIME_MS), there(addr)?)?;
+    let mut dialed = Vec::new();
+    for ms in (200_000..260_000).step_by(100) {
+        dialed.extend(fail(&mut d, at(ms))?);
+    }
+    dialed.dedup();
+    Ok(dialed)
+}
+
+/// Signed statements can be played again. Once the newest has expired the link state takes
+/// any of them, and the addresses remembered stay those of the newest.
+#[test]
+fn an_older_statement_played_again_does_not_replace_the_addresses_remembered() -> TestResult {
+    for older in [(2, 5, "old"), (1, 7, "first run")] {
+        assert_eq!(dialed_after(older)?, ["new"], "{older:?}");
+    }
+    Ok(())
+}
+
+/// The numbers of a node start over in each run, so what a new run states counts with a
+/// lower number than the last one had.
+#[test]
+fn a_node_that_started_again_is_dialed_where_it_says_now() -> TestResult {
+    assert_eq!(dialed_after((3, 1, "moved"))?, ["moved"]);
+    assert_eq!(dialed_after((2, 10, "moved"))?, ["moved"]);
+    Ok(())
+}
+
 /// The peer says the same address in its announcement and its statement.
 #[test]
 fn an_address_both_announced_and_stated_is_dialed_once_a_round() -> TestResult {

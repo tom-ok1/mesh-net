@@ -205,11 +205,24 @@ impl PeeringSide {
         &mut self,
         now: Time,
         link: LinkId,
+        statement: (u8, u64, u32),
+        networks: NetworkTable,
+    ) -> TestResult {
+        self.states_in_run(1, now, link, statement, networks)
+    }
+
+    /// Like [`states`](Self::states), in run `run` of the seed.
+    fn states_in_run(
+        &mut self,
+        run: u64,
+        now: Time,
+        link: LinkId,
         (origin, seq, lifetime_ms): (u8, u64, u32),
         networks: NetworkTable,
     ) -> TestResult {
         let given = *self.given.get(&link).ok_or("no such link")?;
-        let lsa = key(origin)?.sign_lsa(seq, 1, networks, Subscriptions::default(), lifetime_ms);
+        let nothing = Subscriptions::default();
+        let lsa = key(origin)?.sign_lsa(seq, run, networks, nothing, lifetime_ms);
         let frame = Frame::Lsa(lsa.into_lsa());
         self.core.receive(now, given, &frame.encode());
         Ok(())

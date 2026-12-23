@@ -497,9 +497,8 @@ impl Core {
                     ended.push(link);
                     self.outputs.push_back(CoreOutput::Close { link, reason });
                 }
-                node::Output::Stated { origin, networks } => {
-                    self.peering
-                        .stated(now, origin, networks, self.node.links());
+                node::Output::Stated(statement) => {
+                    self.peering.stated(now, statement, self.node.links());
                 }
                 node::Output::Event(event) => self.events.push_back(event),
                 node::Output::Diagnostic(diagnostic) => {

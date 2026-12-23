@@ -15,7 +15,7 @@ use model::{AttachmentId, DialFailure, NetworkName, PeerCandidate};
 use self::announcements::{Announcements, Found};
 use self::connections::Connections;
 use crate::core::Refused;
-use crate::node::{CloseReason, Link, LinkId, Links, Surroundings};
+use crate::node::{CloseReason, Link, LinkId, Links, Statement, Surroundings};
 use crate::rng::SplitMix64;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
@@ -285,14 +285,8 @@ impl Peering {
         self.announcements.known().attached()
     }
 
-    pub(crate) fn stated(
-        &mut self,
-        now: Time,
-        origin: NodeId,
-        networks: BTreeMap<NetworkName, AddrList>,
-        links: &Links,
-    ) {
-        let stated = self.announcements.stated(now, origin, networks);
+    pub(crate) fn stated(&mut self, now: Time, statement: Statement, links: &Links) {
+        let stated = self.announcements.stated(now, statement);
         if stated.forgot {
             self.connections.reselect(now, self.announcements.known());
         }

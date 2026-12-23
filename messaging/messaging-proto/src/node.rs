@@ -79,16 +79,32 @@ pub enum CloseReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
-    Close {
-        link: LinkId,
-        reason: CloseReason,
-    },
+    Close { link: LinkId, reason: CloseReason },
     Event(Event),
     Diagnostic(Diagnostic),
-    Stated {
-        origin: NodeId,
-        networks: BTreeMap<NetworkName, AddrList>,
-    },
+    Stated(Statement),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Statement {
+    pub(crate) origin: NodeId,
+    pub(crate) run: u64,
+    pub(crate) seq: u64,
+    pub(crate) networks: BTreeMap<NetworkName, AddrList>,
+}
+
+impl Statement {
+    fn of(body: &LsaBody) -> Self {
+        let networks = body.networks.iter();
+        Self {
+            origin: body.origin,
+            run: body.run,
+            seq: body.seq,
+            networks: networks
+                .map(|(name, network)| (name, network.addrs.clone()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -739,16 +755,8 @@ impl Node {
             lsa: verified,
         };
         self.flood(now, &entry, self.links.peer(from));
-        self.outputs.push_back(Output::Stated {
-            origin,
-            networks: entry
-                .lsa
-                .body()
-                .networks
-                .iter()
-                .map(|(name, network)| (name, network.addrs.clone()))
-                .collect(),
-        });
+        self.outputs
+            .push_back(Output::Stated(Statement::of(entry.lsa.body())));
         self.lsdb.insert(origin, entry);
         self.hear_statement_of(origin);
         self.recompute_routes();
