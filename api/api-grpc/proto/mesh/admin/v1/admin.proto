@@ -232,7 +232,9 @@ message Link {
   // `fast_contacts` is on. A route takes the links whose costs add up to the least.
   uint32 cost = 7;
   // The round-trip time the cost is made from, in microseconds: the shortest of the
-  // last seconds, measured on Hellos. Absent until it was measured.
+  // last half minute, measured on Hellos in whole milliseconds, so 0 is less than one.
+  // Absent until it was measured. `transport.rtt_us` is another measure, which the
+  // node's own traffic raises.
   optional uint64 rtt_us = 8;
   // This node has heard the peer's Hello on it.
   bool heard = 9;

@@ -1039,6 +1039,8 @@ async fn a_link_refused_at_the_neighbour_limit_warns_and_the_refused_end_closes(
     Ok(())
 }
 
+/// The first failure warns, and those after it say the same at DEBUG: a seed is dialed again
+/// from every interface for as long as it does not answer there.
 #[tokio::test(start_paused = true)]
 async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestResult {
     let (capture, _guard) = Capture::install();
@@ -1050,9 +1052,11 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
     let seen = capture.seen();
     let failed: Vec<_> = seen.events_saying("dial failed").collect();
     assert!(failed.len() >= 2, "the dial was not retried: {failed:?}");
-    for event in failed {
-        assert_eq!(event.level, Level::WARN);
+    for (time, event) in failed.into_iter().enumerate() {
+        let level = if time == 0 { Level::WARN } else { Level::DEBUG };
+        assert_eq!(event.level, level, "failure {time} of one address");
         assert_eq!(event.field("reason"), Some("transport"));
+        assert!(event.field("error").is_some(), "{event:?}");
         let dial = &seen.spans[event.span.expect("a failed dial outside any span")];
         assert_eq!((dial.name, dial.field("source")), ("dial", Some("static")));
         assert!(dial.closed, "a failed dial kept its span open");

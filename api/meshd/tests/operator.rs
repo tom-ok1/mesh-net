@@ -1026,7 +1026,7 @@ async fn seeded(dir: &Scratch, more_of_a: &str) -> TestResult<([Daemon; 2], [Str
     let b = dir.listening("b", b_port, &fast_from(&[a_port]))?;
     let mut daemons = [
         Daemon::run(&["--config", &a], None)?,
-        Daemon::run(&["--config", &b], None)?,
+        Daemon::run(&["--config", &b], Some("messaging_runtime=debug,info"))?,
     ];
     for daemon in &mut daemons {
         daemon.listen().await?;
