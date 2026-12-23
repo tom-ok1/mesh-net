@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use messaging_wire::{
-    AddrList, CapacityError, ChannelId, ChannelStamp, Class, Cost, Data, DecodeErrorKind, Frame,
-    Hello, Lsa, LsaBody, LsaRequest, MAX_ADDR_LEN, MAX_ANNOUNCE_ADDRS, MAX_FRAME_LEN,
-    MAX_NEIGHBORS, MAX_NETWORKS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshId,
-    NeighborList, NetworkName, NetworkStatement, NetworkTable, NodeId, Offer, Pattern, Payload,
-    Publish, PublishBody, RequestId, Round, Signature, Subscriptions, Topic, VERSION,
+    AddrList, AttachmentId, AttachmentStatement, AttachmentTable, CapacityError, ChannelId,
+    ChannelStamp, Class, Cost, Data, DecodeErrorKind, Echo, Frame, Hello, Lsa, LsaBody, LsaRequest,
+    MAX_ADDR_LEN, MAX_ANNOUNCE_ADDRS, MAX_ATTACHMENTS, MAX_FRAME_LEN, MAX_NEIGHBORS,
+    MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshId, NodeId, Offer, Origin, Pattern,
+    Payload, Publish, PublishBody, RequestId, Round, Signature, StatedLink, Subscriptions, Topic,
+    VERSION,
 };
 use proptest::prelude::*;
 
@@ -48,115 +49,122 @@ fn subscriptions() -> impl Strategy<Value = Subscriptions> {
         .prop_filter_map("patterns fit", |patterns| Subscriptions::new(patterns).ok())
 }
 
-/// A table of the network `default`, at the default cost and without an address, on
-/// which the node has `neighbors`.
-fn on_default(neighbors: NeighborList) -> Result<NetworkTable, CapacityError> {
-    NetworkTable::new(BTreeMap::from([(
-        NetworkName::DEFAULT,
-        NetworkStatement {
-            neighbors,
-            ..NetworkStatement::default()
+/// A Hello of a node that has nothing to say but that it is there.
+const BARE: Hello = Hello {
+    heard: false,
+    sent: 0,
+    echo: None,
+    origin: None,
+    release: None,
+};
+
+fn on(raw: u32) -> AttachmentId {
+    AttachmentId::from_raw(raw)
+}
+
+type Links = BTreeMap<(NodeId, AttachmentId), Cost>;
+
+/// A table of one attachment, without an address, that has `links`.
+fn on_only(links: Links) -> Result<AttachmentTable, CapacityError> {
+    AttachmentTable::new(BTreeMap::from([(
+        AttachmentId::ONLY,
+        AttachmentStatement {
+            links,
+            ..AttachmentStatement::default()
         },
     )]))
 }
 
-fn network_name() -> impl Strategy<Value = NetworkName> {
-    prop_oneof![
-        Just("a".to_owned()),
-        Just("abcdefghijklmno".to_owned()),
-        "[a-z0-9-]{1,15}"
-    ]
-    .prop_filter_map("the name is valid", |name| NetworkName::new(&name).ok())
+/// Few enough numbers that links and attachments that differ in one part only are common.
+fn attachment() -> impl Strategy<Value = AttachmentId> {
+    prop_oneof![0_u32..4, any::<u32>()].prop_map(AttachmentId::from_raw)
 }
 
-fn neighbors() -> impl Strategy<Value = NeighborList> {
-    proptest::collection::vec((node_id(), any::<bool>()), 0..20).prop_filter_map(
-        "neighbors fit",
-        |pairs| {
-            let mut list = NeighborList::new(pairs.iter().map(|(id, _)| *id)).ok()?;
-            for (id, _) in pairs.iter().filter(|(_, degraded)| *degraded) {
-                list.mark_degraded(*id);
-            }
-            Some(list)
-        },
-    )
+fn cost() -> impl Strategy<Value = Cost> {
+    (1..=u16::MAX).prop_filter_map("a cost is not 0", |raw| Cost::new(raw).ok())
 }
 
-fn network() -> impl Strategy<Value = NetworkStatement> {
+fn links(size: std::ops::Range<usize>) -> impl Strategy<Value = Links> {
+    let peer = prop_oneof![(0_u16..4).prop_map(NodeId::from_raw), node_id()];
+    proptest::collection::btree_map((peer, attachment()), cost(), size)
+}
+
+fn statement() -> impl Strategy<Value = AttachmentStatement> {
     let addrs = proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..20), 0..5);
-    (1_u16..=1_000, addrs, neighbors()).prop_filter_map(
-        "the network fits",
-        |(cost, addrs, neighbors)| {
-            Some(NetworkStatement {
-                cost: Cost::new(cost).ok()?,
-                addrs: AddrList::new(addrs).ok()?,
-                neighbors,
-            })
-        },
-    )
-}
-
-fn networks() -> impl Strategy<Value = NetworkTable> {
-    proptest::collection::btree_map(network_name(), network(), 0..4)
-        .prop_filter_map("the table fits", |networks| {
-            NetworkTable::new(networks).ok()
+    (addrs, links(0..20)).prop_filter_map("the addresses fit", |(addrs, links)| {
+        Some(AttachmentStatement {
+            addrs: AddrList::new(addrs).ok()?,
+            links,
         })
+    })
 }
 
-fn lsa_frame(neighbors: Vec<NodeId>) -> Result<Frame, CapacityError> {
-    marked_lsa(neighbors, &[])
+fn attachments() -> impl Strategy<Value = AttachmentTable> {
+    proptest::collection::btree_map(attachment(), statement(), 0..4)
+        .prop_filter_map("the table fits", |table| AttachmentTable::new(table).ok())
 }
 
-/// Like [`lsa_frame`], with the links to `degraded` marked.
-fn marked_lsa(neighbors: Vec<NodeId>, degraded: &[NodeId]) -> Result<Frame, CapacityError> {
-    let mut neighbors = NeighborList::new(neighbors)?;
-    for id in degraded {
-        neighbors.mark_degraded(*id);
-    }
-    Ok(lsa_of(on_default(neighbors)?))
+/// An LSA with a link at the default cost to the attachment 0 of each of `peers`.
+fn lsa_frame(peers: Vec<NodeId>) -> Result<Frame, CapacityError> {
+    let links = peers
+        .into_iter()
+        .map(|peer| ((peer, AttachmentId::ONLY), Cost::DEFAULT));
+    Ok(lsa_of(on_only(links.collect())?))
 }
 
-fn lsa_of(networks: NetworkTable) -> Frame {
+fn lsa_of(attachments: AttachmentTable) -> Frame {
     Frame::Lsa(Lsa {
         lifetime_ms: 120_000,
         body: LsaBody {
             origin: id(9),
             seq: 3,
             run: 4,
-            networks,
+            attachments,
             subscriptions: Subscriptions::default(),
         },
         signature: Signature::from_bytes([5; 64]),
     })
 }
 
-fn frame() -> impl Strategy<Value = Frame> {
-    let offer = || any::<u32>().prop_map(Offer::from_raw);
-    let hello = prop_oneof![
+fn offer() -> impl Strategy<Value = Offer> {
+    any::<u32>().prop_map(Offer::from_raw)
+}
+
+fn hello() -> impl Strategy<Value = Frame> {
+    let heard_and_release = prop_oneof![
         any::<bool>().prop_map(|heard| (heard, None)),
         offer().prop_map(|offer| (true, Some(offer))),
-    ]
-    .prop_flat_map(|(heard, release)| {
-        any::<Option<u64>>().prop_map(move |run| {
+    ];
+    let echo = any::<Option<(u16, u16)>>()
+        .prop_map(|echo| echo.map(|(sent, held_ms)| Echo { sent, held_ms }));
+    let origin = proptest::option::of((any::<u64>(), attachment()))
+        .prop_map(|origin| origin.map(|(run, attachment)| Origin { run, attachment }));
+    (heard_and_release, any::<u16>(), echo, origin).prop_map(
+        |((heard, release), sent, echo, origin)| {
             Frame::Hello(Hello {
                 heard,
-                run,
+                sent,
+                echo,
+                origin,
                 release,
             })
-        })
-    });
+        },
+    )
+}
+
+fn frame() -> impl Strategy<Value = Frame> {
     let drained =
         (offer(), offer()).prop_map(|(lower, higher)| Frame::Drained(Round { lower, higher }));
     let lsa = (
         any::<u32>(),
         node_id(),
         (any::<u64>(), any::<u64>()),
-        networks(),
+        attachments(),
         subscriptions(),
         any::<[u8; 32]>(),
     )
         .prop_map(
-            |(lifetime_ms, origin, (seq, run), networks, subscriptions, sig_half)| {
+            |(lifetime_ms, origin, (seq, run), attachments, subscriptions, sig_half)| {
                 let mut sig = [0u8; 64];
                 sig[..32].copy_from_slice(&sig_half);
                 Frame::Lsa(Lsa {
@@ -165,7 +173,7 @@ fn frame() -> impl Strategy<Value = Frame> {
                         origin,
                         seq,
                         run,
-                        networks,
+                        attachments,
                         subscriptions,
                     },
                     signature: Signature::from_bytes(sig),
@@ -225,7 +233,7 @@ fn frame() -> impl Strategy<Value = Frame> {
             })
         },
     );
-    prop_oneof![hello, lsa, data, publish, lsa_request, drained]
+    prop_oneof![hello(), lsa, data, publish, lsa_request, drained]
 }
 
 fn class() -> impl Strategy<Value = Class> {
@@ -330,28 +338,53 @@ proptest! {
     }
 
     #[test]
-    fn neighbor_list_is_sorted_and_deduplicated(ns in proptest::collection::vec(node_id(), 0..64)) {
-        let list = NeighborList::new(ns.clone()).unwrap();
-        prop_assert!(list.as_slice().windows(2).all(|w| w[0] < w[1]));
-        for n in &ns {
-            prop_assert!(list.contains(n));
+    fn stated_links_are_sorted_and_every_one_is_kept_with_its_cost(
+        given in proptest::collection::vec(((node_id(), attachment()), cost()), 0..64),
+    ) {
+        let links: Links = given.iter().copied().collect();
+        let table = on_only(links.clone()).unwrap();
+        let held: Vec<StatedLink> = table.get(AttachmentId::ONLY).unwrap().links().collect();
+        let ends: Vec<_> = held.iter().map(|link| (link.peer, link.peer_attachment)).collect();
+        prop_assert!(ends.windows(2).all(|w| w[0] < w[1]));
+        for (end, _) in &given {
+            let at = ends.binary_search(end).unwrap();
+            prop_assert_eq!(held[at].cost, links[end]);
         }
     }
 }
 
 #[test]
 fn unsupported_version_is_rejected() {
-    let mut bytes = Frame::Hello(Hello {
-        heard: false,
-        run: None,
-        release: None,
-    })
-    .encode();
-    bytes[0] = 8;
+    let mut bytes = Frame::Hello(BARE).encode();
+    bytes[0] = 9;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::UnsupportedVersion(8)
+        DecodeErrorKind::UnsupportedVersion(9)
     );
+}
+
+#[test]
+fn a_version_7_frame_is_rejected_the_hello_without_a_time_and_the_lsa_of_networks_included() {
+    let lsa_v7 = cat(&[
+        &[7, 2],
+        &[0, 0, 0, 9],
+        &[0xaa; 2],
+        &[0; 8],
+        &[0; 8],
+        &[1, 7],
+        b"default",
+        &[0, 10],
+        &[0],
+        &[0, 0],
+        &[0],
+        &[0x5c; 64],
+    ]);
+    for frame in [&[7, 1, 0][..], &[7, 1, 1], &lsa_v7] {
+        assert_eq!(
+            Frame::decode(frame).unwrap_err().kind(),
+            DecodeErrorKind::UnsupportedVersion(7)
+        );
+    }
 }
 
 #[test]
@@ -374,7 +407,7 @@ fn a_version_6_frame_is_rejected_the_lsa_that_named_no_network_included() {
 
 #[test]
 fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_included() {
-    assert_eq!(VERSION, 7);
+    assert_eq!(VERSION, 8);
     let lsa_v5 = cat(&[
         &[5, 2],
         &[0, 0, 0, 9],
@@ -392,8 +425,7 @@ fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_includ
     for f in [
         Frame::Hello(Hello {
             heard: true,
-            run: None,
-            release: None,
+            ..BARE
         }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
@@ -427,11 +459,7 @@ fn a_version_4_frame_is_rejected_the_hello_that_named_its_nodes_included() {
 #[test]
 fn a_version_3_frame_is_rejected_every_kind_included() {
     for f in [
-        Frame::Hello(Hello {
-            heard: false,
-            run: None,
-            release: None,
-        }),
+        Frame::Hello(BARE),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -450,11 +478,7 @@ fn a_version_3_frame_is_rejected_every_kind_included() {
 #[test]
 fn a_version_2_frame_is_rejected_hello_and_data_included() {
     for f in [
-        Frame::Hello(Hello {
-            heard: false,
-            run: None,
-            release: None,
-        }),
+        Frame::Hello(BARE),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -476,11 +500,7 @@ fn a_version_2_frame_is_rejected_hello_and_data_included() {
 #[test]
 fn a_version_1_frame_is_rejected_hello_included() {
     for f in [
-        Frame::Hello(Hello {
-            heard: false,
-            run: None,
-            release: None,
-        }),
+        Frame::Hello(BARE),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
     ] {
@@ -501,28 +521,23 @@ fn a_version_1_frame_is_rejected_hello_included() {
 #[test]
 fn unknown_kind_is_rejected() {
     assert_eq!(
-        Frame::decode(&[7, 0]).unwrap_err().kind(),
+        Frame::decode(&[8, 0]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(0)
     );
     assert_eq!(
-        Frame::decode(&[7, 4]).unwrap_err().kind(),
+        Frame::decode(&[8, 4]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
     assert_eq!(
-        Frame::decode(&[7, 8]).unwrap_err().kind(),
+        Frame::decode(&[8, 8]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(8)
     );
 }
 
 #[test]
 fn invalid_heard_flag_is_rejected() {
-    let mut bytes = Frame::Hello(Hello {
-        heard: false,
-        run: None,
-        release: None,
-    })
-    .encode();
-    for flag in [2, 6, 8, 9, 0x80] {
+    let mut bytes = Frame::Hello(BARE).encode();
+    for flag in [2, 6, 10, 14, 16, 17, 0x80, 0xff] {
         bytes[2] = flag;
         assert_eq!(
             Frame::decode(&bytes).unwrap_err().kind(),
@@ -531,40 +546,74 @@ fn invalid_heard_flag_is_rejected() {
     }
 }
 
-/// Where the table of the LSA of [`lsa_frame`] starts, and its one network, which has no
-/// address.
+/// Where the table of the LSA of [`lsa_frame`] starts, and the links of its one attachment,
+/// which has no address.
 const TABLE_AT: usize = 2 + 4 + 2 + 8 + 8;
-const COST_AT: usize = TABLE_AT + 1 + 1 + 7;
-const NEIGHBORS_AT: usize = COST_AT + 2 + 1 + 2;
+const LINKS_AT: usize = TABLE_AT + 1 + 4 + 1 + 2;
+const LINK_LEN: usize = 2 + 4 + 2;
 
 #[test]
-fn unsorted_neighbors_are_rejected() {
+fn unsorted_links_are_rejected() {
     let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
-    bytes[NEIGHBORS_AT..NEIGHBORS_AT + 2].copy_from_slice(&[3; 2]);
+    bytes[LINKS_AT..LINKS_AT + 2].copy_from_slice(&[3; 2]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::NeighborsNotCanonical
+        DecodeErrorKind::LinksNotCanonical
     );
 }
 
 #[test]
-fn duplicate_neighbors_are_rejected() {
+fn duplicate_links_are_rejected() {
     let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
-    bytes[NEIGHBORS_AT + 2..NEIGHBORS_AT + 4].copy_from_slice(&[1; 2]);
+    bytes[LINKS_AT + LINK_LEN..LINKS_AT + LINK_LEN + 2].copy_from_slice(&[1; 2]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::NeighborsNotCanonical
+        DecodeErrorKind::LinksNotCanonical
     );
 }
 
 #[test]
-fn neighbor_count_above_limit_is_rejected_before_reading_ids() {
+fn links_to_two_attachments_of_a_peer_are_two_links_and_are_written_in_their_order() {
+    let ends = |numbers: [u32; 2]| numbers.map(|number| ((id(1), on(number)), Cost::DEFAULT));
+    let f = lsa_of(on_only(ends([7, 6]).into()).unwrap());
+    let mut bytes = f.encode();
+    assert_eq!(bytes[LINKS_AT + 5], 6);
+    assert_eq!(bytes[LINKS_AT + LINK_LEN + 5], 7);
+    assert_eq!(Frame::decode(&bytes).unwrap(), f);
+    bytes[LINKS_AT + 5] = 8;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::LinksNotCanonical
+    );
+    bytes[LINKS_AT + 5] = 7;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::LinksNotCanonical
+    );
+}
+
+#[test]
+fn link_count_above_limit_is_rejected_before_reading_links() {
     let mut bytes = lsa_frame(vec![]).unwrap().encode();
     let count = u16::try_from(MAX_NEIGHBORS + 1).unwrap();
-    bytes[NEIGHBORS_AT - 2..NEIGHBORS_AT].copy_from_slice(&count.to_be_bytes());
+    bytes[LINKS_AT - 2..LINKS_AT].copy_from_slice(&count.to_be_bytes());
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::TooManyNeighbors
+        DecodeErrorKind::TooManyLinks
+    );
+}
+
+#[test]
+fn a_link_cost_is_written_after_its_end_and_0_is_rejected() {
+    let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
+    let cost = LINKS_AT + LINK_LEN + 6..LINKS_AT + 2 * LINK_LEN;
+    assert_eq!(&bytes[cost.clone()], &[0, 10]);
+    bytes[cost.clone()].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(Frame::decode(&bytes).unwrap().encode(), bytes);
+    bytes[cost].copy_from_slice(&[0, 0]);
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::InvalidCost(0)
     );
 }
 
@@ -580,28 +629,26 @@ fn longest_patterns() -> Result<Vec<Pattern>, Box<dyn std::error::Error>> {
         .collect()
 }
 
-/// The largest table: every network with the longest name, addresses and neighbours,
-/// each link marked when `marked`.
-fn largest_table(marked: bool) -> Result<NetworkTable, Box<dyn std::error::Error>> {
-    let ids = (0..u16::try_from(MAX_NEIGHBORS)?).map(NodeId::from_raw);
-    let mut neighbors = NeighborList::new(ids.clone())?;
-    if marked {
-        ids.for_each(|id| neighbors.mark_degraded(id));
-    }
+/// Tables with every attachment and its longest addresses, and `links` links in all, as many
+/// on each attachment.
+fn largest_statements(
+    links: usize,
+) -> Result<BTreeMap<AttachmentId, AttachmentStatement>, Box<dyn std::error::Error>> {
     let addrs = (0..u8::try_from(MAX_ANNOUNCE_ADDRS)?).map(|i| vec![i; MAX_ADDR_LEN]);
-    let network = NetworkStatement {
-        cost: Cost::MAX,
+    let ends = (0..u16::try_from(links / MAX_ATTACHMENTS)?)
+        .map(|i| ((NodeId::from_raw(i), on(u32::MAX)), Cost::DEFAULT));
+    let statement = AttachmentStatement {
         addrs: AddrList::new(addrs)?,
-        neighbors,
+        links: ends.collect(),
     };
-    let networks = (0..MAX_NETWORKS)
-        .map(|i| Ok((NetworkName::new(&format!("{i:015}"))?, network.clone())))
-        .collect::<Result<_, model::NetworkNameError>>()?;
-    Ok(NetworkTable::new(networks)?)
+    Ok((0..u32::try_from(MAX_ATTACHMENTS)?)
+        .map(|i| (on(i), statement.clone()))
+        .collect())
 }
 
-fn largest_lsa(marked: bool) -> Result<Frame, Box<dyn std::error::Error>> {
-    let Frame::Lsa(mut lsa) = lsa_of(largest_table(marked)?) else {
+fn largest_lsa() -> Result<Frame, Box<dyn std::error::Error>> {
+    let table = AttachmentTable::new(largest_statements(MAX_NEIGHBORS)?)?;
+    let Frame::Lsa(mut lsa) = lsa_of(table) else {
         unreachable!()
     };
     lsa.body.subscriptions = Subscriptions::new(longest_patterns()?)?;
@@ -611,60 +658,67 @@ fn largest_lsa(marked: bool) -> Result<Frame, Box<dyn std::error::Error>> {
 
 #[test]
 fn largest_lsa_fits_in_a_frame_and_round_trips() {
-    let f = largest_lsa(false).unwrap();
+    let f = largest_lsa().unwrap();
     let bytes = f.encode();
-    assert_eq!(bytes.len(), 45_738);
+    assert_eq!(bytes.len(), 20_938);
     assert!(bytes.len() <= MAX_FRAME_LEN);
     assert_eq!(Frame::decode(&bytes).unwrap(), f);
 }
 
 #[test]
-fn a_table_of_more_than_16_networks_cannot_be_built_nor_decoded() {
-    let networks: BTreeMap<_, _> = (0..=MAX_NETWORKS)
-        .map(|i| {
-            let name = NetworkName::new(&format!("n{i}")).unwrap();
-            (name, NetworkStatement::default())
-        })
+fn a_table_of_more_than_16_attachments_cannot_be_built_nor_decoded() {
+    let table: BTreeMap<_, _> = (0..=u32::try_from(MAX_ATTACHMENTS).unwrap())
+        .map(|i| (on(i), AttachmentStatement::default()))
         .collect();
     assert_eq!(
-        NetworkTable::new(networks).unwrap_err().rejected_len(),
-        MAX_NETWORKS + 1
+        AttachmentTable::new(table).unwrap_err().rejected_len(),
+        MAX_ATTACHMENTS + 1
     );
     let mut bytes = lsa_frame(vec![]).unwrap().encode();
-    bytes[TABLE_AT] = u8::try_from(MAX_NETWORKS + 1).unwrap();
+    bytes[TABLE_AT] = u8::try_from(MAX_ATTACHMENTS + 1).unwrap();
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::TooManyNetworks
+        DecodeErrorKind::TooManyAttachments
     );
 }
 
-/// A network of a table as written: a name, a cost and addresses, with no neighbour.
-type RawNetwork<'a> = (&'a [u8], u16, &'a [&'a [u8]]);
+/// An attachment of a table as written: its number, its addresses and its links.
+type RawAttachment<'a> = (u32, &'a [&'a [u8]], &'a [(u16, u32, u16)]);
 
-/// The kind of error an LSA has whose table is written as `networks`.
-fn table_error(networks: &[RawNetwork<'_>]) -> Option<DecodeErrorKind> {
+/// The bytes of an LSA whose table is written as `attachments`.
+fn raw_lsa(attachments: &[RawAttachment<'_>]) -> Vec<u8> {
     let count = |len: usize| u8::try_from(len).unwrap_or(u8::MAX);
     let mut bytes = cat(&[
-        &[7, 2],
+        &[8, 2],
         &[0, 0, 0, 9],
         &[0xaa; 2],
         &[0; 8],
         &[0; 8],
-        &[count(networks.len())],
+        &[count(attachments.len())],
     ]);
-    for (name, cost, addrs) in networks {
-        bytes.push(count(name.len()));
-        bytes.extend_from_slice(name);
-        bytes.extend_from_slice(&cost.to_be_bytes());
+    for (number, addrs, links) in attachments {
+        bytes.extend_from_slice(&number.to_be_bytes());
         bytes.push(count(addrs.len()));
         for addr in *addrs {
             bytes.push(count(addr.len()));
             bytes.extend_from_slice(addr);
         }
-        bytes.extend_from_slice(&[0, 0]);
+        let links_len = u16::try_from(links.len()).unwrap_or(u16::MAX);
+        bytes.extend_from_slice(&links_len.to_be_bytes());
+        for (peer, peer_attachment, cost) in *links {
+            bytes.extend_from_slice(&peer.to_be_bytes());
+            bytes.extend_from_slice(&peer_attachment.to_be_bytes());
+            bytes.extend_from_slice(&cost.to_be_bytes());
+        }
     }
     bytes.push(0);
     bytes.extend_from_slice(&[0x5c; 64]);
+    bytes
+}
+
+/// The kind of error an LSA has whose table is written as `attachments`.
+fn table_error(attachments: &[RawAttachment<'_>]) -> Option<DecodeErrorKind> {
+    let bytes = raw_lsa(attachments);
     match Frame::decode(&bytes) {
         Ok(frame) => {
             assert_eq!(frame.encode(), bytes);
@@ -675,75 +729,91 @@ fn table_error(networks: &[RawNetwork<'_>]) -> Option<DecodeErrorKind> {
 }
 
 #[test]
-fn a_network_table_that_is_not_canonical_is_rejected() {
-    let none: &[&[u8]] = &[];
+fn an_attachment_table_that_is_not_canonical_is_rejected() {
+    let links = &[(1, 2, 1), (1, 3, u16::MAX), (2, 0, 10)][..];
     assert_eq!(
-        table_error(&[(b"a", 1, &[b"x", b"y"]), (b"ab", 1_000, none)]),
+        table_error(&[(1, &[b"x", b"y"], links), (256, &[], links)]),
         None
     );
-    for name in [&b""[..], b"A", b"a b", b"a\0", b"\xff", b"0123456789abcdef"] {
+    for numbers in [[2, 1], [1, 1], [256, 255]] {
         assert_eq!(
-            table_error(&[(name, 1, none)]),
-            Some(DecodeErrorKind::InvalidNetworkName),
-            "{name:?}"
+            table_error(&[(numbers[0], &[], &[]), (numbers[1], &[], &[])]),
+            Some(DecodeErrorKind::AttachmentsNotCanonical)
         );
     }
-    for names in [[&b"b"[..], b"a"], [b"a", b"a"]] {
+    for ends in [
+        [(2, 0), (1, 0)],
+        [(1, 0), (1, 0)],
+        [(1, 1), (1, 0)],
+        [(2, 0), (1, 9)],
+    ] {
+        let links = ends.map(|(peer, attachment)| (peer, attachment, 10));
         assert_eq!(
-            table_error(&[(names[0], 1, none), (names[1], 1, none)]),
-            Some(DecodeErrorKind::NetworksNotCanonical)
+            table_error(&[(1, &[], &links)]),
+            Some(DecodeErrorKind::LinksNotCanonical)
         );
     }
-    for cost in [0, 1_001, u16::MAX] {
-        assert_eq!(
-            table_error(&[(b"a", cost, none)]),
-            Some(DecodeErrorKind::InvalidCost(cost))
-        );
-    }
+    assert_eq!(
+        table_error(&[(1, &[], &[(1, 0, 10), (2, 0, 0)])]),
+        Some(DecodeErrorKind::InvalidCost(0))
+    );
     for addrs in [[&b"y"[..], b"x"], [b"x", b"x"]] {
         assert_eq!(
-            table_error(&[(b"a", 1, &addrs)]),
+            table_error(&[(1, &addrs, &[])]),
             Some(DecodeErrorKind::AddrsNotCanonical)
         );
     }
     let too_many = [&b"x"[..]; 9];
     assert_eq!(
-        table_error(&[(b"a", 1, &too_many)]),
+        table_error(&[(1, &too_many, &[])]),
         Some(DecodeErrorKind::TooManyAddrs)
     );
     assert_eq!(
-        table_error(&[(b"a", 1, &[&[0; 65]])]),
+        table_error(&[(1, &[&[0; 65]], &[])]),
         Some(DecodeErrorKind::AddrTooLong)
     );
 }
 
 #[test]
-fn a_table_sorts_the_addresses_it_is_given_and_lists_a_neighbor_once_per_network() {
-    let addrs = AddrList::new([b"y".to_vec(), b"x".to_vec(), b"y".to_vec()]).unwrap();
-    let network = NetworkStatement {
-        addrs,
-        neighbors: NeighborList::new([id(1)]).unwrap(),
-        ..NetworkStatement::default()
-    };
-    let [a, b] = ["a", "b"].map(|name| NetworkName::new(name).unwrap());
-    let table = NetworkTable::new(BTreeMap::from([(b, network.clone()), (a, network)])).unwrap();
-    let names: Vec<_> = table.iter().map(|(name, _)| name).collect();
-    assert_eq!(names, [a, b]);
-    for name in names {
-        let network = table.get(name).unwrap();
-        assert_eq!(network.addrs.as_slice(), [b"x".to_vec(), b"y".to_vec()]);
-        assert!(network.neighbors.contains(&id(1)));
-    }
-    assert_eq!(table.neighbors().into_iter().collect::<Vec<_>>(), [id(1)]);
+fn more_links_than_the_limit_over_all_attachments_cannot_be_built_nor_decoded() {
+    let half: Vec<_> = (0..u16::try_from(MAX_NEIGHBORS / 2).unwrap())
+        .map(|peer| (peer, 0, 10))
+        .collect();
+    let one = &[(0, 0, 10)][..];
+    assert_eq!(table_error(&[(0, &[], &half), (1, &[], &half)]), None);
+    assert_eq!(
+        table_error(&[(0, &[], &half), (1, &[], &half), (2, &[], one)]),
+        Some(DecodeErrorKind::TooManyLinks)
+    );
+    let mut table = largest_statements(MAX_NEIGHBORS).unwrap();
+    assert!(AttachmentTable::new(table.clone()).is_ok());
+    let extra = ((id(0xff), on(0)), Cost::DEFAULT);
+    table.get_mut(&on(3)).unwrap().links.extend([extra]);
+    assert_eq!(
+        AttachmentTable::new(table).unwrap_err().rejected_len(),
+        MAX_NEIGHBORS + 1
+    );
 }
 
 #[test]
-fn too_many_neighbors_cannot_be_built() {
-    let ns = (0..=MAX_NEIGHBORS).map(|i| NodeId::from_raw(u16::try_from(i).unwrap()));
-    assert_eq!(
-        NeighborList::new(ns).unwrap_err().rejected_len(),
-        MAX_NEIGHBORS + 1
-    );
+fn a_table_sorts_the_addresses_it_is_given_and_lists_a_peer_on_each_attachment() {
+    let addrs = AddrList::new([b"y".to_vec(), b"x".to_vec(), b"y".to_vec()]).unwrap();
+    let end = (id(1), on(5));
+    let statement = AttachmentStatement {
+        addrs,
+        links: [(end, Cost::DEFAULT)].into(),
+    };
+    let [a, b] = [on(1), on(2)];
+    let table =
+        AttachmentTable::new(BTreeMap::from([(b, statement.clone()), (a, statement)])).unwrap();
+    let numbers: Vec<_> = table.iter().map(|(number, _)| number).collect();
+    assert_eq!(numbers, [a, b]);
+    for number in numbers {
+        let statement = table.get(number).unwrap();
+        assert_eq!(statement.addrs.as_slice(), [b"x".to_vec(), b"y".to_vec()]);
+        assert_eq!(statement.links.get(&end), Some(&Cost::DEFAULT));
+    }
+    assert_eq!(table.get(on(5)), None);
 }
 
 fn publish_frame(topic: &[u8], payload: Vec<u8>) -> Result<Frame, CapacityError> {
@@ -895,52 +965,57 @@ fn signing_bytes_differ_between_meshes() {
     );
 }
 
-/// The table of [`golden_lsa`]: a network with addresses and a degraded link, and one
-/// with neither.
+/// The table of [`golden_lsa`]: an attachment with links and no address, and one with both.
 const GOLDEN_TABLE: &[&[u8]] = &[
     &[2],
-    &[4],
-    b"cell",
+    &[0, 0, 0, 0],
+    &[0],
+    &[0, 3],
+    &[0x11; 2],
+    &[0, 0, 0, 1],
+    &[0, 10],
+    &[0x22; 2],
+    &[0, 0, 0, 0],
     &[1, 2],
+    &[0x22; 2],
+    &[0, 0, 1, 0],
+    &[0, 12],
+    &[1, 2, 3, 4],
     &[2, 4],
     b"at-a",
     &[4],
     b"at-b",
-    &[0x80, 1],
+    &[0, 1],
     &[0x22; 2],
-    &[1],
-    &[7],
-    b"default",
-    &[0, 10],
-    &[0],
-    &[0, 2],
-    &[0x11; 2],
-    &[0x22; 2],
+    &[0, 0, 0, 0],
+    &[0xff, 0xff],
 ];
 
 fn golden_lsa() -> Result<Frame, CapacityError> {
-    let mut degraded = NeighborList::new([id(0x22)])?;
-    degraded.mark_degraded(id(0x22));
     Ok(Frame::Lsa(Lsa {
         lifetime_ms: 0x0102_0304,
         body: LsaBody {
             origin: id(0xaa),
             seq: 0x0506_0708_090a_0b0c,
             run: 0x1112_1314_1516_1718,
-            networks: NetworkTable::new(BTreeMap::from([
+            attachments: AttachmentTable::new(BTreeMap::from([
                 (
-                    NetworkName::DEFAULT,
-                    NetworkStatement {
-                        neighbors: NeighborList::new([id(0x22), id(0x11)])?,
-                        ..NetworkStatement::default()
+                    on(0x0102_0304),
+                    AttachmentStatement {
+                        addrs: AddrList::new([b"at-b".to_vec(), b"at-a".to_vec()])?,
+                        links: [((id(0x22), on(0)), Cost::new(u16::MAX)?)].into(),
                     },
                 ),
                 (
-                    NetworkName::new("cell").unwrap_or(NetworkName::DEFAULT),
-                    NetworkStatement {
-                        cost: Cost::new(0x0102)?,
-                        addrs: AddrList::new([b"at-b".to_vec(), b"at-a".to_vec()])?,
-                        neighbors: degraded,
+                    on(0),
+                    AttachmentStatement {
+                        links: [
+                            ((id(0x22), on(256)), Cost::new(12)?),
+                            ((id(0x22), on(0)), Cost::new(0x0102)?),
+                            ((id(0x11), on(1)), Cost::DEFAULT),
+                        ]
+                        .into(),
+                        ..AttachmentStatement::default()
                     },
                 ),
             ]))?,
@@ -960,79 +1035,110 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn hello_matches_the_adr_layout() {
-    let f = Frame::Hello(Hello {
-        heard: true,
-        run: None,
-        release: None,
-    });
-    let golden = [7, 1, 1];
-    assert_eq!(f.encode(), golden);
-    assert_eq!(Frame::decode(&golden).unwrap(), f);
-
-    let f = Frame::Hello(Hello {
-        heard: false,
-        run: None,
-        release: None,
-    });
-    let golden = [7, 1, 0];
-    assert_eq!(f.encode(), golden);
-    assert_eq!(Frame::decode(&golden).unwrap(), f);
-
-    let f = Frame::Hello(Hello {
-        heard: true,
-        run: None,
-        release: Some(Offer::from_raw(0x0102_0304)),
-    });
-    let golden = [7, 1, 3, 1, 2, 3, 4];
-    assert_eq!(f.encode(), golden);
-    assert_eq!(Frame::decode(&golden).unwrap(), f);
+    let sent = 0x2122;
+    for (hello, golden) in [
+        (
+            Hello {
+                heard: true,
+                sent,
+                ..BARE
+            },
+            &[8, 1, 1, 0x21, 0x22][..],
+        ),
+        (Hello { sent, ..BARE }, &[8, 1, 0, 0x21, 0x22]),
+        (
+            Hello {
+                heard: true,
+                sent,
+                release: Some(Offer::from_raw(0x0102_0304)),
+                ..BARE
+            },
+            &[8, 1, 3, 0x21, 0x22, 1, 2, 3, 4],
+        ),
+    ] {
+        let f = Frame::Hello(hello);
+        assert_eq!(f.encode(), golden);
+        assert_eq!(Frame::decode(golden).unwrap(), f);
+    }
 }
 
 #[test]
-fn a_hello_that_names_its_run_matches_its_layout() {
-    let run = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
-    for (heard, release, golden) in [
-        (false, None, cat(&[&[7, 1, 4], &run])),
-        (true, None, cat(&[&[7, 1, 5], &run])),
+fn a_hello_that_names_its_origin_or_echoes_matches_its_layout() {
+    let origin = [
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x31, 0x32, 0x33, 0x34,
+    ];
+    let echo = [0x41, 0x42, 0x51, 0x52];
+    let release = Some(Offer::from_raw(0x0102_0304));
+    let sent = [0x21, 0x22];
+    let named = Some(Origin {
+        run: 0x1112_1314_1516_1718,
+        attachment: on(0x3132_3334),
+    });
+    let echoed = Some(Echo {
+        sent: 0x4142,
+        held_ms: 0x5152,
+    });
+    for (heard, echo, origin, release, golden) in [
+        (false, None, named, None, cat(&[&[8, 1, 4], &sent, &origin])),
+        (true, None, named, None, cat(&[&[8, 1, 5], &sent, &origin])),
         (
             true,
-            Some(Offer::from_raw(0x0102_0304)),
-            cat(&[&[7, 1, 7], &run, &[1, 2, 3, 4]]),
+            None,
+            named,
+            release,
+            cat(&[&[8, 1, 7], &sent, &origin, &[1, 2, 3, 4]]),
+        ),
+        (false, echoed, None, None, cat(&[&[8, 1, 8], &sent, &echo])),
+        (true, echoed, None, None, cat(&[&[8, 1, 9], &sent, &echo])),
+        (
+            true,
+            echoed,
+            named,
+            release,
+            cat(&[&[8, 1, 15], &sent, &echo, &origin, &[1, 2, 3, 4]]),
         ),
     ] {
         let f = Frame::Hello(Hello {
             heard,
-            run: Some(0x1112_1314_1516_1718),
+            sent: 0x2122,
+            echo,
+            origin,
             release,
         });
         assert_eq!(f.encode(), golden);
         assert_eq!(Frame::decode(&golden).unwrap(), f);
-        assert!(Frame::decode(&golden[..golden.len() - 1]).is_err());
+        for cut in 2..golden.len() {
+            assert_eq!(
+                Frame::decode(&golden[..cut]).unwrap_err().kind(),
+                DecodeErrorKind::Truncated,
+                "cut at {cut}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_hello_is_three_bytes_and_names_no_node() {
+fn a_release_of_a_hello_that_heard_nothing_is_not_written() {
+    let f = Frame::Hello(Hello {
+        release: Some(Offer::from_raw(1)),
+        ..BARE
+    });
+    assert_eq!(f.encode(), Frame::Hello(BARE).encode());
+}
+
+#[test]
+fn a_hello_is_five_bytes_and_names_no_node() {
     for heard in [false, true] {
-        assert_eq!(
-            Frame::Hello(Hello {
-                heard,
-                run: None,
-                release: None
-            })
-            .encode()
-            .len(),
-            3
-        );
+        assert_eq!(Frame::Hello(Hello { heard, ..BARE }).encode().len(), 5);
     }
-    let with_a_node = cat(&[&[7, 1, 1], &[0xbb; 2]]);
+    let with_a_node = cat(&[&[8, 1, 1, 0, 0], &[0xbb; 2]]);
     assert!(Frame::decode(&with_a_node).is_err());
 }
 
 #[test]
 fn lsa_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 2],
+        &[8, 2],
         &[1, 2, 3, 4],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
@@ -1112,7 +1218,7 @@ fn golden_response() -> Result<Frame, Box<dyn std::error::Error>> {
 
 #[test]
 fn a_notification_without_a_channel_matches_the_adr_layout() {
-    let golden = cat(&[&[7, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
+    let golden = cat(&[&[8, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
     assert_eq!(golden_notification().unwrap().encode(), golden);
     assert_eq!(
         Frame::decode(&golden).unwrap(),
@@ -1123,7 +1229,7 @@ fn a_notification_without_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_request_on_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 3],
+        &[8, 3],
         &[0xaa; 2],
         &[0xbb; 2],
         &[7],
@@ -1146,7 +1252,7 @@ fn a_request_on_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_response_without_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 3],
+        &[8, 3],
         &[0xaa; 2],
         &[0xbb; 2],
         &[7],
@@ -1227,7 +1333,7 @@ fn golden_publish() -> Result<Frame, CapacityError> {
 #[test]
 fn publish_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 5],
+        &[8, 5],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[9],
@@ -1271,7 +1377,7 @@ const TOPIC_LEN_AT: usize = 2 + 2 + 8 + 1;
 
 #[test]
 fn publish_with_an_empty_topic_is_rejected() {
-    let bytes = cat(&[&[7, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
+    let bytes = cat(&[&[8, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::InvalidTopicLength
@@ -1293,7 +1399,7 @@ fn publish_with_a_topic_longer_than_64_bytes_is_rejected() {
 
 fn lsa_with_raw_patterns(count: u8, patterns: &[(u8, &[u8])]) -> Vec<u8> {
     let mut bytes = cat(&[
-        &[7, 2],
+        &[8, 2],
         &[0, 0, 0, 9],
         &[0xaa; 2],
         &[0; 8],
@@ -1448,7 +1554,7 @@ fn patterns_match_as_the_adr_says() {
 fn limits_match_the_adr() {
     assert_eq!(MAX_FRAME_LEN, 65_535);
     assert_eq!(MAX_NEIGHBORS, 1024);
-    assert_eq!(MAX_NETWORKS, 16);
+    assert_eq!(MAX_ATTACHMENTS, 16);
     assert_eq!(MAX_PAYLOAD_LEN, 65_393);
     assert_eq!(MAX_TOPIC_LEN, 64);
     assert_eq!(MAX_SUBSCRIPTIONS, 64);
@@ -1456,14 +1562,7 @@ fn limits_match_the_adr() {
 
 #[test]
 fn oversized_non_data_frames_are_rejected_as_too_long() {
-    for f in [
-        Frame::Hello(Hello {
-            heard: false,
-            run: None,
-            release: None,
-        }),
-        golden_lsa().unwrap(),
-    ] {
+    for f in [Frame::Hello(BARE), golden_lsa().unwrap()] {
         let mut bytes = f.encode();
         bytes.resize(MAX_FRAME_LEN + 1, 0);
         assert_eq!(
@@ -1532,7 +1631,7 @@ fn a_drained_frame_names_the_offer_of_the_lower_id_and_then_that_of_the_higher()
         lower: Offer::from_raw(0x0102_0304),
         higher: Offer::from_raw(5),
     });
-    let golden = [7, 7, 1, 2, 3, 4, 0, 0, 0, 5];
+    let golden = [8, 7, 1, 2, 3, 4, 0, 0, 0, 5];
     assert_eq!(drained.encode(), golden);
     assert_eq!(Frame::decode(&golden), Ok(drained));
     assert_eq!(
@@ -1548,7 +1647,7 @@ fn a_drained_frame_names_the_offer_of_the_lower_id_and_then_that_of_the_higher()
 #[test]
 fn an_lsa_request_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 6],
+        &[8, 6],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
@@ -1577,70 +1676,31 @@ fn an_lsa_request_cut_short_or_with_a_trailing_byte_is_rejected() {
 }
 
 #[test]
-fn quality_bits_are_canonical_and_follow_sorted_neighbors() {
-    let frame = marked_lsa((1..=9).rev().map(id).collect(), &[id(2), id(9)]).unwrap();
-    let Frame::Lsa(lsa) = &frame else {
-        unreachable!()
-    };
-    let network = lsa.body.networks.get(NetworkName::DEFAULT).unwrap();
-    assert!(network.neighbors.degraded(id(2)));
-    assert!(!network.neighbors.degraded(id(1)));
-    let mut bytes = frame.encode();
-    assert_eq!(Frame::decode(&bytes), Ok(frame));
-    let offset = NEIGHBORS_AT + 18;
-    assert_eq!(&bytes[offset..offset + 2], &[2, 1]);
-    bytes[offset + 1] = 2;
-    assert_eq!(
-        Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::NeighborsNotCanonical
-    );
-    bytes[offset] = 0;
-    bytes[offset + 1] = 0;
-    assert_eq!(
-        Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::NeighborsNotCanonical
-    );
-}
-
-#[test]
-fn largest_quality_map_fits_and_truncation_is_rejected() {
-    let f = largest_lsa(true).unwrap();
-    let bytes = f.encode();
-    assert_eq!(
-        bytes.len(),
-        45_738 + MAX_NETWORKS * MAX_NEIGHBORS.div_ceil(8)
-    );
-    assert!(bytes.len() <= MAX_FRAME_LEN);
-    assert_eq!(Frame::decode(&bytes), Ok(f));
-    let neighbors_at = TABLE_AT + 1 + 1 + 15 + 2 + 1 + MAX_ANNOUNCE_ADDRS * (1 + MAX_ADDR_LEN) + 2;
-    for n in 0..MAX_NEIGHBORS.div_ceil(8) {
-        let cut = neighbors_at + MAX_NEIGHBORS * NodeId::LEN + n;
+fn a_largest_lsa_cut_within_its_links_or_with_one_too_many_is_rejected() {
+    let bytes = largest_lsa().unwrap().encode();
+    let links_at = TABLE_AT + 1 + 4 + 1 + MAX_ANNOUNCE_ADDRS * (1 + MAX_ADDR_LEN) + 2;
+    let on_each = MAX_NEIGHBORS / MAX_ATTACHMENTS;
+    for n in 0..on_each * LINK_LEN {
         assert_eq!(
-            Frame::decode(&bytes[..cut]).unwrap_err().kind(),
+            Frame::decode(&bytes[..links_at + n]).unwrap_err().kind(),
             DecodeErrorKind::Truncated
         );
     }
-    let mut too_many = bytes.clone();
-    let invalid = u16::try_from(MAX_NEIGHBORS + 1).unwrap() | (1 << 15);
-    too_many[neighbors_at - 2..neighbors_at].copy_from_slice(&invalid.to_be_bytes());
+    let mut too_many = bytes;
+    let invalid = u16::try_from(MAX_NEIGHBORS + 1).unwrap();
+    too_many[links_at - 2..links_at].copy_from_slice(&invalid.to_be_bytes());
     assert_eq!(
         Frame::decode(&too_many).unwrap_err().kind(),
-        DecodeErrorKind::TooManyNeighbors
+        DecodeErrorKind::TooManyLinks
     );
 }
 
 proptest! {
     #[test]
-    fn marked_neighbors_survive_canonicalization(pairs in proptest::collection::vec((node_id(),any::<bool>()),0..100)){
-        let ns=pairs.iter().map(|(id,_)|*id).collect();
-        let degraded:std::collections::BTreeSet<_>=pairs.iter().filter_map(|(id,b)| b.then_some(*id)).collect();
-        let marked:Vec<_>=degraded.iter().copied().collect();
-        let bytes=marked_lsa(ns,&marked).unwrap().encode();
-        let Frame::Lsa(decoded)=Frame::decode(&bytes).unwrap() else {unreachable!()};
-        let network=decoded.body.networks.get(NetworkName::DEFAULT).unwrap();
-        for (id,_) in pairs{
-            prop_assert_eq!(network.neighbors.degraded(id),degraded.contains(&id));
-        }
-        prop_assert_eq!(Frame::Lsa(decoded).encode(),bytes);
+    fn the_cost_of_each_link_survives_the_wire(links in links(0..100)) {
+        let bytes = lsa_of(on_only(links.clone()).unwrap()).encode();
+        let Frame::Lsa(decoded) = Frame::decode(&bytes).unwrap() else { unreachable!() };
+        prop_assert_eq!(&decoded.body.attachments.get(AttachmentId::ONLY).unwrap().links, &links);
+        prop_assert_eq!(Frame::Lsa(decoded).encode(), bytes);
     }
 }
