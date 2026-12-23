@@ -115,16 +115,16 @@ struct Entry {
 
 #[derive(Debug)]
 struct Restating {
-    last_originated: Time,
+    last_originated: Option<Time>,
     pending: bool,
     changed: bool,
     hastened: bool,
 }
 
 impl Restating {
-    fn new(now: Time) -> Self {
+    fn new() -> Self {
         Self {
-            last_originated: now,
+            last_originated: None,
             pending: false,
             changed: false,
             hastened: false,
@@ -260,7 +260,7 @@ impl Node {
             routes: BTreeMap::new(),
             next_hello: now.plus_millis(config.heartbeat_ms()),
             next_refresh: now,
-            restating: Restating::new(now),
+            restating: Restating::new(),
             publish_seq: started_ms.saturating_mul(1000),
             held: BTreeSet::new(),
             seen: BTreeMap::new(),
@@ -948,7 +948,7 @@ impl Node {
     fn holddown_ends(&self) -> Time {
         self.restating
             .last_originated
-            .plus_millis(self.config.lsa_holddown_ms)
+            .map_or(Time::ZERO, |at| at.plus_millis(self.config.lsa_holddown_ms))
     }
 
     fn statement_changed(&self) -> bool {
@@ -997,7 +997,7 @@ impl Node {
 
     fn originate(&mut self, now: Time) {
         if self.links.up_peers().next().is_some() {
-            self.restating.last_originated = now;
+            self.restating.last_originated = Some(now);
         }
         self.restating.hastened = false;
         self.state(now);

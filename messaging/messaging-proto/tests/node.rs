@@ -230,6 +230,30 @@ fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() ->
     Ok(())
 }
 
+/// What a node said before it had a neighbour reached nobody, so it holds nothing down: the
+/// first neighbour is stated as it comes, and the next a hold-down after that.
+#[test]
+fn a_node_that_just_started_states_its_first_neighbour_at_once() -> TestResult {
+    let mut h = harness(3)?;
+    let holddown = Config::default().lsa_holddown_ms;
+    let stated = |h: &Harness| {
+        let me = h.node.node_id();
+        let own = h.node.lsdb().find(|body| body.origin == me);
+        own.map(|body| body.networks.neighbors().len())
+    };
+    h.now = Time::from_millis(5);
+    h.adjacent(1, 1);
+    assert_eq!(stated(&h), Some(1));
+    h.now = Time::from_millis(10);
+    h.adjacent(2, 2);
+    assert_eq!(stated(&h), Some(1));
+    assert!(h.node.poll_timeout() <= Time::from_millis(5 + holddown));
+    h.now = Time::from_millis(5 + holddown);
+    h.node.handle_timeout(h.now);
+    assert_eq!(stated(&h), Some(2));
+    Ok(())
+}
+
 /// Node 0 at the default hold-down, adjacent to 1, 2 and 3 for longer than that, which
 /// stated a new subscription just now.
 fn just_stated(fast_contacts: bool) -> TestResult<Harness> {
