@@ -370,8 +370,7 @@ impl Connections {
         let rest = self.in_flight.remove(&target);
         if let DialTarget::Peer(peer) = target
             && let Some(mut next) = rest.filter(|_| self.has_room(links, peer.attachment))
-            && self.is_dialable(peer, known, links)
-            && let Some(address) = next.pop_front()
+            && let Some(address) = self.next_address(peer, &mut next, known, links)
         {
             outputs.push_back(self.dial_peer(peer, address));
             self.in_flight.insert(target, next);
@@ -388,6 +387,22 @@ impl Connections {
         {
             self.bring_untried_forward(now, peer, known);
         }
+    }
+
+    fn next_address(
+        &self,
+        peer: PeerOn,
+        left: &mut VecDeque<Address>,
+        known: &Known,
+        links: &Links,
+    ) -> Option<Address> {
+        if !self.is_dialable(peer, known, links) {
+            return None;
+        }
+        let dialable = self.dialable(peer, known, links);
+        let is_dialable = |left: &Address| dialable.iter().any(|now| now.addr == left.addr);
+        left.retain(|left| !known.is_own(&left.addr) || is_dialable(left));
+        left.pop_front()
     }
 
     pub(super) fn attachment_changed(

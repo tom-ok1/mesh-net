@@ -481,6 +481,24 @@ fn a_stated_address_is_dialed_only_from_a_routed_attachment_and_once_there_is_on
     Ok(())
 }
 
+/// Two nodes can have one address on two LANs. The node never dials the one that it has itself,
+/// also when it got it while a dial of the peer was under way.
+#[test]
+fn a_stated_address_that_the_node_has_itself_is_not_dialed() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = linked_beside_a_routed_attachment(low, high, &[1, 2], CONFIG)?;
+    let stated = table(&[(ATTACHMENT, &["me", "first", "second", "third"], &[low])])?;
+    d.states(at(10), link(1), (high, 1, LIFETIME_MS), stated)?;
+    let dialed = |d: &mut PeeringSide| dialed_at(&drain(d), id(high));
+    let on = |addr: &str| [(ATTACHMENT2, addr.as_bytes().to_vec())];
+    assert_eq!(dialed(&mut d), on("first"));
+    d.routed_up(at(20), ATTACHMENT, addrs("second")?);
+    assert_eq!(dialed(&mut d), []);
+    d.dial_failed(at(30), DialTarget::Peer(elsewhere(id(high))));
+    assert_eq!(dialed(&mut d), on("third"));
+    Ok(())
+}
+
 /// The only link ends, and with it the statement expires. The node dials the address it was
 /// stated for a day. From the attachment it was linked on it waits no longer than the longest
 /// backoff between dials, and from the other, where it never was, ten minutes.
