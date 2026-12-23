@@ -19,7 +19,7 @@ use messaging_link::{
 };
 use messaging_link_quinn::{
     Attached, Attachment, Attachments, Coverage, Discovery, Host, Interface, InterfaceAddress,
-    Network, Over, QuicAddr, QuinnConfig, QuinnTransport, addresses, decode_addr,
+    Network, Over, QuicAddr, QuinnConfig, QuinnTransport, addresses, decode_addr, encode_addr,
 };
 use messaging_link_tls::{TlsConfigs, tls_configs};
 use tokio::sync::Notify;
@@ -751,6 +751,88 @@ async fn what_a_beacon_of_ones_own_finds_is_dialed_over_the_interface_it_was_mad
     quiet(&attachments).await?;
     let sent = told.sent.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(sent, [(WWAN, b"wan".to_vec())]);
+    Ok(())
+}
+
+/// Finds a peer once, at the addresses `at`, and reads those that are text alone.
+struct Finds(Mutex<Vec<Vec<u8>>>);
+
+impl Beacon for Finds {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        std::str::from_utf8(bytes).ok()?.parse().ok()
+    }
+
+    async fn send(&self, _attachment: AttachmentId, _datagram: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        let addrs = self
+            .0
+            .lock()
+            .map(|mut at| std::mem::take(&mut *at))
+            .unwrap_or_default();
+        if addrs.is_empty() {
+            return std::future::pending().await;
+        }
+        Ok(BeaconEvent::PeerFound {
+            attachment: ITS_OWN_NUMBER,
+            peer: NodeId::from_raw(2),
+            addrs,
+        })
+    }
+}
+
+/// Where a node over `coverage` dials a peer that a `Finds` finds at `at`: each address it
+/// is told of, and what it makes of it.
+async fn found_at(coverage: Coverage, at: Vec<Vec<u8>>) -> TestResult<Vec<Option<QuicAddr>>> {
+    let (_transport, listening) = QuinnTransport::listening(
+        "[::]:0".parse()?,
+        [1; 32],
+        &messaging_testkit::members(&[1, 2])?,
+        &QuinnConfig::default(),
+        coverage,
+        FakeHost::on_both()?,
+    )?;
+    let finds = Discovery::custom(move |_: &Attached| Ok::<_, &str>(Finds(Mutex::new(at.clone()))));
+    let attachments = listening.discovered(|_| finds.clone())?;
+    loop {
+        if let BeaconEvent::PeerFound {
+            attachment, addrs, ..
+        } = next(&attachments).await?
+        {
+            let made = addrs
+                .iter()
+                .map(|at| attachments.decode_addr(attachment, at));
+            return Ok(made.collect());
+        }
+    }
+}
+
+/// The bytes of the second address are one in the way of the node itself. That the beacon
+/// reads none in them is the last word. It is handed on, to be counted with the others.
+#[tokio::test]
+async fn an_address_its_own_beacon_cannot_read_is_dialed_nowhere() -> TestResult {
+    let there: SocketAddr = "127.0.0.1:7300".parse()?;
+    let at = vec![there.to_string().into_bytes(), encode_addr(there)];
+    let (listed, _) = networks(Discovery::None, Discovery::None)?;
+    let only_radio = listed.into_iter().take(1).collect();
+    for (coverage, over) in [
+        (Coverage::Networks(only_radio), WLAN),
+        (Coverage::AnyInterface, AttachmentId::from_raw(0)),
+    ] {
+        let read = QuicAddr {
+            over: Over::Attachment(over),
+            addr: there,
+        };
+        assert_eq!(found_at(coverage, at.clone()).await?, [Some(read), None]);
+    }
     Ok(())
 }
 

@@ -19,6 +19,7 @@ use crate::problems::{About, Duty, Problem, Problems, Reported, said_as_one};
 use crate::{SetupError, TARGET};
 
 const EVERY_INTERFACE: AttachmentId = AttachmentId::from_raw(0);
+const UNREADABLE: u8 = 0;
 const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
@@ -438,7 +439,7 @@ fn found(id: AttachmentId, beacon: &dyn AnyBeacon, peer: NodeId, addrs: &[Vec<u8
     for bytes in addrs {
         match beacon.addr(id, bytes) {
             Some(addr) => readable.push(encode_addr(addr)),
-            None => unreadable.push(bytes.clone()),
+            None => unreadable.push([&[UNREADABLE], bytes.as_slice()].concat()),
         }
     }
     readable.append(&mut unreadable);
