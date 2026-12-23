@@ -800,6 +800,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
     fn dial(&mut self, dial: Dial) {
         let target = dial.target();
+        self.dials_said.entry(target).or_default();
         let decoded = match dial {
             Dial::Static { id, attachment } => self
                 .seeds
@@ -826,9 +827,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn dial_failed(&mut self, target: DialTarget, dial: &Span, why: Reason, error: Option<&str>) {
-        let said = self.dials_said.entry(target).or_default();
-        let is_news =
-            said.len() < MOST_REASONS_SAID && said.insert(error.unwrap_or(why.as_str()).to_owned());
+        let reason = error.unwrap_or(why.as_str());
+        let is_news = self
+            .dials_said
+            .get_mut(&target)
+            .is_none_or(|said| said.len() < MOST_REASONS_SAID && said.insert(reason.to_owned()));
         say_dial_failed(dial, why, error, !is_news);
     }
 

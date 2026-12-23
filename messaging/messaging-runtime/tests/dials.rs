@@ -152,3 +152,24 @@ async fn a_failure_after_the_interface_came_back_warns_again() -> TestResult {
     }
     Ok(())
 }
+
+/// The dial that was under way ends after its interface is gone, and what it says is not
+/// kept for the interface that comes later.
+#[tokio::test(start_paused = true)]
+async fn a_dial_under_way_as_its_interface_went_hides_no_later_failure() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let (mut running, tell, let_go) = started(&["no route"])?;
+    tell.send(up())?;
+    running.advance(50).await?;
+    tell.send(BeaconEvent::AttachmentDown { attachment: WLAN })?;
+    running.advance(50).await?;
+    let_go.add_permits(1);
+    running.advance(50).await?;
+    assert_eq!(warned(&capture), (1, 1), "the dial that was under way");
+    tell.send(up())?;
+    running.advance(50).await?;
+    let_go.add_permits(1);
+    running.advance(1).await?;
+    assert_eq!(warned(&capture), (2, 2), "the interface went and came back");
+    Ok(())
+}
