@@ -215,7 +215,6 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
 const CROWD: u8 = 16;
 const OFFER_OF_A_PEER: Offer = Offer::from_raw(40);
 
-/// Every peer of the crowd is on the attachment of the same number as this node.
 fn hears(node: &mut Node, now: Time, release: bool) {
     let links: Vec<_> = node
         .links()
@@ -925,7 +924,6 @@ fn a_redundant_link_is_offered_though_the_peer_has_a_link_on_another_attachment(
 
 const ACCEPTED: LinkKind = LinkKind::Accepted;
 
-/// A link of node 1 to 2 on [`ATTACHMENT`] whose Hello names the other end.
 fn greeted(
     node: &mut Node,
     peering: &mut Peering,
@@ -993,7 +991,6 @@ fn rivals_are_told_at_the_first_hello_by_both_ends_and_the_run() -> TestResult {
     Ok(())
 }
 
-/// Links that never say Hello are nobody's rivals, so a bound of their own ends them.
 #[test]
 fn a_peer_opens_no_more_links_than_it_may_have_attachments_twice_over() -> TestResult {
     let mut node = node(&[1, 2], Config::default())?;
@@ -1036,7 +1033,6 @@ fn routed(d: &mut Peering, now: Time, attachment: AttachmentId, addr: &str) -> T
     Ok(())
 }
 
-/// Every machine has the same address on an interface of its own, as with Docker.
 #[test]
 fn an_address_a_peer_states_that_is_one_of_the_node_itself_is_not_dialed() -> TestResult {
     let mut d = discovery(1, &[1, 2, 3])?;
@@ -1064,7 +1060,6 @@ fn a_stated_address_is_dialed_from_each_attachment_that_is_routed() -> TestResul
     Ok(())
 }
 
-/// Fails each dial at once until `end`. The times of the dials.
 fn fails_until(d: &mut Peering, mut now: Time, end: Time) -> Vec<u64> {
     let links = Links::default();
     let mut dials = Vec::new();
@@ -1085,8 +1080,6 @@ fn fails_until(d: &mut Peering, mut now: Time, end: Time) -> Vec<u64> {
 
 const HOUR: u64 = 60 * 60 * 1_000;
 
-/// An address that never answered from here is dialed less and less, down to once in ten
-/// minutes. One that a link came from, or that a beacon found, keeps the longest backoff.
 #[test]
 fn a_peer_known_from_statements_alone_is_dialed_down_to_once_in_ten_minutes() -> TestResult {
     let mut d = discovery(1, &[1, 2])?;
@@ -1158,7 +1151,6 @@ fn a_peer_known_from_statements_alone_is_dialed_down_to_once_in_ten_minutes() ->
     Ok(())
 }
 
-/// More attachments and links than a statement holds: those with links go first.
 #[test]
 fn a_statement_holds_16_attachments_and_those_with_links_first() -> TestResult {
     let mut node = node(&[1, 2], Config::default())?;

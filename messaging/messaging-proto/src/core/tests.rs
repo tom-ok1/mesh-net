@@ -43,7 +43,6 @@ fn core(seed: u8, run: u64, now: Time) -> TestResult<Core> {
     Ok(Core::new(config, now)?)
 }
 
-/// An end of a wire: the node, and the number its core gave the link.
 type WireEnd = (u8, LinkId);
 
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +52,6 @@ struct Wire {
     is_cut: bool,
 }
 
-/// Cores joined by wires that take their time and lose nothing until they are cut.
 #[derive(Debug)]
 struct Net {
     cores: BTreeMap<u8, Core>,
@@ -85,7 +83,6 @@ impl Net {
         self.cores.get_mut(&seed).unwrap()
     }
 
-    /// A link that `from` dialed.
     fn wire(&mut self, from: (u8, u32), to: (u8, u32), one_way_ms: u64) -> usize {
         let now = self.now;
         let target = DialTarget::Peer(PeerOn {
@@ -195,7 +192,6 @@ impl Net {
         }
     }
 
-    /// The far attachment and the cost of each two-way link of `seed`, by attachment.
     fn links(&self, seed: u8) -> Vec<(u32, u32, u16)> {
         let links = self.cores[&seed].links(self.now).into_iter();
         let mut links: Vec<_> = links
@@ -238,8 +234,6 @@ fn two_links_of_a_pair_stay_and_the_faster_one_carries() -> TestResult {
     Ok(())
 }
 
-/// The faster link carries what the node says up to the moment its attachment is gone. What
-/// waited for the peer then goes over the other link, and there is no time without a route.
 #[test]
 fn a_link_that_ends_leaves_the_queue_and_the_route_to_the_other() -> TestResult {
     let mut net = Net::new(2)?;
@@ -271,7 +265,6 @@ fn a_link_that_ends_leaves_the_queue_and_the_route_to_the_other() -> TestResult 
     Ok(())
 }
 
-/// The seq of what each node states, which moves with each statement but the renewals.
 fn stated(net: &Net) -> Vec<u64> {
     let of_1 = net.cores[&1].lsdb();
     of_1.map(|body| body.seq).collect()
@@ -305,8 +298,6 @@ fn a_link_that_is_slow_for_less_than_30_s_moves_no_route_and_one_that_stays_slow
     Ok(())
 }
 
-/// 1 has a radio, 3 a wire and 2 both. The route changes the attachment in 2, the plane of
-/// the radio does not.
 #[test]
 fn a_route_changes_the_attachment_inside_a_node_and_a_plane_does_not() -> TestResult {
     let mut net = Net::new(3)?;
@@ -323,9 +314,6 @@ fn a_route_changes_the_attachment_inside_a_node_and_a_plane_does_not() -> TestRe
     Ok(())
 }
 
-/// Both nodes dial at about the same time, over paths of about the same length, and talk all
-/// along. Whatever arrives first, both keep the link the lower dialed, and each message
-/// arrives once.
 #[test]
 fn crossed_links_leave_one_and_lose_and_double_nothing() -> TestResult {
     for one_way in [(1, 1), (1, 9), (9, 1), (30, 31), (100, 3), (3, 100)] {
@@ -366,8 +354,6 @@ fn crossed_links_leave_one_and_lose_and_double_nothing() -> TestResult {
     Ok(())
 }
 
-/// The wires of a node that was killed say nothing. It starts again and dials; the lower id
-/// had dialed the dead link. The new one is used as soon as it is two-way.
 #[test]
 fn a_node_that_started_again_is_not_kept_waiting_by_the_link_its_last_run_had() -> TestResult {
     let mut net = Net::new(2)?;
@@ -413,8 +399,6 @@ fn seeded(dials: &[Dial]) -> Vec<(StaticId, u32)> {
     seeds.collect()
 }
 
-/// An attachment that states no address, as one of loopback or without discovery, dials
-/// seeds too.
 #[test]
 fn a_seed_is_dialed_from_each_attachment() -> TestResult {
     let mut node = core(1, 1, Time::ZERO)?;

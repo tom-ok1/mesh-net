@@ -1003,8 +1003,6 @@ mod tests {
         assert_eq!(owed(&mut links), None);
     }
 
-    /// A link to the peer from attachment `near` to its `far`, whose Hello came `rtt` after
-    /// the one it answers.
     fn measured(links: &mut Links, raw: u64, (near, far): (u32, u32), rtt: u64) -> LinkId {
         let id = LinkId::from_raw(raw);
         links.insert(
@@ -1088,8 +1086,6 @@ mod tests {
         assert_eq!([1, 2, 3, 4].map(rivals), [vec![4], vec![], vec![], vec![1]]);
     }
 
-    /// The other end states 24 for the link that is measured the fastest here, so the larger
-    /// of the two costs makes the other link the cheaper one.
     #[test]
     fn the_link_that_carries_has_the_smallest_of_the_larger_costs_of_its_ends() {
         let mut links = Links::default();
@@ -1128,7 +1124,6 @@ mod tests {
         assert_eq!(links.correct(on, extra), Peers::Same);
     }
 
-    /// Its other link carries at once, and the queue goes with the peer.
     #[test]
     fn when_the_link_that_carries_ends_the_other_carries() {
         let mut links = Links::default();
