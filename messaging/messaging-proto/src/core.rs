@@ -22,6 +22,9 @@ use crate::peering::{
 use crate::time::Time;
 use crate::tree::DeliveryTree;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreOutput {
     Close {

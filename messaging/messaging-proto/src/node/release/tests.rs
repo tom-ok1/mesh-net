@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use messaging_identity::NodeKey;
 use messaging_testkit::members;
-use messaging_wire::{Event, Frame, NodeId, Payload};
-use model::NetworkName;
+use messaging_wire::{AttachmentId, Event, Frame, NodeId, Payload};
 
 use super::super::{CloseReason, Link, LinkId, Node, Output, Run};
 use crate::config::Config;
@@ -55,12 +54,12 @@ fn node(seed: u8, fast_contacts: bool) -> TestResult<Node> {
     };
     let key = Arc::new(NodeKey::new([seed; 32], &members)?);
     let run = Run::from_raw(1);
-    let mut node = Node::new(key, members, config, BTreeMap::new(), 1, run, Time::ZERO)?;
+    let mut node = Node::new(key, members, config, 1, run, Time::ZERO)?;
     let peer = PeerOn {
         peer: id(3 - seed),
-        network: NetworkName::DEFAULT,
+        attachment: AttachmentId::ONLY,
     };
-    let link = Link::new(id(seed), peer, None, LinkKind::Accepted, Time::ZERO);
+    let link = Link::new(id(seed), peer, LinkKind::Accepted, Time::ZERO);
     node.link_up(Time::ZERO, LINK, link);
     Ok(node)
 }

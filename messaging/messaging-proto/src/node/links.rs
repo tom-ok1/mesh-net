@@ -838,14 +838,20 @@ fn cheapest<'a, K: Ord>(
 
 #[cfg(test)]
 mod tests {
-    use messaging_wire::Hello;
+    use messaging_testkit::stating;
+    use messaging_wire::{Echo, Hello, LsaBody, StatedLink, Subscriptions};
 
     use super::{
-        Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Offer, PeerOn,
-        Peers, Quality, Run, Time,
+        AttachmentId, Cost, ExtraCost, HelloWindow, Link, LinkId, LinkKind, Links, NodeId, Offer,
+        Origin, PeerOn, Peers, Quality, Time,
     };
 
-    const RUN: Run = Run::from_raw(1);
+    const ME: NodeId = NodeId::from_raw(1);
+    const PEER: NodeId = NodeId::from_raw(8);
+    const THERE: Origin = Origin {
+        run: 1,
+        attachment: AttachmentId::ONLY,
+    };
 
     #[test]
     fn paired_arrivals_across_tick_boundaries_do_not_look_like_loss() {
@@ -881,18 +887,23 @@ mod tests {
     fn says(heard: bool, release: bool) -> Hello {
         Hello {
             heard,
-            run: None,
+            sent: 0,
+            echo: None,
+            origin: Some(THERE),
             release: release.then_some(Offer::from_raw(1)),
         }
     }
 
     fn accepted() -> Link {
+        accepted_on(0)
+    }
+
+    fn accepted_on(attachment: u32) -> Link {
         let peer = PeerOn {
-            peer: NodeId::from_raw(8),
-            network: NetworkName::DEFAULT,
+            peer: PEER,
+            attachment: AttachmentId::from_raw(attachment),
         };
-        let me = NodeId::from_raw(1);
-        Link::new(me, peer, None, LinkKind::Accepted, Time::ZERO)
+        Link::new(ME, peer, LinkKind::Accepted, Time::ZERO)
     }
 
     fn offers(links: &mut Links, id: LinkId) {
@@ -906,7 +917,7 @@ mod tests {
             let mut links = Links::default();
             let id = LinkId::from_raw(1);
             let link = accepted();
-            links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
+            links.insert(id, link, ExtraCost::default(), Some(Time::ZERO));
             assert!(links.hear(Time::ZERO, id, says(true, true)).is_some());
             offers(&mut links, id);
             let seen = |links: &Links| {
@@ -942,11 +953,15 @@ mod tests {
         };
         for closed in [old, new] {
             let mut links = Links::default();
-            links.insert(old, accepted(), Cost::DEFAULT, Some(Time::ZERO));
+            links.insert(old, accepted(), ExtraCost::default(), Some(Time::ZERO));
+            assert!(links.hear(Time::ZERO, old, says(true, false)).is_some());
             assert!(links.give_way(old).is_some());
             assert_eq!(yields(&links), []);
 
-            links.insert(new, accepted(), Cost::DEFAULT, Some(Time::ZERO));
+            links.insert(new, accepted(), ExtraCost::default(), Some(Time::ZERO));
+            assert!(links.give_way(old).is_some());
+            assert_eq!(yields(&links), [], "the end of the new one is not known");
+            assert!(links.hear(Time::ZERO, new, says(false, false)).is_some());
             assert!(links.give_way(old).is_some());
             assert_eq!(yields(&links), [old]);
             assert!(links.remove(closed).is_some());
@@ -959,7 +974,7 @@ mod tests {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);
         let link = accepted();
-        links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
+        links.insert(id, link, ExtraCost::default(), Some(Time::ZERO));
         for offer in [true, false, true] {
             assert!(links.hear(Time::ZERO, id, says(true, offer)).is_some());
             let offered = links.iter().map(|(_, link)| link.peer_offers_release());
@@ -972,16 +987,158 @@ mod tests {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);
         let link = accepted();
-        links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
+        links.insert(id, link, ExtraCost::default(), Some(Time::ZERO));
         assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
         let owed = |links: &mut Links| {
             let sender = links.sending(id)?;
-            sender.hello.take_owed(RUN, sender.release.offer())
+            let hello = sender
+                .hello
+                .take_owed(Time::ZERO, THERE, sender.release.offer())?;
+            Some((hello.heard, hello.release.is_some()))
         };
-        assert_eq!(owed(&mut links), Some(says(true, false)));
+        assert_eq!(owed(&mut links), Some((true, false)));
         assert_eq!(owed(&mut links), None);
         offers(&mut links, id);
-        assert_eq!(owed(&mut links), Some(says(true, true)));
+        assert_eq!(owed(&mut links), Some((true, true)));
         assert_eq!(owed(&mut links), None);
+    }
+
+    /// A link to the peer from attachment `near` to its `far`, whose Hello came `rtt` after
+    /// the one it answers.
+    fn measured(links: &mut Links, raw: u64, (near, far): (u32, u32), rtt: u64) -> LinkId {
+        let id = LinkId::from_raw(raw);
+        links.insert(
+            id,
+            accepted_on(near),
+            ExtraCost::default(),
+            Some(Time::ZERO),
+        );
+        greets_after(links, id, far, 0, rtt);
+        id
+    }
+
+    fn greets_after(links: &mut Links, id: LinkId, far: u32, at: u64, rtt: u64) {
+        links.owe_hellos();
+        let sent = links.sending(id).and_then(|sender| {
+            let hello = sender.hello;
+            hello.take_owed(Time::from_millis(at), THERE, None)
+        });
+        let echo = sent.map(|hello| Echo {
+            sent: hello.sent,
+            held_ms: 0,
+        });
+        let hello = Hello {
+            echo,
+            origin: Some(Origin {
+                attachment: AttachmentId::from_raw(far),
+                ..THERE
+            }),
+            ..says(true, false)
+        };
+        let _ = links.hear(Time::from_millis(at + rtt), id, hello);
+    }
+
+    fn peer_states(links: &mut Links, stated: &[(u32, u32, u16)]) {
+        let rows = stated.iter().map(|(theirs, mine, cost)| {
+            let link = StatedLink {
+                peer: ME,
+                peer_attachment: AttachmentId::from_raw(*mine),
+                cost: Cost::new(*cost).unwrap(),
+            };
+            (AttachmentId::from_raw(*theirs), link)
+        });
+        let body = LsaBody {
+            origin: PEER,
+            seq: 1,
+            run: 1,
+            attachments: stating(rows).unwrap(),
+            subscriptions: Subscriptions::default(),
+        };
+        links.heard_statement(ME, PEER, Some(&body));
+    }
+
+    #[test]
+    fn a_link_whose_other_end_is_not_named_is_not_two_way() {
+        let mut links = Links::default();
+        let id = LinkId::from_raw(1);
+        links.insert(id, accepted(), ExtraCost::default(), Some(Time::ZERO));
+        let nameless = Hello {
+            origin: None,
+            ..says(true, false)
+        };
+        assert!(links.hear(Time::ZERO, id, nameless).is_some());
+        assert_eq!((links.is_up(PEER), links.listed().len()), (false, 0));
+        assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
+        assert_eq!((links.is_up(PEER), links.listed().len()), (true, 1));
+    }
+
+    #[test]
+    fn links_that_differ_in_an_end_are_listed_apart_and_no_rivals() {
+        let mut links = Links::default();
+        for (raw, ends) in [(1, (0, 0)), (2, (0, 1)), (3, (1, 0)), (4, (0, 0))] {
+            measured(&mut links, raw, ends, 0);
+        }
+        assert_eq!(links.listed().len(), 3);
+        let rivals = |raw| {
+            let link = links.get(LinkId::from_raw(raw)).unwrap();
+            let others = links.iter().filter(|(id, _)| id.as_raw() != raw);
+            let rivals = others.filter(|(_, other)| other.is_rival_of(link));
+            rivals.map(|(id, _)| id.as_raw()).collect::<Vec<_>>()
+        };
+        assert_eq!([1, 2, 3, 4].map(rivals), [vec![4], vec![], vec![], vec![1]]);
+    }
+
+    /// The other end states 24 for the link that is measured the fastest here, so the larger
+    /// of the two costs makes the other link the cheaper one.
+    #[test]
+    fn the_link_that_carries_has_the_smallest_of_the_larger_costs_of_its_ends() {
+        let mut links = Links::default();
+        let slow = measured(&mut links, 1, (0, 0), 20);
+        let fast = measured(&mut links, 2, (1, 1), 2);
+        assert_eq!(links.link(PEER), Some(fast));
+        peer_states(&mut links, &[(0, 0, 10), (1, 1, 24)]);
+        assert_eq!(links.link(PEER), Some(slow));
+        peer_states(&mut links, &[(0, 0, 10), (1, 1, 16)]);
+        assert_eq!(links.link(PEER), Some(slow), "a tie moves nothing");
+        peer_states(&mut links, &[(0, 0, 10), (1, 1, 12)]);
+        assert_eq!(links.link(PEER), Some(fast));
+        peer_states(&mut links, &[(0, 1, 10), (1, 0, 10)]);
+        assert_eq!(links.link(PEER), Some(fast), "pairs the ends crosswise");
+        peer_states(&mut links, &[(0, 0, 10)]);
+        assert_eq!(links.link(PEER), Some(slow), "stated no more");
+    }
+
+    #[test]
+    fn a_correction_of_an_attachment_adds_to_the_cost_of_the_links_on_it() {
+        let mut links = Links::default();
+        let near = measured(&mut links, 1, (0, 0), 2);
+        let far = measured(&mut links, 2, (1, 1), 20);
+        let costs = |links: &Links| {
+            let infos = links.infos(Time::ZERO);
+            infos.map(|info| info.cost.as_raw()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (costs(&links), links.link(PEER)),
+            (vec![10, 16], Some(near))
+        );
+        let extra = ExtraCost::new(50).unwrap();
+        let on = AttachmentId::from_raw(0);
+        assert_eq!(links.correct(on, extra), Peers::Changed);
+        assert_eq!((costs(&links), links.link(PEER)), (vec![60, 16], Some(far)));
+        assert_eq!(links.correct(on, extra), Peers::Same);
+    }
+
+    /// Its other link carries at once, and the queue goes with the peer.
+    #[test]
+    fn when_the_link_that_carries_ends_the_other_carries() {
+        let mut links = Links::default();
+        let slow = measured(&mut links, 1, (0, 0), 20);
+        let fast = measured(&mut links, 2, (1, 1), 2);
+        assert_eq!(links.link(PEER), Some(fast));
+        let ended = links
+            .end(fast)
+            .map(|(ended, peers)| (ended.queue.is_none(), peers));
+        assert_eq!(ended, Some((true, Peers::Changed)));
+        assert_eq!(links.link(PEER), Some(slow));
     }
 }
