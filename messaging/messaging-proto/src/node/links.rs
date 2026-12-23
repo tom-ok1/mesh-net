@@ -837,6 +837,27 @@ mod tests {
     }
 
     #[test]
+    fn a_link_gives_way_only_while_another_to_the_same_peer_is_up() {
+        let (old, new) = (LinkId::from_raw(1), LinkId::from_raw(2));
+        let yields = |links: &Links| {
+            let yielding = links.iter().filter(|(_, link)| link.gives_way());
+            yielding.map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        for closed in [old, new] {
+            let mut links = Links::default();
+            links.insert(old, accepted(), Cost::DEFAULT, Some(Time::ZERO));
+            assert!(links.give_way(old).is_some());
+            assert_eq!(yields(&links), []);
+
+            links.insert(new, accepted(), Cost::DEFAULT, Some(Time::ZERO));
+            assert!(links.give_way(old).is_some());
+            assert_eq!(yields(&links), [old]);
+            assert!(links.remove(closed).is_some());
+            assert_eq!(yields(&links), []);
+        }
+    }
+
+    #[test]
     fn the_latest_hello_of_the_peer_decides_whether_it_offers_release() {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);

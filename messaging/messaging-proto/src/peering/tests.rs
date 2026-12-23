@@ -658,6 +658,37 @@ fn higher_id_answers(early: bool) -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_neighbour_whose_link_is_offered_still_takes_a_place() -> TestResult {
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let everyone = [1, 2, 3];
+    let mut node = node(&everyone, Config::default())?;
+    let mut peering = Peering::new(key(1)?, members(&everyone)?, config, 1_000, 1, Time::ZERO)?;
+    let link = LinkId::from_raw(1);
+    let place = (ATTACHMENT, NETWORK);
+    take(&mut node, &mut peering, link, 2, place, LinkKind::Accepted)?;
+    hears(&mut node, Time::ZERO, false);
+    for release in [false, true] {
+        node.offer_release(Time::ZERO, link, release);
+        let offers = node.links().iter().map(|(_, link)| link.offers_release());
+        assert_eq!(offers.collect::<Vec<_>>(), [release]);
+        let another = LinkId::from_raw(2);
+        let taken = take(
+            &mut node,
+            &mut peering,
+            another,
+            3,
+            place,
+            LinkKind::Accepted,
+        );
+        assert!(taken.is_err(), "offered: {release}");
+    }
+    Ok(())
+}
+
 const NETWORK: NetworkName = NetworkName::DEFAULT;
 
 fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {

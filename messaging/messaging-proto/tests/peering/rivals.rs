@@ -85,6 +85,31 @@ fn the_lower_id_offers_the_old_link_and_closes_it_once_the_new_one_carries_and_i
     Ok(())
 }
 
+/// The neighbour has read all that was on a link that closes empty, so the link state that
+/// crossed it is not sent once more.
+#[test]
+fn link_state_that_crossed_the_old_link_is_not_sent_again_on_the_new_one() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = with_two_links(low, high)?;
+    let is_lsa = |frame: &Frame| matches!(frame, Frame::Lsa(_));
+    let on_old = d.says(at(20), link(OLD))?;
+    assert!(on_old.iter().any(is_lsa), "{on_old:?}");
+    let lower = offer(&on_old).ok_or("not offered")?;
+    d.hears(at(30), link(OLD), &hello(Some(THEIRS)));
+    d.hears(at(40), link(NEW), &hello(None));
+    let round = Round {
+        lower,
+        higher: THEIRS,
+    };
+    assert_eq!(drained(&d.says(at(40), link(OLD))?), Some(round));
+    d.says(at(40), link(NEW))?;
+    d.hears(at(50), link(OLD), &Frame::Drained(round));
+    assert_eq!(drain(&mut d), [PeeringOutput::Close { link: link(OLD) }]);
+    let after = d.says(at(50), link(NEW))?;
+    assert!(!after.iter().any(is_lsa), "{after:?}");
+    Ok(())
+}
+
 /// The higher id sends on the new link as soon as it can, and lets go of the one the lower
 /// id offers, be it the other one: the two may have come up in another order there.
 #[test]
@@ -272,13 +297,15 @@ fn a_peer_that_never_finishes_a_handover_has_one_link_after_240_s() -> TestResul
             d.handle_timeout(at(240_009));
             assert_eq!(closes(&mut d), [], "{stalls:?} at {me}");
             d.handle_timeout(at(240_010));
-            let (closed, left) = if stalls == Stalls::NewIsOneWay {
+            let (gives_up, left) = if stalls == Stalls::NewIsOneWay {
                 (NEW, OLD)
             } else {
                 (OLD, NEW)
             };
-            let closed = PeeringOutput::Close { link: link(closed) };
-            assert_eq!(closes(&mut d), [closed], "{stalls:?} at {me}");
+            let given_up = PeeringOutput::Close {
+                link: link(gives_up),
+            };
+            assert_eq!(closes(&mut d), [given_up], "{stalls:?} at {me}");
             assert_eq!(d.sends_on(id(peer)), Some(link(left)));
             assert_eq!(d.core.links(at(240_010)).len(), 1);
         }

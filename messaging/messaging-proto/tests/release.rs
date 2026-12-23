@@ -191,19 +191,16 @@ impl Net {
         last.millis_since(self.now)
     }
 
-    /// Notes the messages on the wire of `link`, which node `i` closes, unless the two have
-    /// another one: the core gives up the second of two links on a network at once.
+    /// Notes the messages on the wire of `link`, which node `i` closes.
     fn audit(&mut self, i: usize, link: LinkId) {
-        let nodes = |ends: &Wire| ends.map(|end| end.map(|(node, _)| node));
-        let ours = |(_, ends): &(usize, &Wire)| ends.contains(&Some((i, link)));
-        let Some((wire, ends)) = self.wires.iter().enumerate().find(ours) else {
+        let ours = |ends: &Wire| ends.contains(&Some((i, link)));
+        let Some(wire) = self.wires.iter().position(ours) else {
             return;
         };
-        let pair = nodes(ends);
-        let has_another = self.wires.iter().enumerate().any(|(other, ends)| {
-            let [a, b] = nodes(ends);
-            other != wire && (pair == [a, b] || pair == [b, a])
-        });
+        let pair = self
+            .wires
+            .get(wire)
+            .map(|ends| ends.map(|end| end.map(|(node, _)| node)));
         let messages = self
             .on_the_way
             .values()
@@ -214,7 +211,7 @@ impl Net {
                 _ => false,
             })
             .count();
-        if messages > 0 && !has_another {
+        if messages > 0 {
             self.abandoned.push(format!(
                 "{messages} messages on the link of {pair:?} that {i} closed at {:?}",
                 self.now
