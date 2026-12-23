@@ -607,3 +607,30 @@ fn a_node_links_over_the_cheaper_network_again_after_a_restart() -> Result<(), S
     }
     Ok(())
 }
+
+/// The check that links are maximal flags two links between a pair on one network, as while
+/// one gives way to the other, and no longer once one is left. A link on each of two networks
+/// is no violation.
+#[test]
+fn two_links_between_a_pair_on_one_network_violate_the_check() -> Result<(), String> {
+    let seed = 0;
+    let elsewhere = at(seed, NetworkName::new("elsewhere"))?;
+    for (second, flagged, left) in [(NetworkName::DEFAULT, true, 1), (elsewhere, false, 2)] {
+        let mut sim = at(
+            seed,
+            Sim::with_peering(seed, 2, Config::default(), DISCOVERY),
+        )?;
+        sim.connect_on(0, 1, NetworkName::DEFAULT);
+        at(seed, sim.run_for(1_000))?;
+        sim.connect_on(0, 1, second);
+        assert_eq!(sim.links_between(0, 1).len(), 2, "{second}");
+        let said = sim.check_links_maximal().map_err(|e| e.to_string());
+        let two = |said: &String| said.contains("two links between 0 and 1");
+        assert_eq!(said.as_ref().is_err_and(two), flagged, "{second}: {said:?}");
+        assert_eq!(said.is_err(), flagged, "{second}: {said:?}");
+        at(seed, sim.run_for(1_000))?;
+        assert_eq!(sim.links_between(0, 1).len(), left, "{second}");
+        at(seed, sim.check_links_maximal())?;
+    }
+    Ok(())
+}
