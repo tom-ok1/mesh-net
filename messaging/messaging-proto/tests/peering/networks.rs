@@ -587,6 +587,51 @@ fn an_address_both_announced_and_stated_is_dialed_once_a_round() -> TestResult {
     Ok(())
 }
 
+/// A link to a neighbour on each network, two-way at this end for good; the one on the
+/// default network costs less. What waits for the neighbour goes over the edge the routes
+/// count: on a network where the neighbour lists this node no more, it is not one.
+#[test]
+fn a_link_the_neighbour_states_no_more_gives_way_to_one_it_states() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    for (raw, way) in [(1, ATTACHMENT), (2, ATTACHMENT2)] {
+        assert!(d.link_up(Time::ZERO, link(raw), id(2), Some(way), LinkKind::Accepted));
+        d.link_adjacent(Time::ZERO, link(raw));
+    }
+    let states = |on_default: &[u8], on_other: &[u8]| -> TestResult<NetworkTable> {
+        let networks = [
+            (DEFAULT, Cost::DEFAULT, on_default),
+            (other_network(), Cost::new(20)?, on_other),
+        ];
+        let networks = networks.into_iter().map(|(name, cost, neighbors)| {
+            let network = NetworkStatement {
+                cost,
+                addrs: AddrList::default(),
+                neighbors: NeighborList::new(neighbors.iter().map(|peer| id(*peer)))?,
+            };
+            Ok((name, network))
+        });
+        Ok(NetworkTable::new(networks.collect::<TestResult<_>>()?)?)
+    };
+    let nobody: &[u8] = &[];
+    let on_other = Some(other_network());
+    for (seq, (on_default, on_the_other, expected)) in (1..).zip([
+        (&[1][..], &[1][..], Some(DEFAULT)),
+        (&[1], nobody, Some(DEFAULT)),
+        (nobody, &[1], on_other),
+        (nobody, &[1], on_other),
+        (&[1], &[1], Some(DEFAULT)),
+    ]) {
+        let table = states(on_default, on_the_other)?;
+        d.states(at(seq), link(1), (2, seq, LIFETIME_MS), table)?;
+        let route = d.core.routes().first().map(|route| route.link);
+        let links = d.core.links(at(seq)).into_iter();
+        let on = links.filter(|link| Some(link.link) == route);
+        assert_eq!(on.map(|link| link.network).next(), expected, "{seq}");
+    }
+    Ok(())
+}
+
 // Seeds.
 
 /// The state of the only static address, with whether it has a failure.

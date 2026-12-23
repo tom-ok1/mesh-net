@@ -23,8 +23,26 @@ pub(crate) struct Link {
     cost: Cost,
     hello: Option<Hello>,
     release: Release,
+    listing: Listing,
     in_flight: BytesInFlight,
     carried_lsa: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    NotYet,
+    Listed,
+    Withdrawn,
+}
+
+impl Listing {
+    fn hear(&mut self, lists_us: bool) {
+        *self = match (*self, lists_us) {
+            (_, true) => Self::Listed,
+            (Self::Listed | Self::Withdrawn, false) => Self::Withdrawn,
+            (Self::NotYet, false) => Self::NotYet,
+        };
+    }
 }
 
 pub(super) type BytesInFlight = BTreeMap<LaneIndex, u64>;
@@ -47,6 +65,7 @@ impl Link {
             cost: Cost::DEFAULT,
             hello: None,
             release: Release::new(me, peer),
+            listing: Listing::NotYet,
             in_flight: BytesInFlight::new(),
             carried_lsa: false,
         }
@@ -308,6 +327,7 @@ impl Links {
         link.cost = cost;
         link.hello = hello_from.map(Hello::new);
         link.release.start_over();
+        link.listing = Listing::NotYet;
         link.carried_lsa = false;
         if link.hello.is_some() {
             self.adjacencies
@@ -528,6 +548,13 @@ impl Links {
         let Some(adjacency) = self.adjacencies.get_mut(&peer) else {
             return;
         };
+        if let Some(body) = statement {
+            for link in self.by_id.values_mut().filter(|link| link.peer == peer) {
+                let theirs = body.networks.get(link.network);
+                link.listing
+                    .hear(theirs.is_some_and(|theirs| theirs.neighbors.contains(&me)));
+            }
+        }
         adjacency.stated = statement
             .into_iter()
             .flat_map(|body| body.networks.iter())
@@ -617,9 +644,12 @@ impl Links {
         adjacency.current = by_id
             .iter()
             .filter(|(_, link)| link.peer == peer)
-            .filter_map(|(id, link)| Some((cost_of(link, link.quality()?), *id)))
-            .min_by_key(|(cost, id)| (*cost, Some(*id) != adjacency.current, *id))
-            .map(|(_, id)| id);
+            .filter_map(|(id, link)| {
+                let cost = cost_of(link, link.quality()?);
+                Some((link.listing == Listing::Withdrawn, cost, *id))
+            })
+            .min_by_key(|(gone, cost, id)| (*gone, *cost, Some(*id) != adjacency.current, *id))
+            .map(|(_, _, id)| id);
     }
 }
 
