@@ -256,7 +256,7 @@ impl Node {
             run,
             links: Links::default(),
             lsdb: BTreeMap::new(),
-            seq: OwnSeq::starting_at(0),
+            seq: OwnSeq::starting_at(started_ms),
             routes: BTreeMap::new(),
             next_hello: now.plus_millis(config.heartbeat_ms()),
             next_refresh: now,

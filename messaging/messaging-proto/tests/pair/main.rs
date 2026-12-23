@@ -163,11 +163,11 @@ fn back_after_a_blip(
 
 /// The other end still holds a link of the run before, which stays up at it for up to 4 s and
 /// carries nothing. The first link of the new run brings the routes all the same, whether the
-/// clock of the node went on or was set back, and what was lost on the dead link is asked
-/// again at once.
+/// clock of the node went on, was set back or is far ahead, and what was lost on the dead
+/// link is asked again at once.
 #[test]
 fn a_node_that_lost_its_power_has_its_routes_soon_after_it_is_back() -> TestResult {
-    for clock_ms in [None, Some(1)] {
+    for clock_ms in [None, Some(1), Some(1 << 50)] {
         for (seeds, fast_contacts) in [(1, false), (1, true), (2, false)] {
             let back = back_after_a_blip(60, seeds, clock_ms, fast_contacts)?;
             let median = back.linked_ms.get(30).copied();
