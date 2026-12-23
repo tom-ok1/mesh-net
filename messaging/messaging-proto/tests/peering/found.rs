@@ -1568,3 +1568,25 @@ fn dead_peers_of_lower_ids_do_not_keep_a_live_one_from_its_turn() -> TestResult 
     }
     Ok(())
 }
+
+/// Of the peers never dialed, the one that has waited longest has the first free slot.
+#[test]
+fn of_two_peers_never_dialed_the_one_found_first_is_dialed_first() -> TestResult {
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let mut d = peering_side_with(1, &[1, 2, 3, 4], config)?;
+    for (ms, peer) in [(0, 4), (10, 3), (20, 2)] {
+        d.found(at(ms), ATTACHMENT, id(peer), addrs("found")?);
+    }
+    let mut dialed = Vec::new();
+    for ms in [30, 40, 50] {
+        for (peer, _) in dials(&drain(&mut d)) {
+            dialed.push(peer);
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
+        }
+    }
+    assert_eq!(dialed, [id(4), id(3), id(2)]);
+    Ok(())
+}

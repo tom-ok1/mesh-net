@@ -479,13 +479,13 @@ impl Connections {
         links: &Links,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let due: BTreeSet<(Option<Time>, DialTarget)> = self
+        let due: BTreeSet<(Option<Time>, Time, DialTarget)> = self
             .targets
             .iter()
             .filter(|(_, schedule)| schedule.next_attempt <= now)
-            .map(|(target, schedule)| (schedule.tried, *target))
+            .map(|(target, schedule)| (schedule.tried, schedule.next_attempt, *target))
             .collect();
-        for (_, target) in due {
+        for (_, _, target) in due {
             if !self.can_dial(target, known, links) {
                 continue;
             }
