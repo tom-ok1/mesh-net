@@ -1,3 +1,5 @@
+mod radio;
+pub use radio::{Reception, Traffic};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
@@ -9,9 +11,9 @@ use messaging_proto::{
     Sending, StaticId,
 };
 pub use messaging_proto::{
-    ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
-    MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestError, RequestId,
-    ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
+    ChannelId, Config, Counters, Diagnostic, Event, IncomingEvent, LINK_MESSAGE_BYTES,
+    LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PeeringConfig, Preference, PublishDrop,
+    RequestError, RequestId, ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
 };
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
@@ -53,6 +55,7 @@ pub enum MediumKind {
 
 #[derive(Debug, Clone)]
 struct Medium {
+    radio: Option<radio::Radio>,
     kind: MediumKind,
     attached: BTreeSet<usize>,
     preferences: BTreeMap<usize, Preference>,
@@ -267,16 +270,16 @@ enum Cargo {
     Data { originated: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Arrival {
     pub node: usize,
-    pub event: Event,
+    pub event: IncomingEvent,
 }
 
 impl Arrival {
     #[must_use]
-    pub fn new(node: usize, event: Event) -> Self {
+    pub fn new(node: usize, event: IncomingEvent) -> Self {
         Self { node, event }
     }
 
@@ -291,6 +294,7 @@ impl Arrival {
 
 #[derive(Debug)]
 struct SimNode {
+    open_wires: BTreeSet<WireId>,
     seed: [u8; 32],
     id: NodeId,
     core: Core,
@@ -374,6 +378,7 @@ impl Sim {
                     Time::ZERO,
                 )?;
                 Ok(SimNode {
+                    open_wires: BTreeSet::new(),
                     seed,
                     id,
                     timer: core.poll_timeout(),
@@ -460,6 +465,7 @@ impl Sim {
 
     pub fn add_medium(&mut self, kind: MediumKind) -> usize {
         self.media.push(Medium {
+            radio: None,
             kind,
             attached: BTreeSet::new(),
             preferences: BTreeMap::new(),
@@ -947,6 +953,11 @@ impl Sim {
         }
         l.up = false;
         let (a, b) = (l.a, l.b);
+        for end in [a, b] {
+            if let Some(node) = self.nodes.get_mut(end) {
+                node.open_wires.remove(&link);
+            }
+        }
         let ends = std::mem::take(&mut l.ends);
         self.in_flight.retain(|_, f| f.link != link);
         self.senders.retain(|(id, _), _| *id != link);
@@ -1146,17 +1157,45 @@ impl Sim {
         Ok(())
     }
 
-    pub fn respond(
+    pub fn set_reply_reservation(&mut self, at: usize, bytes: usize) -> Result<(), Violation> {
+        self.node_mut(at)?.set_reply_reservation(bytes);
+        Ok(())
+    }
+
+    pub fn assign_reply(
         &mut self,
         at: usize,
-        token: ResponseToken,
+        handle: &messaging_proto::ReplyHandle,
+        scope: messaging_proto::ResponseScope,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        Ok(self.node_mut(at)?.assign_reply(now, handle, scope)?)
+    }
+
+    pub fn close_reply_scope(
+        &mut self,
+        at: usize,
+        scope: messaging_proto::ResponseScope,
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
         let now = self.now;
-        self.node_mut(at)?.respond(now, token, payload)?;
+        let result = self.node_mut(at)?.close_reply_scope(now, scope, &payload);
         self.drain(at);
-        Ok(())
+        Ok(result?)
+    }
+
+    pub fn respond(
+        &mut self,
+        at: usize,
+        handle: messaging_proto::ReplyHandle,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = Payload::new(payload.to_vec())?;
+        let now = self.now;
+        let result = self.node_mut(at)?.respond(now, handle, payload);
+        self.drain(at);
+        Ok(result?)
     }
 
     pub fn open_channel(
@@ -1267,11 +1306,11 @@ impl Sim {
         self.drain(i);
     }
 
-    pub fn poll_event(&mut self, i: usize) -> Option<Event> {
+    pub fn poll_event(&mut self, i: usize) -> Option<IncomingEvent> {
         let node = self.nodes.get_mut(i)?;
-        let event = node.core.poll_event()?;
-        node.waiting = node.waiting.saturating_sub(1);
-        Some(event)
+        let event = node.core.poll_event(self.now);
+        node.waiting = node.core.events().len();
+        event
     }
 
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
@@ -1529,6 +1568,11 @@ impl Sim {
             return;
         };
         l.up = true;
+        for end in [a, b] {
+            if let Some(node) = self.nodes.get_mut(end) {
+                node.open_wires.insert(link);
+            }
+        }
         l.epoch += 1;
         l.ends = ends;
         l.last_arrival_at_a = now;
@@ -1630,11 +1674,11 @@ impl Sim {
         loop {
             let mut scheduled = Vec::new();
             let mut progressed = self.take_outputs(i, &mut scheduled);
-            let links: Vec<WireId> = self
-                .links
-                .iter()
-                .filter(|(_, l)| l.up && l.other(i).is_some())
-                .map(|(id, _)| *id)
+            let links: Vec<_> = self
+                .nodes
+                .get(i)
+                .into_iter()
+                .flat_map(|node| node.open_wires.iter().copied())
                 .collect();
             for link in links {
                 progressed |= self.feed(i, link);
@@ -1687,7 +1731,7 @@ impl Sim {
                 node.published
                     .push((*origin, topic.clone(), payload.clone()));
             }
-            node.events.push((now, event.clone()));
+            node.events.push((now, event.snapshot()));
         }
     }
 
@@ -1823,7 +1867,7 @@ impl Sim {
                 let Some(medium) = medium_of(attachment) else {
                     return;
                 };
-                let arrival = self.now.plus_millis(SEGMENT_LATENCY_MS);
+
                 let hearers: Vec<usize> = self
                     .media
                     .get(medium)
@@ -1835,7 +1879,25 @@ impl Sim {
                             .collect()
                     })
                     .unwrap_or_default();
+                let radio = self.media.get_mut(medium).and_then(|m| m.radio.as_mut());
+                let mut broadcast = match radio {
+                    Some(radio) => {
+                        let Some(sent) = radio.broadcast(self.now, from, bytes.len()) else {
+                            return;
+                        };
+                        Some((radio, sent))
+                    }
+                    None => None,
+                };
                 for to in hearers {
+                    let arrival = if let Some((radio, sent)) = broadcast.as_mut() {
+                        let Some(at) = radio.receive_broadcast(*sent, from, to) else {
+                            continue;
+                        };
+                        at
+                    } else {
+                        self.now.plus_millis(SEGMENT_LATENCY_MS)
+                    };
                     let bytes = bytes.clone();
                     self.datagrams.insert(
                         (arrival, self.next_event),
@@ -1917,7 +1979,18 @@ impl Sim {
             Some((to, _)) if self.distrusted.contains(&pair(from, to)) => {
                 self.dial_failed(from, target, DialFailure::Untrusted);
             }
-            Some((to, medium)) => self.admit(from, to, peer, medium),
+            Some((to, medium)) => {
+                if self
+                    .media
+                    .get_mut(medium)
+                    .and_then(|m| m.radio.as_mut())
+                    .is_some_and(|radio| !radio.handshake(from, to))
+                {
+                    self.dial_failed(from, target, DialFailure::Unreachable);
+                } else {
+                    self.admit(from, to, peer, medium);
+                }
+            }
         }
     }
 
@@ -2169,7 +2242,20 @@ impl Sim {
         let Some(l) = self.links.get_mut(&frame.link) else {
             return;
         };
-        let earliest = sent.plus_millis(l.latency_ms);
+        let earliest = if let Some(radio) =
+            l.medium.and_then(|m| self.media.get_mut(m)?.radio.as_mut())
+        {
+            let Some(from) = l.other(frame.to) else {
+                return;
+            };
+            let Some(at) = radio.frame(sent, from, frame.to, frame.bytes.len(), frame.application)
+            else {
+                return;
+            };
+            at
+        } else {
+            sent.plus_millis(l.latency_ms)
+        };
         let last = if frame.to == l.a {
             &mut l.last_arrival_at_a
         } else {
@@ -2235,6 +2321,7 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
                 tally.requests_timed_out_early += 1;
             }
         }
+        Diagnostic::IncomingFull { .. } => tally.incoming_requests_full += 1,
         Diagnostic::Retransmitted { .. } => tally.request_retransmissions += 1,
         Diagnostic::Relayed { .. } => {}
         Diagnostic::PublishDropped { .. } => tally.publishes_dropped += 1,
@@ -2287,6 +2374,7 @@ fn on_wire(mut diagnostic: Diagnostic, wire: impl Fn(LinkId) -> LinkId) -> Diagn
         | Diagnostic::CopyExpired { .. }
         | Diagnostic::CopyEnded { .. }
         | Diagnostic::NoSubscriber { .. }
+        | Diagnostic::IncomingFull { .. }
         | Diagnostic::LinkRefused { .. } => {}
     }
     diagnostic

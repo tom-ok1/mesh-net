@@ -40,6 +40,101 @@ commands call. A call of one service on the other's socket fails with UNIMPLEMEN
 so an application given only the first cannot read the node's links, routes, link
 state, peers, counts or log; `GetNode` still tells it which nodes are adjacent and
 which the node reaches.
+
+### Task calls
+
+Use `Call` for a single result or `RunTask` to also receive acceptance
+(`PENDING`) and optional progress (`RUNNING`). Both finish with `DONE`.
+Feedback can be skipped. An application failure is a result with outcome
+`FAILED`. Rejection and communication failures are RPC errors.
+
+On the serving side, open `Serve` and publish the entity periodically.
+Start succeeds when the application decides to begin execution. Cancel
+succeeds when the application accepts the cancellation request. Each
+decision is the response to the original request. Queueing an offer
+alone leaves the caller waiting. A full queue returns resource exhaustion,
+a disconnected agent returns unavailable, and explicit refusal returns
+failed precondition. The typed Rust server decodes the spec
+and checks `Handler::accepts` before acceptance. Handlers accept valid specs
+by default. A malformed spec returns `InvalidSpec`, an unsupported task
+kind returns `KindNotAccepted`, and a handler refusal returns `Rejected`.
+The typed server accepts cancellation only while a handler is running.
+After the handler returns, its result can still be waiting for acknowledgement.
+`TaskClient::call` decodes only the final result. Use `TypedTask::next` to
+decode feedback as well.
+
+In Rust, each raw `AgentEvent::Start` or `AgentEvent::Cancel` carries a
+one-use `reply`. Call `reply.accept().await` to accept the request or
+`reply.reject().await` to refuse it. Dropping the responder or
+closing the server releases undecided offers as unavailable. Success
+confirms the local node committed the response. The caller can still
+time out before receiving it.
+
+Answer each `Start` or `CancelRequested` with a `Reply` echoing its
+`request` and setting `accepted`. After accepting a start, send zero or
+more progress reports and one completion. Each `Report` carries the
+task ID, author node, state (including the final outcome) and detail.
+Use distinct `request_id` values to correlate replies, reports and publishes
+with their acknowledgements or refusals. A completion acknowledgement
+means the author's daemon received the result. A feedback acknowledgement
+only confirms local submission. A completion request ends after 90 seconds.
+The typed Rust server sends it again for up to an hour while the author is in
+reach, 8 at once for each author. It refuses a start as RESOURCE_EXHAUSTED
+while 512 results wait for its author, and reports a result too large to send
+as failed. Every other client repeats a completion that was refused with
+DEADLINE_EXCEEDED, UNAVAILABLE or RESOURCE_EXHAUSTED. A NOT_FOUND then means
+the call already ended. If the local node has no route, feedback submission
+fails with unavailable.
+
+`wait_ms` bounds discovery, `lifetime_ms` bounds start acceptance (up to
+one hour), and `timeout_ms` bounds the whole call after discovery
+(default one hour). Keep the owner and task ID for `CancelTask` on the
+author node while the call is live. Closing a stream or timing out does
+not stop application work. Only a final `CANCELLED` confirms cancellation.
+If completion arrives first, an outstanding `CancelTask` still returns the
+agent's decision. Its success response contains the task as it was when
+cancellation was requested, with `cancel_requested` set. A timeout leaves
+the decision unknown. The original call can still receive `CANCELLED`.
+If both deadlines coincide, a valid cancellation report received before
+the call deadline completes the call even if the Cancel decision was lost.
+A new report at the deadline is too late.
+
+The application owns execution, deduplication across calls, and any
+recovery. Omit the optional 16-byte ID to generate a fresh one. Never
+reuse an ID. Messaging suppresses retransmissions within a bounded
+in-memory window. Coordination reserves the maximum encoded decision size
+per incoming request. Request bytes, response bytes and entry counts remain
+bounded across the node. Committing a response frees the request body budget.
+Until the original deadline, the node recognizes a retry by its source and
+request ID and replays the cached response. For 60 seconds after it, the node
+drops a retry that was still on its way. A node holds at most 1,024 requests
+that wait for an answer. It remembers at most 16,384 requests, answered ones
+included, until their deadlines: a Start with a lifetime of one hour is
+remembered for that hour, and a completion for its 90 seconds. One node never
+takes more than the room left free, so alone it gets half: one owner can
+complete about 90 calls per second at one author. When the room is short, the
+node first forgets requests past their deadlines. A request refused at these
+limits is retried until its own deadline. The admin counter
+`incoming_requests_full` counts the refused copies.
+
+Serve sessions are local. Reopening Serve for the same entity on the same
+owner lets the application report on a live call using the original author
+and task ID. Cancel goes to the current agent for that entity and task kind.
+The application must recover its own work, reject unknown cancellations
+and prevent conflicting reports. Closing Serve revokes outstanding offers
+and local handles. One Serve stream takes at most 64 unacknowledged reports
+and refuses more with RESOURCE_EXHAUSTED. Reports it took before the client
+ended the stream still go to their authors, though their acknowledgements may
+not come back. No work is replayed.
+
+Upgrade peers together for Task RPC v2. Report revisions increase across
+Serve replacements, and across a daemon restart as long as the wall clock does
+not go back. A daemon restart resets the deduplication window and loses the live
+calls it authored. An author is not told that an owner restarted or went out of
+reach: the call goes on until a report or its timeout.
+Recovery across daemon restarts is not guaranteed. Reopen Serve, republish
+and reconcile ambiguous results before starting new work.
+
 Generate a client from mesh.proto with your language's gRPC tools and connect to
 `unix:<socket path>`. Types are the protobuf full
 names of your own messages (`acme.Drone`), and bodies are those messages, encoded by

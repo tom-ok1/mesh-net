@@ -29,6 +29,7 @@ pub(crate) fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
             "messaging.request_retransmissions",
             m.request_retransmissions,
         ),
+        ("messaging.incoming_requests_full", m.incoming_requests_full),
         ("messaging.responses_unmatched", m.responses_unmatched),
         ("messaging.responses_stale", m.responses_stale),
         ("messaging.notifications_stale", m.notifications_stale),

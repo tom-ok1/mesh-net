@@ -25,6 +25,7 @@ const SHORT_LIVED_LSAS: Config = Config {
     default_ttl: 64,
     link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
     link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
+    fast_contacts: false,
 };
 
 #[derive(Debug, Clone, Copy)]

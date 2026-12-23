@@ -109,6 +109,10 @@ pub enum Diagnostic {
         dst: NodeId,
         reason: Timeout,
     },
+    IncomingFull {
+        src: NodeId,
+        request: RequestId,
+    },
     Retransmitted {
         request: RequestId,
         dst: NodeId,
@@ -222,6 +226,7 @@ impl Tally {
                     counters.requests_timed_out_early += 1;
                 }
             }
+            Diagnostic::IncomingFull { .. } => counters.incoming_requests_full += 1,
             Diagnostic::Retransmitted { .. } => counters.request_retransmissions += 1,
             Diagnostic::PublishDropped { .. } => counters.publishes_dropped += 1,
             Diagnostic::LsaReplaced { .. } => counters.lsas_replaced += 1,

@@ -30,7 +30,7 @@ use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, DialFailure,
     DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
-    Preference, Refused, RequestId, ResponseToken, Run, SplitMix64, StaticId, Time,
+    Preference, Refused, ReplyHandle, RequestId, Run, SplitMix64, StaticId, Time,
 };
 use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
 
@@ -221,7 +221,7 @@ struct World {
     wire_of: BTreeMap<(usize, LinkId), (usize, usize)>,
     due: BTreeMap<(Time, u64), Due>,
     next_due: u64,
-    tokens: Vec<(usize, ResponseToken)>,
+    tokens: Vec<(usize, ReplyHandle)>,
     requests: Vec<(usize, RequestId)>,
     channels: Vec<(usize, NodeId, ChannelId)>,
     step: u64,
@@ -248,6 +248,7 @@ fn protocol(rng: &mut Rng) -> Config {
         default_ttl,
         link_message_bytes: rng.pick(&message_bytes).unwrap_or(LINK_MESSAGE_BYTES),
         link_publish_bytes: rng.pick(&publish_bytes).unwrap_or(LINK_PUBLISH_BYTES),
+        fast_contacts: rng.chance(50),
     }
 }
 
@@ -267,6 +268,11 @@ fn peering(rng: &mut Rng) -> PeeringConfig {
         backoff_max_ms,
         probe_max_ms: (backoff_min_ms * 4).min(backoff_max_ms),
         select_hold_ms: rng.range(0, 1_000.min(expiry_ms - 1)),
+        topology: if rng.chance(50) {
+            messaging_proto::Topology::Adaptive
+        } else {
+            messaging_proto::Topology::Fixed
+        },
         max_neighbors: usize::try_from(rng.range(1, 4)).unwrap_or(1),
         stable_link_ms: if rng.chance(20) {
             0
@@ -309,7 +315,10 @@ impl World {
             nodes.push(Node {
                 core,
                 stable_link_ms: peering.stable_link_ms,
-                max_neighbors: peering.max_neighbors,
+                max_neighbors: match peering.topology {
+                    messaging_proto::Topology::Fixed => peering.max_neighbors,
+                    messaging_proto::Topology::Adaptive => messaging_wire::MAX_NEIGHBORS,
+                },
                 statics: Vec::new(),
                 attached: BTreeSet::new(),
                 run: 1,
@@ -463,9 +472,10 @@ impl World {
                 CoreOutput::Dial(Dial::Static(id)) => self.dial_static(i, id)?,
             }
         }
-        while let Some(event) = self.core(i)?.poll_event() {
+        let now = self.now;
+        while let Some(event) = self.core(i)?.poll_event(now) {
             self.record(i, &format!("Event({event:?})"));
-            self.event(i, &event)?;
+            self.event(i, event)?;
         }
         Some(())
     }
@@ -505,11 +515,11 @@ impl World {
         }
     }
 
-    fn event(&mut self, i: usize, event: &Event) -> Option<()> {
+    fn event(&mut self, i: usize, event: messaging_proto::IncomingEvent) -> Option<()> {
         match event {
-            Event::Request { token, .. } => self.tokens.push((i, *token)),
+            Event::Request { token, .. } => self.tokens.push((i, token)),
             Event::Answered { .. } => self.tally.count("answered"),
-            Event::Reachable(peer) | Event::Unreachable(peer) => {
+            Event::Reachable(ref peer) | Event::Unreachable(ref peer) => {
                 let reported = &mut self.nodes.get_mut(i)?.reported;
                 let changed = if matches!(event, Event::Reachable(_)) {
                     reported.insert(*peer)
@@ -1227,7 +1237,8 @@ impl World {
         let (node, token) = self.tokens.swap_remove(k);
         let payload = self.payload();
         let now = self.now;
-        let result = self.core(node)?.respond(now, token, payload);
+        let core = self.core(node)?;
+        let result = core.respond(now, token, payload);
         self.record(node, &format!("respond -> {result:?}"));
         self.drain(node)
     }

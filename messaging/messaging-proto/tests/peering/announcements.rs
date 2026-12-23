@@ -3,8 +3,8 @@
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    dialed_at, dials, drain, id, key, limited, link, peering_side, run, seeds_ascending, started,
-    trusted, two_seeds_low_first, wakes_at,
+    dialed_at, dials, drain, id, key, limited, link, peering_side, peering_side_with, run,
+    seeds_ascending, started, trusted, two_seeds_low_first, wakes_at,
 };
 use messaging_proto::{AttachmentId, Dial, DialTarget, LinkKind, Time};
 use messaging_wire::{AddrList, Announce};
@@ -973,5 +973,43 @@ fn reaching_the_limit_is_announced_soon_even_after_an_early_announcement_at_star
         vec![AddrList::default()],
         "reaching the limit waited for the regular schedule"
     );
+    Ok(())
+}
+
+#[test]
+fn an_adaptive_node_that_first_hears_a_peer_wakes_no_earlier_than_now() -> TestResult {
+    let config = messaging_proto::PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let mut d = started(
+        key(1)?,
+        trusted(&[1, 2])?,
+        config,
+        addrs("here")?,
+        0,
+        0,
+        Time::ZERO,
+    )?;
+    let now = Time::from_millis(50);
+    d.receive(now, ATTACHMENT, &announcement(2, 5, "remote")?);
+    assert!(wakes_at(&d) >= now);
+    Ok(())
+}
+
+#[test]
+fn either_id_dials_an_announced_peer_on_the_adaptive_topology() -> TestResult {
+    let config = messaging_proto::PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..CONFIG
+    };
+    let (low, high) = two_seeds_low_first();
+    for (me, other) in [(low, high), (high, low)] {
+        let mut d = peering_side_with(me, &[1, 2], config)?;
+        let heard = Time::from_millis(100);
+        d.receive(heard, ATTACHMENT, &announcement(other, 5, "remote")?);
+        let dialed = dials(&run(&mut d, heard, Time::from_millis(2_100), 10));
+        assert_eq!(dialed, vec![(id(other), addrs("remote")?)], "node {me}");
+    }
     Ok(())
 }

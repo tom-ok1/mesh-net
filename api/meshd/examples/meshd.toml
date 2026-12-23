@@ -60,7 +60,17 @@ socket = "/run/meshd/admin.sock"
 # Find neighbours on every interface but loopback, by IPv6 link-local multicast.
 # With false the node links only to `dial` and to whoever dials it.
 enabled = true
-# The most nodes this one keeps a link to, whether or not discovery is enabled.
+# Which neighbours the node links to. "fixed" links to the first max_neighbors.
+# "adaptive" links to everyone while at most 7 nodes are in reach. Among more it
+# dials nodes it has not tried yet first, those without a route before the rest,
+# and gives up a link when both ends agree that short detours remain even if any
+# one node on them fails. It ignores max_neighbors, and interface_preference when
+# it gives up a link: traffic can move from a wire to a detour over radio.
+# Where nodes move, set fast_contacts under [protocol] as well.
+# A node from before this setting rejects the Hellos that offer to give up a
+# link: upgrade every node first.
+topology = "fixed"
+# With "fixed": the most nodes this one keeps a link to, whether or not discovery is enabled.
 # Links beyond it are refused, first come first served; the addresses of `dial`
 # are counted and never refused.
 max_neighbors = 10
@@ -124,6 +134,17 @@ link_message_bytes = 4194304
 # The most bytes of publishes that may wait for one peer, whichever of its links
 # takes them; beyond it the one that waited longest is dropped.
 link_publish_bytes = 1048576
+# For nodes that move. With true a link says Hello every tenth of
+# hello_interval_ms, but no more often than every 50 ms unless that interval is
+# shorter. After four of those periods without a word the node routes around the
+# link, and closes it only after dead_interval_ms. A link that loses Hellos is
+# announced as poor, and routes prefer up to four good hops to one poor one.
+# A route keeps its next hop while no shorter one exists, and unchanged
+# statements are renewed at moments spread between the nodes. It costs more
+# traffic. A node from before this setting rejects the statements of a node that
+# has a poor link: upgrade every node, then turn it on on every node.
+# Until both ends of a link have it on, that link goes up and down.
+fast_contacts = false
 
 [link]
 # The most bytes a QUIC link holds that its peer has not acknowledged. The

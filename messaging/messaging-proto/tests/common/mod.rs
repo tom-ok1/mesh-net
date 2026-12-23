@@ -120,7 +120,13 @@ impl Harness {
 
     /// Hands the node, on `link`, a Hello that says whether the peer heard it.
     pub fn hello(&mut self, link: u64, heard: bool) {
-        self.receive(link, &Frame::Hello(Hello { heard }));
+        self.receive(
+            link,
+            &Frame::Hello(Hello {
+                heard,
+                release: false,
+            }),
+        );
     }
 
     /// Brings link `link` up to `peer` with a two-way adjacency.

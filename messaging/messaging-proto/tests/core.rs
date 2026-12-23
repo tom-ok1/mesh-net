@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
-use messaging_identity::{NodeKey, public_key};
+use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreOutput, Diagnostic, LIVENESS, LinkKind, PeeringConfig,
-    Preference, Refused, Run, Time,
+    Config, Core, CoreConfig, CoreOutput, Diagnostic, Dial, DialTarget, LIVENESS, LinkKind,
+    PeeringConfig, Preference, Refused, Run, StaticId, Time,
 };
+use messaging_wire::{MAX_NEIGHBORS, MeshId, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -18,6 +19,7 @@ const TIGHT: Config = Config {
     default_ttl: 64,
     link_message_bytes: 1_500,
     link_publish_bytes: 1_500,
+    fast_contacts: false,
 };
 
 const PEERING: PeeringConfig = PeeringConfig {
@@ -29,6 +31,7 @@ const PEERING: PeeringConfig = PeeringConfig {
     backoff_max_ms: 4_000,
     probe_max_ms: 2_000,
     select_hold_ms: 200,
+    topology: messaging_proto::Topology::Fixed,
     max_neighbors: 2,
     stable_link_ms: 3_000,
 };
@@ -163,5 +166,61 @@ fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestRes
         .ok_or("no Hello after the restart")?;
     assert_eq!(again.lane(), LIVENESS);
     core.sent(Time::ZERO, again);
+    Ok(())
+}
+
+fn seed_of(member: u16) -> [u8; 32] {
+    let mut seed = [7; 32];
+    seed[..2].copy_from_slice(&member.to_be_bytes());
+    seed
+}
+
+#[test]
+fn a_static_dial_refused_at_the_wire_limit_waits_before_the_next_try() -> TestResult {
+    let limit = u16::try_from(MAX_NEIGHBORS)?;
+    let issuer = Issuer::from_seed([9; 32]);
+    let mesh = MeshId::from_bytes([1; 16]);
+    let records = (0..=limit + 1)
+        .map(|i| issuer.issue(mesh, NodeId::from_raw(i), public_key(seed_of(i)), 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    let trusted = Membership::new(issuer.public_key(), mesh, records)?;
+    let mut core = Core::new(
+        CoreConfig {
+            key: NodeKey::new(seed_of(0), &trusted)?,
+            members: trusted,
+            protocol: Config::default(),
+            peering: PEERING,
+            started_ms: 1,
+            run: Run::from_raw(1),
+            rng_seed: 1,
+        },
+        Time::ZERO,
+    )?;
+    let connect = |core: &mut Core, now: Time, member: u16, id: StaticId| {
+        let kind = LinkKind::Dialed(DialTarget::Static(id));
+        let key = public_key(seed_of(member));
+        core.link_up(now, &key, None, Preference::default(), kind)
+            .is_ok()
+    };
+    for member in 1..=limit {
+        let id = core.add_static(Time::ZERO);
+        assert!(connect(&mut core, Time::ZERO, member, id));
+    }
+    let extra = core.add_static(Time::ZERO);
+    let mut dials = 0;
+    for ms in 0..1_000 {
+        let now = Time::from_millis(ms);
+        if core.poll_timeout() <= now {
+            core.handle_timeout(now);
+        }
+        while let Some(output) = core.poll_output() {
+            if matches!(output, CoreOutput::Dial(Dial::Static(id)) if id == extra) {
+                assert!(dials < 100, "{dials} dials by {now:?}");
+                dials += 1;
+                assert!(!connect(&mut core, now, limit + 1, extra));
+            }
+        }
+    }
+    assert!((1..=4).contains(&dials), "{dials} dials in a second");
     Ok(())
 }
