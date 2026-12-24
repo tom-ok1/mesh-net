@@ -159,10 +159,6 @@ impl Radio {
         self.profiles.get(&(from, to)).copied().unwrap_or_default()
     }
 
-    pub(super) fn latency_ms(&self, from: usize, to: usize) -> u64 {
-        self.profile(from, to).latency_ms
-    }
-
     fn heard(&mut self, from: usize, to: usize, application: bool) -> bool {
         let threshold = self.profile(from, to).per_mille;
         let rng = self
@@ -180,10 +176,6 @@ impl Radio {
         let received = rng.below(1000) < u64::from(threshold);
         self.traffic.lost += u64::from(!received);
         received
-    }
-
-    pub(super) fn handshake(&mut self, a: usize, b: usize) -> bool {
-        self.heard(a, b, false) && self.heard(b, a, false)
     }
 
     fn reserve_slot(
@@ -278,7 +270,8 @@ impl Radio {
 
 #[cfg(test)]
 mod tests {
-    use super::{QUEUE_US, Radio, Reception, Time, Violation};
+    use super::super::{Config, PeeringConfig};
+    use super::{QUEUE_US, Radio, Reception, Sim, Time, Violation};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroU64;
@@ -330,11 +323,21 @@ mod tests {
     }
 
     #[test]
-    fn a_handshake_needs_both_directions() -> Result<(), Violation> {
+    fn a_handshake_needs_both_directions() -> Result<(), Box<dyn std::error::Error>> {
         for (deaf, expected) in [((0, 1), false), ((1, 0), false), ((0, 2), true)] {
-            let mut radio = Radio::new(0, NonZeroU64::MIN, 0);
-            radio.profiles.insert(deaf, Reception::new(0, 2, 100)?);
-            assert_eq!(radio.handshake(0, 1), expected);
+            let mut sim = Sim::with_peering(0, 3, Config::default(), PeeringConfig::default())?;
+            let rate = NonZeroU64::new(100_000).ok_or("rate")?;
+            let air = sim.add_radio(0, rate, 0);
+            sim.set_in_range(air, 0, 1, true);
+            let (from, to) = deaf;
+            sim.set_reception(air, from, to, Reception::new(0, 2, 100)?)?;
+            for node in [0, 1] {
+                sim.attach(node, air);
+            }
+            sim.run_for(30_000)?;
+            assert!(sim.dial_attempts(0, 1) > 0, "nobody was heard");
+            assert_eq!(sim.links_created() > 0, expected);
+            assert_eq!(!sim.links_between(0, 1).is_empty(), expected);
         }
         Ok(())
     }

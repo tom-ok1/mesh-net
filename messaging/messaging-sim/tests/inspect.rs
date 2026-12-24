@@ -64,7 +64,7 @@ fn id(sim: &Sim, i: usize) -> TestResult<NodeId> {
 }
 
 fn links_of(sim: &Sim, i: usize) -> TestResult<Vec<LinkInfo>> {
-    Ok(node(sim, i)?.links(sim.now()))
+    Ok(node(sim, i)?.links(sim.clock(i)))
 }
 
 fn link_to(sim: &Sim, i: usize, peer: usize) -> TestResult<Option<LinkInfo>> {
@@ -79,7 +79,7 @@ fn digests(sim: &Sim) -> TestResult<Vec<u64>> {
 }
 
 fn candidates_of(sim: &Sim, i: usize) -> TestResult<Vec<PeerCandidate>> {
-    Ok(node(sim, i)?.peering(sim.now()))
+    Ok(node(sim, i)?.peering(sim.clock(i)))
 }
 
 /// Runs the simulation a millisecond at a time, for at most `max_ms`, until node
@@ -153,9 +153,9 @@ fn every_node_of_a_line_lists_each_origin_with_its_neighbours() -> Result<(), St
             links_of_middle.sort_unstable_by_key(|link| link.peer);
             let mut origins = ids.to_vec();
             origins.sort_unstable();
-            let reference = node(&sim, 0)?.link_state(sim.now());
+            let reference = node(&sim, 0)?.link_state(sim.clock(0));
             for i in 0..3 {
-                let records = node(&sim, i)?.link_state(sim.now());
+                let records = node(&sim, i)?.link_state(sim.clock(i));
                 let listed: Vec<NodeId> = records.iter().map(|r| r.origin).collect();
                 assert_eq!(listed, origins, "node {i} lists other origins");
                 let middle = records

@@ -565,7 +565,7 @@ fn two_nodes_that_disagree_on_a_cost_send_over_the_same_link() -> Result<(), Str
         for ahead in [0, 1] {
             let case = format!("seed {seed}, node {ahead} restarted first");
             let (mut sim, wlan0, eth0, dials) = heard_on_eth0_last(seed)?;
-            assert!(dials >= 1, "{case}: eth0 was not dialed");
+            assert_eq!(dials, 1, "{case}");
             let over_eth0 = link_over(&sim, eth0);
             assert!(over_eth0.is_some(), "{case}: no link over eth0");
             assert_eq!(next_hops(&sim), [over_eth0; 2], "{case}");

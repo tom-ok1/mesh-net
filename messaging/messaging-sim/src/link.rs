@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 
 use messaging_proto::{DialTarget, LaneIndex, Sending, StaticId};
 use messaging_wire::{Class, Frame, NodeId};
 
-use super::network::Static;
+use super::network::{Packet, Static};
 use super::{
     DataArrival, DataClass, DataFault, Datagram, LinkId, LinkKind, MediumKind, Port, Sim, Time,
     Violation, pair,
 };
+
+const QUEUE_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct WireId(pub(super) LinkId);
@@ -23,7 +25,8 @@ enum Origin {
 pub(super) struct SimLink {
     pub(super) a: Port,
     pub(super) b: Port,
-    pub(super) opening: bool,
+    opening: bool,
+    early: Vec<InFlight>,
     pub(super) epoch: u64,
     pub(super) silent: bool,
     origin: Origin,
@@ -35,6 +38,19 @@ pub(super) struct SimLink {
 impl SimLink {
     pub(super) fn is_open(&self) -> bool {
         self.ends.iter().all(Option::is_some)
+    }
+
+    pub(super) fn opens(&mut self, opening: bool) -> Vec<InFlight> {
+        self.opening = opening;
+        std::mem::take(&mut self.early)
+    }
+
+    pub(super) fn latency_ms(&self) -> u64 {
+        self.latency_ms
+    }
+
+    pub(super) fn early(&self) -> &[InFlight] {
+        &self.early
     }
 
     pub(super) fn is_by_hand(&self) -> bool {
@@ -121,22 +137,84 @@ pub(super) struct InFlight {
     pub(super) application: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Slot {
+    Lane(WireId, LaneIndex),
+    Packet,
+}
+
+#[derive(Debug)]
+enum Load {
+    Frame {
+        frame: Option<InFlight>,
+        sending: Sending,
+    },
+    Packet(Packet),
+}
+
 #[derive(Debug)]
 pub(super) struct OnAir {
     seq: u64,
     micro_bytes_left: u64,
-    pub(super) frame: Option<InFlight>,
-    sending: Sending,
+    load: Load,
+}
+
+impl OnAir {
+    fn new(seq: u64, len: usize, load: Load) -> Self {
+        Self {
+            seq,
+            micro_bytes_left: u64::try_from(len)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1_000_000),
+            load,
+        }
+    }
+
+    pub(super) fn frame(&self) -> Option<&InFlight> {
+        match &self.load {
+            Load::Frame { frame, .. } => frame.as_ref(),
+            Load::Packet(_) => None,
+        }
+    }
+
+    fn into_packet(self) -> Option<Packet> {
+        match self.load {
+            Load::Frame { .. } => None,
+            Load::Packet(packet) => Some(packet),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Sender {
     since_us: u64,
-    pub(super) on_air: BTreeMap<(WireId, LaneIndex), OnAir>,
+    pub(super) on_air: BTreeMap<Slot, OnAir>,
+    waiting: VecDeque<Packet>,
     pub(super) wake: Option<Time>,
 }
 
 impl Sender {
+    pub(super) fn into_packets(self) -> impl Iterator<Item = Packet> {
+        let on_air = self.on_air.into_values().filter_map(OnAir::into_packet);
+        on_air.chain(self.waiting)
+    }
+
+    fn has_room_for(&self, packet: &Packet, rate: NonZeroU64) -> bool {
+        let waiting: usize = self.waiting.iter().map(Packet::len).sum();
+        let bytes = u64::try_from(waiting + packet.len()).unwrap_or(u64::MAX);
+        self.waiting.is_empty()
+            || bytes.saturating_mul(1_000) <= rate.get().saturating_mul(QUEUE_MS)
+    }
+
+    fn put_next_on_air(&mut self) {
+        if !self.on_air.contains_key(&Slot::Packet)
+            && let Some(packet) = self.waiting.pop_front()
+        {
+            let on_air = OnAir::new(0, packet.len(), Load::Packet(packet));
+            self.on_air.insert(Slot::Packet, on_air);
+        }
+    }
+
     fn next_done_us(&self, rate: NonZeroU64) -> Option<u64> {
         let sharing = u64::try_from(self.on_air.len()).unwrap_or(u64::MAX);
         self.on_air
@@ -166,6 +244,7 @@ impl Sender {
             .into_iter()
             .partition(|(_, f)| f.micro_bytes_left == 0);
         self.on_air = on_air;
+        self.put_next_on_air();
         done.into_values().collect()
     }
 }
@@ -242,6 +321,7 @@ impl Sim {
                 a,
                 b,
                 opening: false,
+                early: Vec::new(),
                 epoch: 0,
                 silent: false,
                 origin,
@@ -299,7 +379,6 @@ impl Sim {
             return;
         }
         self.in_flight.retain(|_, frame| frame.link != link);
-        let now = self.now;
         let mut met = Vec::new();
         for (end, peer) in [(a, b), (b, a)] {
             let id = self.static_for(end.node, link);
@@ -307,7 +386,12 @@ impl Sim {
                 continue;
             };
             let attachment = end.attachment();
-            let kind = LinkKind::Dialed(DialTarget::Static { id, attachment });
+            let target = DialTarget::Static { id, attachment };
+            if let Some(node) = self.nodes.get_mut(end.node) {
+                node.dials.remove(&target);
+            }
+            let kind = LinkKind::Dialed(target);
+            let now = self.clock(end.node);
             if let Some(Ok((local, _))) = self
                 .core_mut(end.node)
                 .map(|core| core.link_up(now, &key, attachment, kind))
@@ -322,6 +406,7 @@ impl Sim {
             self.start_lifetime(link);
         } else {
             for (end, local) in met {
+                let now = self.clock(end);
                 if let Some(core) = self.core_mut(end) {
                     core.link_down(now, local);
                 }
@@ -367,8 +452,8 @@ impl Sim {
             return;
         };
         let ends = ends.map(|end| (end.node, self.leave(link, end.node)));
-        let now = self.now;
         for (end, local) in ends {
+            let now = self.clock(end);
             if let (Some(core), Some(local)) = (self.core_mut(end), local) {
                 core.link_down(now, local);
             }
@@ -391,7 +476,9 @@ impl Sim {
             let now_us = self.now.as_millis().saturating_mul(1_000);
             self.cross(uplink, rate, now_us);
             if let Some(sender) = self.senders.get_mut(&uplink) {
-                sender.on_air.retain(|(on, _), _| *on != link);
+                sender
+                    .on_air
+                    .retain(|slot, _| !matches!(slot, Slot::Lane(on, _) if *on == link));
             }
             self.wake_when_next_done(uplink, rate);
         }
@@ -411,6 +498,9 @@ impl Sim {
         let other = l.other(i);
         self.leave(link, i);
         self.in_flight.retain(|_, frame| frame.link != link);
+        if let Some(l) = self.links.get_mut(&link) {
+            l.early.clear();
+        }
         if let Some(other) = other {
             self.hang_up(link, other);
         }
@@ -424,14 +514,11 @@ impl Sim {
         let (Some(local), Some(from), Some(at)) = ends else {
             return;
         };
-        if !self.passes(l) {
-            return;
-        }
-        let crossing = self
-            .media
-            .get(at.medium)
-            .map_or(0, |m| m.crossing_ms(from, at, l.latency_ms));
-        self.after(crossing, Datagram::Closed { to, link, local });
+        self.send(Packet::Close {
+            ends: [from, at],
+            link,
+            local,
+        });
     }
 
     pub(super) fn closed_by_peer(&mut self, to: usize, link: WireId, local: LinkId) {
@@ -443,7 +530,7 @@ impl Sim {
             return;
         }
         self.leave(link, to);
-        let now = self.now;
+        let now = self.clock(to);
         if let Some(core) = self.core_mut(to) {
             core.link_down(now, local);
         }
@@ -474,10 +561,8 @@ impl Sim {
         let before: Vec<(Uplink, NonZeroU64)> = self
             .senders
             .iter()
-            .filter_map(|(uplink, sender)| {
-                let (link, _) = sender.on_air.keys().next()?;
-                self.uplink_of(uplink.from(), *link)
-            })
+            .filter(|(_, sender)| !sender.on_air.is_empty())
+            .filter_map(|(uplink, _)| Some((*uplink, self.rate_of(*uplink)?)))
             .collect();
         for (uplink, rate) in &before {
             self.cross(*uplink, *rate, now_us);
@@ -485,20 +570,31 @@ impl Sim {
         change(self);
         for (uplink, old_rate) in &before {
             let from = uplink.from();
-            let on_air = self.senders.get_mut(uplink).map(|sender| {
+            let taken = self.senders.get_mut(uplink).map(|sender| {
                 sender.wake = None;
-                std::mem::take(&mut sender.on_air)
+                (
+                    std::mem::take(&mut sender.on_air),
+                    std::mem::take(&mut sender.waiting),
+                )
             });
+            let (on_air, waiting) = taken.unwrap_or_default();
             let mut unlimited = BTreeMap::new();
-            for (key, frame) in on_air.into_iter().flatten() {
-                match self.uplink_of(from, key.0) {
+            for (slot, on_air) in on_air {
+                let to = match (slot, &on_air.load) {
+                    (Slot::Lane(link, _), _) => self.uplink_of(from, link),
+                    (Slot::Packet, Load::Packet(packet)) => self.uplink_for(packet),
+                    (Slot::Packet, Load::Frame { .. }) => None,
+                };
+                match to {
                     Some((to, _)) => {
                         let sender = self.senders.entry(to).or_default();
                         sender.since_us = now_us;
-                        sender.on_air.insert(key, frame);
+                        if let Some(replaced) = sender.on_air.insert(slot, on_air) {
+                            sender.waiting.extend(replaced.into_packet());
+                        }
                     }
                     None => {
-                        unlimited.insert(key, frame);
+                        unlimited.insert(slot, on_air);
                     }
                 }
             }
@@ -509,26 +605,91 @@ impl Sim {
                 self.cross(*uplink, *old_rate, u64::MAX);
                 self.senders.remove(uplink);
             }
+            for packet in waiting {
+                match self.uplink_for(&packet) {
+                    Some((uplink, _)) => {
+                        let sender = self.senders.entry(uplink).or_default();
+                        sender.waiting.push_back(packet);
+                    }
+                    None => self.depart(packet, self.now),
+                }
+            }
         }
         let ends: BTreeSet<usize> = before.iter().map(|(uplink, _)| uplink.from()).collect();
         for end in ends {
             self.drain(end);
         }
+        let uplinks: Vec<Uplink> = self.senders.keys().copied().collect();
+        for uplink in uplinks {
+            self.settle(uplink);
+        }
     }
 
-    fn uplink_of(&self, from: usize, link: WireId) -> Option<(Uplink, NonZeroU64)> {
+    pub(super) fn uplink_of(&self, from: usize, link: WireId) -> Option<(Uplink, NonZeroU64)> {
         if let Some(rate) = self.rates.get(&link) {
             return Some((Uplink::Wire { link, from }, *rate));
         }
         let l = self.links.get(&link)?;
-        let medium = self.media.get(l.medium())?;
-        let (at, to) = (l.port_at(from)?, l.port_facing(from)?);
-        if let Some(rate) = medium.rate(at, to) {
-            return Some((Uplink::Path { from: at, to }, rate));
+        self.uplink_to(l.port_at(from)?, l.port_facing(from)?)
+    }
+
+    pub(super) fn uplink_to(&self, from: Port, to: Port) -> Option<(Uplink, NonZeroU64)> {
+        match self.media.get(from.medium)?.rate(from, to) {
+            Some(rate) => Some((Uplink::Path { from, to }, rate)),
+            None => self.uplink_on(from),
         }
-        let medium = l.medium();
-        let rate = self.media.get(medium)?.uplink(from)?;
-        Some((Uplink::Shared { medium, from }, rate))
+    }
+
+    pub(super) fn uplink_on(&self, from: Port) -> Option<(Uplink, NonZeroU64)> {
+        let Port { node, medium, .. } = from;
+        let rate = self.media.get(medium)?.uplink(node)?;
+        Some((Uplink::Shared { medium, from: node }, rate))
+    }
+
+    fn rate_of(&self, uplink: Uplink) -> Option<NonZeroU64> {
+        match uplink {
+            Uplink::Wire { link, .. } => self.rates.get(&link).copied(),
+            Uplink::Path { from, to } => self.media.get(from.medium)?.rate(from, to),
+            Uplink::Shared { medium, from } => self.media.get(medium)?.uplink(from),
+        }
+    }
+
+    pub(super) fn queue(&mut self, uplink: Uplink, rate: NonZeroU64, packet: Packet) {
+        let now = self.now;
+        let has_crossed = self.cross(uplink, rate, now.as_millis().saturating_mul(1_000));
+        let sender = self.senders.entry(uplink).or_default();
+        let dropped = if sender.has_room_for(&packet, rate) {
+            sender.waiting.push_back(packet);
+            sender.put_next_on_air();
+            None
+        } else {
+            Some(packet)
+        };
+        if has_crossed {
+            sender.wake = Some(now);
+            self.at(now, Datagram::Free(uplink));
+        } else {
+            self.wake_when_next_done(uplink, rate);
+        }
+        if let Some(Packet::Flight(flight)) = dropped {
+            self.miss(flight);
+        }
+    }
+
+    pub(super) fn settle(&mut self, uplink: Uplink) {
+        let Some(rate) = self.rate_of(uplink) else {
+            return;
+        };
+        let tick_end_us = self.now.plus_millis(1).as_millis().saturating_mul(1_000);
+        while let Some(done_us) = self
+            .senders
+            .get(&uplink)
+            .and_then(|sender| sender.next_done_us(rate))
+            .filter(|done_us| *done_us < tick_end_us)
+        {
+            self.cross(uplink, rate, done_us);
+        }
+        self.wake_when_next_done(uplink, rate);
     }
 
     pub(super) fn feed(&mut self, i: usize, link: WireId) -> bool {
@@ -538,7 +699,7 @@ impl Sim {
         let now = self.now;
         let mut fed = false;
         let Some((uplink, rate)) = self.uplink_of(i, link) else {
-            while let Some(on_air) = self.transmit(i, link, local) {
+            while let Some((_, on_air)) = self.transmit(i, link, local) {
                 fed = true;
                 self.crossed(i, on_air, now);
             }
@@ -548,10 +709,10 @@ impl Sim {
         let tick_end_us = now_us.saturating_add(1_000);
         fed |= self.cross(uplink, rate, now_us);
         loop {
-            while let Some(on_air) = self.transmit(i, link, local) {
+            while let Some((slot, on_air)) = self.transmit(i, link, local) {
                 fed = true;
                 let sender = self.senders.entry(uplink).or_default();
-                sender.on_air.insert((link, on_air.sending.lane()), on_air);
+                sender.on_air.insert(slot, on_air);
             }
             match self
                 .senders
@@ -569,16 +730,18 @@ impl Sim {
     }
 
     fn crossed(&mut self, i: usize, on_air: OnAir, sent: Time) {
-        let OnAir {
-            seq,
-            frame,
-            sending,
-            ..
-        } = on_air;
+        let OnAir { seq, load, .. } = on_air;
+        let (frame, sending) = match load {
+            Load::Frame { frame, sending } => (frame, sending),
+            Load::Packet(packet) => {
+                self.depart(packet, sent);
+                return;
+            }
+        };
         if let Some(frame) = frame {
             self.launch(seq, frame, sent, sending.lane());
         }
-        let now = self.now;
+        let now = self.clock(i);
         if let Some(core) = self.core_mut(i) {
             core.sent(now, sending);
         }
@@ -620,8 +783,8 @@ impl Sim {
         }
     }
 
-    fn transmit(&mut self, i: usize, link: WireId, local: LinkId) -> Option<OnAir> {
-        let now = self.now;
+    fn transmit(&mut self, i: usize, link: WireId, local: LinkId) -> Option<(Slot, OnAir)> {
+        let now = self.clock(i);
         let (sending, bytes) = self
             .core_mut(i)
             .and_then(|core| core.poll_transmit(now, local))?;
@@ -640,15 +803,9 @@ impl Sim {
         };
         let seq = self.next_event;
         self.next_event += 1;
-        let micro_bytes_left = u64::try_from(bytes.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(1_000_000);
-        Some(OnAir {
-            seq,
-            micro_bytes_left,
-            frame: self.carry(i, link, bytes, cargo),
-            sending,
-        })
+        let (len, slot) = (bytes.len(), Slot::Lane(link, sending.lane()));
+        let frame = self.carry(i, link, bytes, cargo);
+        Some((slot, OnAir::new(seq, len, Load::Frame { frame, sending })))
     }
 
     fn carry(
@@ -736,6 +893,17 @@ impl Sim {
         let Some((_, frame)) = self.in_flight.pop_first() else {
             return;
         };
+        if let Some(l) = self.links.get_mut(&frame.link)
+            && l.opening
+            && frame.to == l.a
+        {
+            l.early.push(frame);
+            return;
+        }
+        self.deliver(frame);
+    }
+
+    pub(super) fn deliver(&mut self, frame: InFlight) {
         if !self.arrives(&frame) {
             return;
         }

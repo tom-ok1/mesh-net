@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use messaging_proto::{DialFailure, Topology};
 use messaging_sim::{
-    Config, Event, LinkId, Load, MediumKind, Path, PeeringConfig, Port, RequestId, Sim,
+    Config, Event, ExtraCost, LinkId, Load, MediumKind, Path, PeeringConfig, Port, RequestId, Sim,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -71,11 +71,21 @@ fn pairs(nodes: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
 
 /// Each of `nodes` notifies each other one, and is heard once.
 fn all_hear_each_other(sim: &mut Sim, nodes: &BTreeSet<usize>, said: &str) -> TestResult {
+    all_hear_each_other_within(3_000, sim, nodes, said)
+}
+
+/// The same, in `ms`.
+fn all_hear_each_other_within(
+    ms: u64,
+    sim: &mut Sim,
+    nodes: &BTreeSet<usize>,
+    said: &str,
+) -> TestResult {
     let payload = |from: usize, to: usize| format!("{said} {from} {to}").into_bytes();
     for (from, to) in pairs(nodes) {
         sim.notify(from, to, None, &payload(from, to))?;
     }
-    sim.run_for(3_000)?;
+    sim.run_for(ms)?;
     for (from, to) in pairs(nodes) {
         let times = heard(sim, to, &payload(from, to));
         assert_eq!(times, 1, "{said}: {from} to {to}");
@@ -138,7 +148,8 @@ fn bridged_lan(seed: u64, topology: Topology) -> TestResult<(Sim, usize)> {
 /// P1. A node with both ports has a link to a neighbour from each, the neighbour likewise,
 /// and no two links are between the same two ports. The one with the wire alone and the one
 /// with Wi-Fi alone link too. The two number the LAN differently, and none takes the other
-/// port of its own for a peer.
+/// port of its own for a peer. When a wire is pulled everyone is heard before any port can
+/// have missed its link to that wire, 3 s later at the soonest, so no dial was needed for it.
 #[test]
 fn p1_wired_and_wifi_ports_of_one_lan_each_link_and_wired_only_meets_wifi_only() -> TestResult {
     for seed in SEEDS {
@@ -166,7 +177,9 @@ fn p1_wired_and_wifi_ports_of_one_lan_each_link_and_wired_only_meets_wifi_only()
         let made = sim.links_created();
         sim.detach_port(Port::new(0, lan));
         sim.run_for(100)?;
-        all_hear_each_other(&mut sim, &(0..4).collect(), "with one wire out")?;
+        let before_a_link_is_missed = DEAD_MS - HELLO_MS - 200;
+        let everyone = (0..4).collect();
+        all_hear_each_other_within(before_a_link_is_missed, &mut sim, &everyone, "one wire out")?;
         assert_eq!(sim.links_created(), made, "seed {seed}: a dial was needed");
     }
     Ok(())
@@ -252,6 +265,8 @@ fn beside_interfaces_with_nobody(seed: u64, kinds: &[MediumKind]) -> TestResult<
 /// The link every node sends every other over, and how often that changed.
 struct Routes {
     hops: BTreeMap<(usize, usize), LinkId>,
+    /// How often the neighbour each goes by changed, whichever link leads there.
+    turns: BTreeMap<(usize, usize), usize>,
     moved: usize,
     missing: usize,
 }
@@ -262,6 +277,7 @@ impl Routes {
         let hops = pairs(&nodes).filter_map(|(a, b)| Some(((a, b), hop(sim, a, b)?)));
         Self {
             hops: hops.collect(),
+            turns: BTreeMap::new(),
             moved: 0,
             missing: 0,
         }
@@ -273,6 +289,11 @@ impl Routes {
                 Some(link) if link == *held => {}
                 Some(link) => {
                     self.moved += 1;
+                    let by = [*held, link].map(|link| {
+                        let ends = sim.ends_of(link).into_iter().flatten();
+                        ends.map(|end| end.node).find(|node| node != from)
+                    });
+                    *self.turns.entry((*from, *to)).or_default() += usize::from(by[0] != by[1]);
                     *held = link;
                 }
                 None => self.missing += 1,
@@ -499,6 +520,40 @@ fn p4_radio_only_reaches_routed_only_the_faster_path_carries_and_either_network_
     Ok(())
 }
 
+/// Two nodes share two fast networks and each is on one with node 2. One of the two says that
+/// its interface on a shared network is dear, which the other does not know of its own link.
+/// A link costs what the dearer end says, so while one shared network is dear both send
+/// straight over the other, and when both are, one made so at each end, both go by node 2.
+#[test]
+fn p4_a_link_that_one_end_calls_dear_is_dear_for_the_other_end_too() -> TestResult {
+    let dear = ExtraCost::new(90)?;
+    for seed in SEEDS {
+        let mut sim = sim(seed, 3, Topology::Adaptive)?;
+        let [one, other, left, right] = [(); 4].map(|()| sim.add_medium(MediumKind::Switched));
+        for medium in [one, other, left, right] {
+            sim.set_path(medium, Path::new(2, 0, 0)?);
+        }
+        for (node, on) in [(0, left), (1, right)] {
+            attach(&mut sim, [node], one);
+            attach(&mut sim, [node], other);
+            attach(&mut sim, [node, 2], on);
+        }
+        for (dear_on, at, there, back) in [
+            (one, 0, vec![other], vec![other]),
+            (other, 1, vec![left, right], vec![right, left]),
+        ] {
+            sim.set_extra_cost(Port::new(at, dear_on), dear);
+            settled(&mut sim, SETTLE_MS)?;
+            let said = format!("dear at {at}");
+            all_hear_each_other(&mut sim, &(0..3).collect(), &said)?;
+            let over = |way: &str| crossed(&sim, format!("{said} {way}").as_bytes());
+            assert_eq!(over("0 1"), there, "seed {seed}: {said}");
+            assert_eq!(over("1 0"), back, "seed {seed}: {said}");
+        }
+    }
+    Ok(())
+}
+
 /// Six nodes on two networks. A crossing of the first takes 9 ms and up to 3 more, a round
 /// trip 18 to 24 ms, which costs 16; one of the second 40 ms, a round trip of 80, 40.
 fn six_on_two(seed: u64) -> TestResult<(Sim, [usize; 2])> {
@@ -535,7 +590,7 @@ fn costs_on(sim: &Sim, medium: usize) -> BTreeSet<u16> {
     let nodes = 0..sim.len();
     let links = nodes.filter_map(|node| {
         let on = Port::new(node, medium).attachment();
-        let links = sim.node(node)?.links(sim.now()).into_iter();
+        let links = sim.node(node)?.links(sim.clock(node)).into_iter();
         Some(links.filter(move |link| link.attachment == on))
     });
     links.flatten().map(|link| link.cost.as_raw()).collect()
@@ -546,6 +601,13 @@ fn costs_on(sim: &Sim, medium: usize) -> BTreeSet<u16> {
 /// their own messages, more than the network that carries takes, or of others that make each
 /// crossing take 200 ms longer. A lasting change of the latency moves each route to the
 /// faster network and back, and the cost follows the round trip.
+///
+/// The links of the first network rise to 136 one by one, each once. Until they all have, a
+/// route may go by each of the four other nodes in turn, for 32, and then straight over the
+/// second network, for 40: 5 neighbours, 150 for all. They fall one by one too, and among
+/// paths of 32 the neighbour of the lowest id carries: 5 neighbours again. The rise shows once
+/// the last short round trip is 30 s old, the fall in two Hellos, and either is stated within
+/// the hold-down of a second, after which no route moves any more.
 #[test]
 fn p5_the_cost_follows_the_round_trip_and_neither_jitter_nor_a_burst_moves_a_route() -> TestResult {
     for seed in SEEDS {
@@ -589,16 +651,22 @@ fn p5_the_cost_follows_the_round_trip_and_neither_jitter_nor_a_burst_moves_a_rou
         assert_eq!(of_others, 0, "seed {seed}: a burst of others");
 
         let mut moved = Vec::new();
-        for (latency_ms, cost) in [(209, 136), (9, 16)] {
+        for (latency_ms, cost, within_ms, most) in [(209, 136, 32_000, 150), (9, 16, 4_000, 60)] {
             sim.set_path(first, Path::new(latency_ms, 3, 0)?);
-            moved.push(watched(&mut sim, &mut routes, 60_000, rest)?);
+            routes.turns.clear();
+            let turned = watched(&mut sim, &mut routes, within_ms, rest)?;
+            moved.push(turned);
+            assert!((30..=most).contains(&turned), "seed {seed}: {turned}");
+            assert!(
+                routes.turns.len() == 30 && routes.turns.values().all(|n| *n <= 5),
+                "seed {seed}: {:?}",
+                routes.turns
+            );
+            let later = watched(&mut sim, &mut routes, 60_000 - within_ms, rest)?;
+            assert_eq!(later, 0, "seed {seed}: moved after {within_ms} ms");
             assert_eq!(costs_on(&sim, first), BTreeSet::from([cost]), "seed {seed}");
         }
         report!("P5 seed {seed}: of 30 routes {moved:?} changes as the latency changed twice");
-        assert!(
-            moved.iter().all(|n| (30..=60).contains(n)),
-            "seed {seed}: {moved:?}"
-        );
         sim.check_routes()?;
     }
     Ok(())
@@ -716,6 +784,86 @@ fn p7_stated_addresses_are_dialed_unconfigured_and_one_out_of_reach_a_bounded_nu
     Ok(())
 }
 
+/// Runs until each of `pairs` is linked on `medium`, for less than `ms`, and says how long.
+fn linked_within(
+    ms: u64,
+    sim: &mut Sim,
+    medium: usize,
+    pairs: &[(usize, usize)],
+) -> TestResult<u64> {
+    let began = sim.now();
+    let is_linked = |sim: &Sim, (a, b): &(usize, usize)| {
+        let ends = ends(sim, *a, *b);
+        ends.iter().any(|[a, _]| a.medium == medium)
+    };
+    while !pairs.iter().all(|pair| is_linked(sim, pair)) {
+        sim.run_for(100)?;
+        let waited = sim.now().millis_since(began);
+        assert!(waited < ms, "{pairs:?} not linked after {waited} ms");
+    }
+    Ok(sim.now().millis_since(began))
+}
+
+/// P7. After two hours in which the routed network carried nothing, a node waits ten minutes
+/// and up to a half more between dials of an address there. The first link that comes tells
+/// both its ends that the network carries, and they dial the others at once.
+#[test]
+fn p7_the_first_link_on_a_network_that_carries_again_brings_the_others_at_once() -> TestResult {
+    for seed in SEEDS {
+        let mut sim = sim(seed, 4, Topology::Adaptive)?;
+        let lan = medium(&mut sim, MediumKind::Switched, 2)?;
+        let wan = medium(&mut sim, MediumKind::Routed, 40)?;
+        sim.silence_medium(wan, true);
+        attach(&mut sim, 0..4, lan);
+        attach(&mut sim, 0..4, wan);
+        sim.run_for(2 * 60 * 60 * 1_000)?;
+        sim.silence_medium(wan, false);
+        let came = sim.now();
+        while sim.up_links().iter().all(|(link, ..)| {
+            let ends = sim.ends_of(*link);
+            ends.is_none_or(|[a, _]| a.medium != wan)
+        }) {
+            sim.run_for(100)?;
+            let waited = sim.now().millis_since(came);
+            assert!(waited < 900_000, "seed {seed}: no dial in {waited} ms");
+        }
+        let first = sim.now().millis_since(came);
+        let every = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        let rest = linked_within(5_000, &mut sim, wan, &every)?;
+        report!("P7 seed {seed}: first link after {first} ms, the others {rest} ms later");
+    }
+    Ok(())
+}
+
+/// P7. Two nodes linked on a LAN have dialed each other on a routed network, where nothing
+/// passed between the two, for two hours. When the LAN goes they have no other link and dial
+/// there at once, though each has links there and nothing said that it carries again.
+#[test]
+fn p7_nodes_that_lose_their_last_link_dial_each_other_elsewhere_at_once() -> TestResult {
+    for seed in SEEDS {
+        let mut sim = sim(seed, 3, Topology::Adaptive)?;
+        let lan = medium(&mut sim, MediumKind::Switched, 2)?;
+        let wan = medium(&mut sim, MediumKind::Routed, 40)?;
+        let lose = |sim: &mut Sim, per_mille: u16| -> TestResult {
+            for (from, to) in [(0, 1), (1, 0)] {
+                sim.set_path_from(wan, from, to, Path::new(40, 0, per_mille)?);
+            }
+            Ok(())
+        };
+        lose(&mut sim, 1_000)?;
+        attach(&mut sim, 0..3, lan);
+        attach(&mut sim, 0..3, wan);
+        sim.run_for(2 * 60 * 60 * 1_000)?;
+        let on: Vec<usize> = ends(&sim, 0, 1).iter().map(|[a, _]| a.medium).collect();
+        assert_eq!(on, [lan], "seed {seed}");
+        lose(&mut sim, 0)?;
+        sim.detach(1, lan);
+        let waited = linked_within(5_000, &mut sim, wan, &[(0, 1)])?;
+        report!("P7 seed {seed}: linked elsewhere {waited} ms after the LAN went");
+    }
+    Ok(())
+}
+
 /// P9. Every node has an interface of its own with the address 172.17.0.1, as Docker makes
 /// one, and nobody else on it. No node dials itself, none links to another over it, and no
 /// dial of that address ever reaches a wrong peer. The nodes link on their LAN and on their
@@ -742,7 +890,7 @@ fn p9_one_address_on_every_machine_makes_no_link_to_oneself_and_reaches_no_wrong
                 "seed {seed}: {node} dialed itself"
             );
             let core = sim.node(node).ok_or("no node")?;
-            let candidates = core.peering(sim.now());
+            let candidates = core.peering(sim.clock(node));
             let wrong: Vec<_> = candidates
                 .iter()
                 .filter(|of| of.last_failure == Some(DialFailure::Untrusted))
@@ -789,7 +937,7 @@ fn p9_a_stated_address_that_is_another_nodes_here_makes_no_link_to_that_one() ->
         assert_eq!(linked, [vec![lan], vec![here], vec![]], "seed {seed}");
         let made = sim.links_created();
         assert!(made <= 4, "seed {seed}: {made} links made, two needed");
-        let candidates = sim.node(1).ok_or("no node")?.peering(sim.now());
+        let candidates = sim.node(1).ok_or("no node")?.peering(sim.clock(1));
         reached += candidates
             .iter()
             .filter(|of| of.last_failure == Some(DialFailure::Untrusted))
@@ -819,6 +967,11 @@ struct Minute {
 /// `nodes` on a LAN, and on a routed network too if they have `interfaces` 2, each sending no
 /// more than `rate` bytes a second there, run until everyone knows everyone, each network
 /// joins them all and a minute has passed without a new link. Returns those networks too.
+///
+/// The last link is made within 15 minutes, and within 75 of 30 nodes that send 2 kB/s: they
+/// dial as often as on a fast network, a handshake is 2.7 kB each way, and the uplinks drop
+/// most of it. It ends once the peers that do not answer are dialed every 10 minutes: up to
+/// 25 minutes of pauses that double from 0.5 s, 18 s a dial, then 5 of those rounds.
 fn at_rest(nodes: usize, interfaces: usize, rate: Option<u64>) -> TestResult<(Sim, Vec<usize>)> {
     let mut sim = Sim::with_peering(0, nodes, Config::default(), PeeringConfig::default())?;
     let lan = medium(&mut sim, MediumKind::Switched, 2)?;
@@ -839,11 +992,16 @@ fn at_rest(nodes: usize, interfaces: usize, rate: Option<u64>) -> TestResult<(Si
         assert!(sim.now().as_millis() < 600_000, "not settled in 600 s");
     }
     let settled_after = sim.now();
+    let is_crowded = nodes >= 30 && rate.is_some_and(|rate| rate <= 2_000);
+    let last_link_by = if is_crowded { 4_500_000 } else { 900_000 };
     let mut made = None;
     while made != Some(sim.links_created()) {
         made = Some(sim.links_created());
         sim.run_for(60_000)?;
-        assert!(sim.now().as_millis() < 900_000, "links still made at 900 s");
+        assert!(
+            sim.now().as_millis() < last_link_by,
+            "links still made at {last_link_by} ms"
+        );
     }
     report!(
         "P8 {nodes} nodes, {interfaces} interfaces, up at {rate:?} B/s: everyone known after {} s, \

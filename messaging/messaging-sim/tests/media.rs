@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 
 use messaging_proto::{CandidateSource, CandidateState, DialFailure};
-use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Sim, Time};
+use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Port, Sim, Time};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -47,7 +47,7 @@ fn arrivals(sim: &Sim, node: usize) -> Vec<Time> {
 
 fn has_link(sim: &Sim, node: usize) -> bool {
     sim.node(node)
-        .is_some_and(|core| !core.links(sim.now()).is_empty())
+        .is_some_and(|core| !core.links(sim.clock(node)).is_empty())
 }
 
 /// Every announcement and every route a node has comes from a medium it is attached to, so
@@ -133,7 +133,7 @@ fn an_address_given_to_another_node_reaches_that_node() -> TestResult {
         sim.run_for(5_000)?;
         let refused = (0..4).any(|node| {
             sim.node(node).is_some_and(|core| {
-                core.peering(sim.now())
+                core.peering(sim.clock(node))
                     .iter()
                     .any(|candidate| candidate.last_failure == Some(DialFailure::Untrusted))
             })
@@ -216,6 +216,70 @@ fn a_loss_delays_what_a_link_carries_and_a_deaf_direction_ends_it() -> TestResul
     sim.set_path_from(0, 0, 1, Path::new(50, 0, 1_000)?);
     sim.run_for(DEAD_MS + 2 * HELLO_MS)?;
     assert!(sim.links_between(0, 1).is_empty());
+    Ok(())
+}
+
+/// What the path between two ports does to a crossing and what each port of its own does
+/// add up: the latencies, the jitters, and a loss of any of them. The lowest rate counts.
+#[test]
+fn a_crossing_suffers_the_path_and_what_either_port_adds_to_it() -> TestResult {
+    let took = |of: [Path; 3], bytes: usize| -> TestResult<Vec<Option<u64>>> {
+        let [between, near, far] = of;
+        let mut sim = on_one(3, 2, MediumKind::Switched, Some(between))?;
+        sim.set_path_of(Port::new(0, 0), near);
+        sim.set_path_of(Port::new(1, 0), far);
+        sim.run_for(60_000)?;
+        let mut took = Vec::new();
+        for _ in 0..100 {
+            let (sent, before) = (sim.now(), arrivals(&sim, 1).len());
+            let is_linked = sim.notify(0, 1, None, &vec![0; bytes]).is_ok();
+            sim.run_for(3_000)?;
+            let at = arrivals(&sim, 1).get(before).copied().filter(|_| is_linked);
+            took.push(at.map(|at| at.millis_since(sent)));
+        }
+        Ok(took)
+    };
+    let slow = |ms| Path::new(ms, 0, 0);
+    for of in [
+        [slow(3)?, slow(5)?, slow(9)?],
+        [slow(9)?, slow(3)?, slow(5)?],
+    ] {
+        assert_eq!(took(of, 1)?, [Some(17); 100]);
+    }
+    let lossy = Path::new(5, 0, 150)?;
+    for (other_ms, of) in [
+        (1, [slow(0)?, lossy, slow(1)?]),
+        (6, [slow(0)?, lossy, slow(6)?]),
+        (6, [slow(0)?, slow(6)?, lossy]),
+        (6, [lossy, slow(6)?, slow(0)?]),
+    ] {
+        let took = took(of, 1)?;
+        let lost = took.iter().filter(|ms| **ms != Some(5 + other_ms)).count();
+        assert!((5..=30).contains(&lost), "{lost} of 100 late: {took:?}");
+    }
+    let took_both = took([slow(0)?, Path::new(5, 0, 200)?, Path::new(6, 0, 200)?], 1)?;
+    let lost = took_both.iter().filter(|ms| **ms != Some(11)).count();
+    assert!(
+        (36..=60).contains(&lost),
+        "{lost} of 100 late, 36 lost at first"
+    );
+    let late = took([slow(0)?, Path::new(1, 4, 0)?, Path::new(1, 9, 0)?], 1)?;
+    let late = late.into_iter().flatten().collect::<Vec<u64>>();
+    assert_eq!((late.len(), late.iter().min()), (100, Some(&2)));
+    assert!(
+        (12..=15).contains(late.iter().max().ok_or("none")?),
+        "{late:?}"
+    );
+    let at =
+        |rate| -> TestResult<Path> { Ok(slow(1)?.at_rate(NonZeroU64::new(rate).ok_or("rate")?)) };
+    for of in [
+        [at(100_000)?, at(1_000)?, at(10_000)?],
+        [at(1_000)?, at(100_000)?, slow(1)?],
+        [slow(1)?, at(10_000)?, at(1_000)?],
+    ] {
+        let took = took(of, 1_000)?;
+        assert!(took.iter().all(|ms| *ms >= Some(1_000)), "{took:?}");
+    }
     Ok(())
 }
 
@@ -311,7 +375,7 @@ fn a_node_that_loses_power_is_missed_and_one_that_stops_says_so() -> TestResult 
 fn seed_of(sim: &Sim, node: usize) -> TestResult<CandidateState> {
     let core = sim.node(node).ok_or("no node")?;
     let found = core
-        .peering(sim.now())
+        .peering(sim.clock(node))
         .into_iter()
         .find(|candidate| matches!(candidate.source, CandidateSource::Static { .. }));
     Ok(found.ok_or("no static address")?.state)
@@ -375,5 +439,183 @@ fn a_seed_that_dials_its_own_address_makes_no_link_and_does_not_dial_again() -> 
     sim.run_for(120_000)?;
     assert!(!has_link(&sim, 0));
     assert_eq!(sim.dial_attempts(0, 0), 1);
+    Ok(())
+}
+
+/// The word that a node stopped is one datagram, and a direction that loses everything
+/// loses it too: the peer misses the Hellos.
+#[test]
+fn a_close_does_not_cross_a_path_that_loses_everything() -> TestResult {
+    for (loss, told) in [(0, true), (1_000, false)] {
+        let mut sim = on_one(1, 2, MediumKind::Switched, Some(Path::new(50, 0, 0)?))?;
+        sim.run_for(20_000)?;
+        assert!(has_link(&sim, 1));
+        sim.set_path_from(0, 0, 1, Path::new(50, 0, loss)?);
+        sim.crash(0);
+        sim.run_for(DEAD_MS - HELLO_MS - 100)?;
+        assert_eq!(!has_link(&sim, 1), told);
+        sim.run_for(3 * HELLO_MS)?;
+        assert!(!has_link(&sim, 1));
+    }
+    Ok(())
+}
+
+/// Runs until `is_so`, a minute at most.
+fn run_until(sim: &mut Sim, is_so: impl Fn(&Sim) -> bool) -> TestResult {
+    let latest = sim.now().plus_millis(60_000);
+    while !is_so(sim) {
+        sim.run_for(1)?;
+        assert!(sim.now() < latest, "it did not come to that in a minute");
+    }
+    Ok(())
+}
+
+/// Node 0 dials the seed, node 1, on a satellite of 300 ms, and `ms` later the path begins
+/// to lose everything.
+fn deaf_after(ms: u64) -> TestResult<Sim> {
+    let mut sim = sim(6, 2, &[MediumKind::Routed])?;
+    sim.add_seed(1, 0);
+    sim.set_path(0, Path::new(300, 0, 0)?);
+    sim.attach(1, 0);
+    sim.attach(0, 0);
+    run_until(&mut sim, |sim| sim.dial_attempts(0, 1) > 0)?;
+    sim.run_for(ms)?;
+    sim.set_path(0, Path::new(300, 0, 1_000)?);
+    Ok(sim)
+}
+
+/// Each of the four flights of a handshake can be lost, by the path as it is when that
+/// flight leaves. The acceptor has a link once the third arrived, the dialer once the
+/// fourth did, and an end alone with its link misses the Hellos. When the path carries
+/// again both have one, soon.
+#[test]
+fn a_handshake_does_not_finish_over_a_path_that_loses_everything() -> TestResult {
+    for (gone_ms, linked) in [
+        (10, [false, false]),
+        (310, [false, false]),
+        (610, [false, true]),
+        (910, [true, true]),
+    ] {
+        let mut sim = deaf_after(gone_ms)?;
+        sim.run_for(1_300)?;
+        let has = [0, 1].map(|node| has_link(&sim, node));
+        assert_eq!(has, linked, "deaf {gone_ms} ms after the dial");
+        sim.run_for(DEAD_MS + 2 * HELLO_MS)?;
+        assert!(!has_link(&sim, 0) && !has_link(&sim, 1));
+        sim.set_path(0, Path::new(300, 0, 0)?);
+        sim.run_for(DIAL_FAILS_AFTER_MS)?;
+        assert_eq!(sim.links_between(0, 1).len(), 1, "deaf after {gone_ms} ms");
+    }
+    Ok(())
+}
+
+/// A first or a second flight that is lost is sent again 3 s after the dial, and the link
+/// comes that much later, though the path carries again by the next flight.
+#[test]
+fn a_lost_flight_of_a_handshake_costs_the_time_until_it_is_sent_again() -> TestResult {
+    let (carries, loses) = (Path::new(300, 0, 0)?, Path::new(300, 0, 1_000)?);
+    for (lost_ms, linked_ms) in [(None, 1_200), (Some(0), 4_200), (Some(290), 4_200)] {
+        let mut sim = sim(6, 2, &[MediumKind::Routed])?;
+        sim.add_seed(1, 0);
+        sim.set_path(0, if lost_ms == Some(0) { loses } else { carries });
+        sim.attach(1, 0);
+        sim.attach(0, 0);
+        run_until(&mut sim, |sim| sim.dial_attempts(0, 1) > 0)?;
+        let began = sim.now();
+        if let Some(ms) = lost_ms {
+            sim.run_for(ms)?;
+            sim.set_path(0, loses);
+            sim.run_for(20)?;
+            sim.set_path(0, carries);
+        }
+        run_until(&mut sim, |sim| has_link(sim, 0))?;
+        assert_eq!(sim.now().millis_since(began), linked_ms, "{lost_ms:?}");
+    }
+    Ok(())
+}
+
+/// What a node sends to be found and to link waits for its uplink like any message. The
+/// four flights of a handshake are 1200, 1338, 1338 and 198 bytes, as QUIC sends them, so
+/// at 1000 bytes a second the acceptor has its link 3.9 s after the dial and the dialer
+/// 0.2 s later. At a byte a second no beacon is out within a minute and a dial fails
+/// after 18 s as any other does. The 37 bytes that say a node stopped take 370 ms at 100.
+#[test]
+fn beacons_and_handshakes_wait_for_the_uplink() -> TestResult {
+    let on_uplinks = |kind: MediumKind, rate: u64| -> TestResult<Sim> {
+        let mut sim = sim(1, 2, &[kind])?;
+        if kind == MediumKind::Routed {
+            sim.add_seed(1, 0);
+        }
+        sim.set_path(0, Path::new(5, 0, 0)?);
+        for node in [1, 0] {
+            sim.set_uplink(0, node, NonZeroU64::new(rate).ok_or("rate")?);
+            sim.attach(node, 0);
+        }
+        Ok(sim)
+    };
+    let known = |sim: &Sim| sim.node(0).map_or(0, |core| core.known().count());
+    let mut crept = on_uplinks(MediumKind::Switched, 1)?;
+    crept.run_for(60_000)?;
+    assert!(crept.load(0).announce_bytes > 0);
+    assert_eq!((known(&crept), crept.dial_attempts(0, 1)), (0, 0));
+
+    for rate in [100, 1_000] {
+        let mut slow = on_uplinks(MediumKind::Switched, rate)?;
+        run_until(&mut slow, |sim| sim.load(0).announce_bytes > 0)?;
+        let (began, bytes) = (slow.now(), slow.load(0).announce_bytes);
+        run_until(&mut slow, |sim| {
+            [0, 1]
+                .iter()
+                .any(|node| sim.node(*node).is_some_and(|core| core.known().count() > 0))
+        })?;
+        let took = slow.now().millis_since(began);
+        let of_one = bytes.div_ceil(2) * 1_000 / rate;
+        assert!(
+            took >= of_one,
+            "{bytes} bytes heard in {took} ms at {rate} B/s"
+        );
+    }
+
+    let mut dialed = on_uplinks(MediumKind::Routed, 1_000)?;
+    dialed.detach(0, 0);
+    dialed.run_for(20_000)?;
+    let of_itself = dialed.load(0).handshake_bytes;
+    dialed.attach(0, 0);
+    run_until(&mut dialed, |sim| sim.dial_attempts(0, 1) > 0)?;
+    let began = dialed.now();
+    let mut linked = [0, 0];
+    while linked.contains(&0) {
+        dialed.run_for(1)?;
+        for (node, at) in linked.iter_mut().enumerate() {
+            if *at == 0 && has_link(&dialed, node) {
+                *at = dialed.now().millis_since(began);
+            }
+        }
+        assert!(dialed.now().millis_since(began) < 18_000, "{linked:?}");
+    }
+    let [first, second] = linked;
+    assert_eq!(second, 1_200 + 1_338 + 1_338 + 3 * 5);
+    assert!((203..=300).contains(&(first - second)), "{linked:?}");
+    let handshake = dialed.load(0).handshake_bytes - of_itself;
+    assert_eq!(handshake, 1_200 + 1_338 + 1_338 + 198);
+
+    let mut dialing = on_uplinks(MediumKind::Routed, 1)?;
+    while !matches!(seed_of(&dialing, 0)?, CandidateState::Dialing) {
+        dialing.run_for(1)?;
+        assert!(dialing.now().as_millis() < 60_000, "no dial");
+    }
+    dialing.run_for(DIAL_FAILS_AFTER_MS - 100)?;
+    assert_eq!(seed_of(&dialing, 0)?, CandidateState::Dialing);
+    dialing.run_for(200)?;
+    assert_ne!(seed_of(&dialing, 0)?, CandidateState::Dialing);
+
+    let mut stopped = on_uplinks(MediumKind::Routed, 1_000)?;
+    run_until(&mut stopped, |sim| has_link(sim, 0) && has_link(sim, 1))?;
+    stopped.run_for(20_000)?;
+    stopped.set_uplink(0, 0, NonZeroU64::new(100).ok_or("rate")?);
+    let began = stopped.now();
+    stopped.crash(0);
+    run_until(&mut stopped, |sim| !has_link(sim, 1))?;
+    assert_eq!(stopped.now().millis_since(began), 370 + 5);
     Ok(())
 }

@@ -425,7 +425,7 @@ fn an_lsa_the_first_of_two_parallel_links_took_reaches_the_peer_when_that_link_i
 
         at(seed, sim.subscribe(0, "t".parse().unwrap()))?;
         sim.disconnect(first);
-        at(seed, sim.run_for(2 * NO_REFRESH.lsa_holddown_ms))?;
+        at(seed, sim.run_for(NO_REFRESH.lsa_holddown_ms))?;
         at(seed, sim.check_converged())?;
     }
     Ok(())

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
-use messaging_proto::{Dial, DialFailure, DialTarget, StaticId};
+use messaging_proto::{Dial, DialFailure, StaticId};
 use messaging_wire::AddrList;
 
+use super::link::{SimLink, Uplink};
 use super::radio::Radio;
 use super::{
     AttachmentId, Datagram, ExtraCost, LinkId, LinkKind, SEGMENT_LATENCY_MS, Sim, SplitMix64, Time,
@@ -14,7 +15,10 @@ const INITIALS_SENT_AT_MS: [u64; 6] = [0, 3_000, 8_000, 9_000, 11_000, 17_000];
 const DIAL_GIVES_UP_AFTER_MS: u64 = 18_000;
 const ACK_DELAY_MS: u64 = 200;
 const RETRANSMITS_FOR_MS: u64 = 10_000;
-const CABLE_DIAL_MS: u64 = 5;
+const INITIAL_BYTES: usize = 1_200;
+const HANDSHAKE_BYTES: usize = 1_338;
+const PREAMBLE_BYTES: usize = 198;
+const CLOSE_BYTES: usize = 37;
 const PATH_STREAM: u64 = 0x7061_7468_7061_7468;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +94,18 @@ impl Path {
             ..self
         }
     }
+
+    fn then(self, next: Self) -> Self {
+        let kept = [self, next].map(|path| 1000 - path.lost_per_mille.min(1000));
+        let [a, b] = kept.map(u32::from);
+        let kept = u16::try_from(a * b / 1000).unwrap_or_default();
+        Self {
+            latency_ms: self.latency_ms.saturating_add(next.latency_ms),
+            jitter_ms: self.jitter_ms.saturating_add(next.jitter_ms),
+            lost_per_mille: 1000 - kept,
+            rate: self.rate.into_iter().chain(next.rate).min(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,6 +118,7 @@ pub struct Load {
     pub hello_bytes: u64,
     pub link_state_bytes: u64,
     pub announce_bytes: u64,
+    pub handshake_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -165,13 +182,13 @@ impl Medium {
     }
 
     fn path(&self, from: Port, to: Port) -> Option<Path> {
-        let of_ports = [from, to].into_iter();
-        of_ports
-            .filter_map(|port| self.paths_of_ports.get(&port))
-            .max_by_key(|path| path.latency_ms)
-            .or_else(|| self.paths.get(&(from.node, to.node)))
-            .copied()
-            .or(self.path)
+        let between = self.paths.get(&(from.node, to.node)).copied();
+        let of_ports = [from, to].map(|port| self.paths_of_ports.get(&port).copied());
+        [between.or(self.path)]
+            .into_iter()
+            .chain(of_ports)
+            .flatten()
+            .reduce(Path::then)
     }
 
     pub(super) fn rate(&self, from: Port, to: Port) -> Option<NonZeroU64> {
@@ -180,18 +197,6 @@ impl Medium {
 
     pub(super) fn uplink(&self, node: usize) -> Option<NonZeroU64> {
         self.uplinks.get(&node).copied()
-    }
-
-    pub(super) fn crossing_ms(&self, from: Port, to: Port, unshaped_ms: u64) -> u64 {
-        match (&self.radio, self.path(from, to)) {
-            (Some(radio), _) => radio.latency_ms(from.node, to.node),
-            (None, Some(path)) => path.latency_ms,
-            (None, None) => unshaped_ms,
-        }
-    }
-
-    fn one_way_ms(&self, from: Port, to: Port) -> u64 {
-        self.crossing_ms(from, to, SEGMENT_LATENCY_MS)
     }
 
     fn draws(&mut self, from: Port, to: Port) -> &mut SplitMix64 {
@@ -213,15 +218,27 @@ impl Medium {
         })
     }
 
-    pub(super) fn datagram_ms(&mut self, from: Port, to: Port) -> Option<u64> {
-        (!self.loses(from, to)).then(|| self.one_way_ms(from, to))
+    fn jitter_ms(&mut self, from: Port, to: Port, path: Path) -> u64 {
+        if path.jitter_ms > 0 {
+            self.draws(from, to).below(path.jitter_ms + 1)
+        } else {
+            0
+        }
+    }
+
+    fn datagram_ms(&mut self, from: Port, to: Port, unshaped_ms: u64) -> Option<u64> {
+        let Some(path) = self.path(from, to) else {
+            return Some(unshaped_ms);
+        };
+        (!self.loses(from, to)).then(|| path.latency_ms + self.jitter_ms(from, to, path))
     }
 
     pub(super) fn frame_ms(&mut self, from: Port, to: Port, unshaped_ms: u64) -> Option<u64> {
         let Some(path) = self.path(from, to) else {
             return Some(unshaped_ms);
         };
-        let round_trip = path.latency_ms + self.one_way_ms(to, from);
+        let back = self.path(to, from).map(|path| path.latency_ms);
+        let round_trip = path.latency_ms + back.unwrap_or(SEGMENT_LATENCY_MS);
         let mut timeout = round_trip + 2 * path.jitter_ms + ACK_DELAY_MS;
         let mut waited = 0;
         while self.loses(from, to) {
@@ -231,19 +248,26 @@ impl Medium {
                 return None;
             }
         }
-        let jitter = if path.jitter_ms > 0 {
-            self.draws(from, to).below(path.jitter_ms + 1)
-        } else {
-            0
-        };
-        Some(waited + path.latency_ms + jitter)
+        Some(waited + path.latency_ms + self.jitter_ms(from, to, path))
     }
 
-    fn answers(&mut self, from: Port, to: Port) -> bool {
-        match &mut self.radio {
-            Some(radio) => radio.handshake(from.node, to.node),
-            None => !self.loses(from, to) && !self.loses(to, from),
+    fn arrival(
+        &mut self,
+        sent: Time,
+        [from, to]: [Port; 2],
+        size: usize,
+        unshaped_ms: u64,
+        is_sent_again: bool,
+    ) -> Option<Time> {
+        if let Some(radio) = &mut self.radio {
+            return radio.frame(sent, from.node, to.node, size, false);
         }
+        let ms = if is_sent_again {
+            self.frame_ms(from, to, unshaped_ms)
+        } else {
+            self.datagram_ms(from, to, unshaped_ms)
+        };
+        Some(sent.plus_millis(ms?))
     }
 
     fn link_local(&self, port: Port) -> Option<Vec<u8>> {
@@ -287,14 +311,90 @@ pub(super) enum Static {
 #[derive(Debug, Clone)]
 pub(super) struct Dialing {
     pub(super) from: Port,
+    id: u64,
     dial: Dial,
     began: Time,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Callee {
-    port: Port,
-    expected: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leg {
+    Initial,
+    Reply,
+    Finished,
+    Preamble(WireId),
+    Refused,
+    OwnAnswer,
+}
+
+impl Leg {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Initial => INITIAL_BYTES,
+            Self::Reply | Self::Finished => HANDSHAKE_BYTES,
+            Self::Preamble(_) => PREAMBLE_BYTES,
+            Self::Refused | Self::OwnAnswer => CLOSE_BYTES,
+        }
+    }
+
+    fn is_sent_again(self) -> bool {
+        !matches!(self, Self::Initial | Self::Reply)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Flight {
+    dialing: Dialing,
+    callee: Port,
+    leg: Leg,
+}
+
+impl Flight {
+    fn then(self, leg: Leg) -> Self {
+        Self { leg, ..self }
+    }
+
+    fn is_to_the_callee(&self) -> bool {
+        matches!(self.leg, Leg::Initial | Leg::Finished)
+    }
+
+    fn ends(&self) -> [Port; 2] {
+        if self.is_to_the_callee() {
+            [self.dialing.from, self.callee]
+        } else {
+            [self.callee, self.dialing.from]
+        }
+    }
+
+    pub(super) fn is_to_the_dialer(&self, node: usize) -> bool {
+        !self.is_to_the_callee() && self.dialing.from.node == node
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Packet {
+    Beacon {
+        from: Port,
+        to: Vec<Port>,
+        bytes: Vec<u8>,
+    },
+    Unanswered(Dialing),
+    Flight(Flight),
+    Close {
+        ends: [Port; 2],
+        link: WireId,
+        local: LinkId,
+    },
+}
+
+impl Packet {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Beacon { bytes, .. } => bytes.len(),
+            Self::Unanswered(_) => INITIAL_BYTES,
+            Self::Flight(flight) => flight.leg.bytes(),
+            Self::Close { .. } => CLOSE_BYTES,
+        }
+    }
 }
 
 impl Sim {
@@ -335,7 +435,7 @@ impl Sim {
             return;
         };
         if m.attached.remove(&port) && self.is_running(port.node) {
-            let now = self.now;
+            let now = self.clock(port.node);
             if let Some(core) = self.core_mut(port.node) {
                 core.attachment_down(now, port.attachment());
             }
@@ -349,7 +449,7 @@ impl Sim {
             return;
         };
         if self.is_running(port.node) {
-            let (now, extra) = (self.now, self.extra_cost(port));
+            let (now, extra) = (self.clock(port.node), self.extra_cost(port));
             if let Some(core) = self.core_mut(port.node) {
                 core.attachment_up(now, port.attachment(), addrs, routable, extra);
             }
@@ -412,7 +512,7 @@ impl Sim {
     }
 
     pub(super) fn add_static(&mut self, node: usize, held: Static) {
-        let now = self.now;
+        let now = self.clock(node);
         if let Some(id) = self.core_mut(node).map(|core| core.add_static(now))
             && let Some(node) = self.nodes.get_mut(node)
         {
@@ -511,28 +611,57 @@ impl Sim {
             if let Some(node) = self.nodes.get_mut(node) {
                 node.dials_from_a_lost_attachment += 1;
             }
-            self.fail_dial(0, node, target, DialFailure::Unreachable);
+            self.after(0, Datagram::Unattached { node, target });
             return;
         };
         let wire = self.wire_of(from, &dial);
         let to = match wire {
             Some(wire) => self.links.get(&wire).and_then(|l| l.other(node)),
-            None => self.callee(from, &dial).map(|callee| callee.port.node),
+            None => self.callee(from, &dial).map(|port| port.node),
         };
-        let expected = match dial {
+        let named = match dial {
             Dial::Peer { peer, .. } => self.index_of.get(&peer).copied(),
-            Dial::Static { .. } => to,
+            Dial::Static { .. } => None,
         };
-        if let Some(to) = expected {
+        if let Some(to) = to.or(named) {
             *self.dial_attempts.entry((node, to)).or_default() += 1;
         }
-        let wait = wire.map_or(0, |_| CABLE_DIAL_MS);
-        let began = self.now;
-        self.after(wait, Datagram::Dial(Dialing { from, dial, began }));
+        let id = self.next_event;
+        self.next_event += 1;
+        if let Some(node) = self.nodes.get_mut(node) {
+            node.dials.insert(target, id);
+        }
+        let dialing = Dialing {
+            from,
+            id,
+            dial,
+            began: self.now,
+        };
+        self.after(DIAL_GIVES_UP_AFTER_MS, Datagram::GiveUp(dialing.clone()));
+        self.after(0, Datagram::Dial(dialing));
     }
 
-    fn fail_dial(&mut self, after_ms: u64, from: usize, target: DialTarget, why: DialFailure) {
-        self.after(after_ms, Datagram::DialFailed { from, target, why });
+    fn is_dialing(&self, dialing: &Dialing) -> bool {
+        let node = self.nodes.get(dialing.from.node);
+        node.and_then(|node| node.dials.get(&dialing.dial.target())) == Some(&dialing.id)
+    }
+
+    fn concludes(&mut self, dialing: &Dialing) -> bool {
+        let is_dialing = self.is_dialing(dialing);
+        if is_dialing && let Some(node) = self.nodes.get_mut(dialing.from.node) {
+            node.dials.remove(&dialing.dial.target());
+        }
+        is_dialing
+    }
+
+    fn fail(&mut self, dialing: &Dialing, why: DialFailure) {
+        if self.concludes(dialing) {
+            self.dial_failed(dialing.from.node, dialing.dial.target(), why);
+        }
+    }
+
+    pub(super) fn give_up(&mut self, dialing: &Dialing) {
+        self.fail(dialing, DialFailure::Unreachable);
     }
 
     fn static_of(&self, node: usize, index: StaticId) -> Option<&Static> {
@@ -562,14 +691,21 @@ impl Sim {
         }
     }
 
-    fn callee(&self, from: Port, dial: &Dial) -> Option<Callee> {
+    fn callee(&self, from: Port, dial: &Dial) -> Option<Port> {
+        if let Some(wire) = self.wire_of(from, dial) {
+            return self.links.get(&wire)?.port_facing(from.node);
+        }
         let addr = self.addr_of(from.node, dial)?;
-        let port = self.media.get(from.medium)?.port_at(addr)?;
-        let expected = match dial {
-            Dial::Peer { peer, .. } => self.id(port.node) == Some(*peer),
+        self.media.get(from.medium)?.port_at(addr)
+    }
+
+    fn trusts(&self, dialing: &Dialing, callee: Port) -> bool {
+        let is_expected = match dialing.dial {
+            Dial::Peer { peer, .. } => self.id(callee.node) == Some(peer),
             Dial::Static { .. } => true,
         };
-        Some(Callee { port, expected })
+        let ends = pair(dialing.from.node, callee.node);
+        is_expected && !self.distrusted.contains(&ends)
     }
 
     fn fails_at_once(&self, from: Port, dial: &Dial) -> bool {
@@ -587,146 +723,241 @@ impl Sim {
     }
 
     pub(super) fn ring(&mut self, dialing: Dialing) {
-        let from = dialing.from;
-        if !self.is_running(from.node) {
+        if !self.is_dialing(&dialing) {
             return;
         }
-        let target = dialing.dial.target();
-        if let Some(wire) = self.wire_of(from, &dialing.dial) {
-            self.ring_cable(wire, dialing);
+        let (from, dial) = (dialing.from, &dialing.dial);
+        let wire = self
+            .wire_of(from, dial)
+            .and_then(|wire| self.links.get(&wire));
+        if wire.is_some_and(SimLink::is_open) {
+            self.concludes(&dialing);
             return;
         }
-        if !self.is_up(from) || self.fails_at_once(from, &dialing.dial) {
-            self.dial_failed(from.node, target, DialFailure::Unreachable);
+        if wire.is_none() && (!self.is_up(from) || self.fails_at_once(from, dial)) {
+            self.fail(&dialing, DialFailure::Unreachable);
             return;
         }
-        let answered = self
-            .callee(from, &dialing.dial)
-            .filter(|callee| self.is_running(callee.port.node) && self.carried(from, callee.port))
-            .and_then(|callee| {
-                let medium = self.media.get_mut(from.medium)?;
-                let to = callee.port;
-                medium.answers(from, to).then(|| {
-                    (
-                        callee,
-                        medium.one_way_ms(from, to),
-                        medium.one_way_ms(to, from),
-                    )
-                })
-            });
-        let Some((callee, there, back)) = answered else {
-            self.ring_again(dialing);
-            return;
-        };
-        let to = callee.port;
-        if callee.expected && !self.distrusted.contains(&pair(from.node, to.node)) {
-            self.after(2 * there + back, Datagram::Accept { to, dialing });
-        } else {
-            self.fail_dial(there + back, from.node, target, DialFailure::Untrusted);
-        }
-    }
-
-    fn ring_cable(&mut self, wire: WireId, dialing: Dialing) {
-        let Some(l) = self.links.get(&wire) else {
-            return;
-        };
-        if l.is_open() {
-            return;
-        }
-        let (a, b) = (l.a.node, l.b.node);
-        let answered = self.is_running(a) && self.is_running(b) && !l.is_cut() && self.passes(l);
-        if !answered {
-            self.ring_again(dialing);
-        } else if self.distrusted.contains(&pair(a, b)) {
-            let target = dialing.dial.target();
-            self.dial_failed(dialing.from.node, target, DialFailure::Untrusted);
-        } else {
-            self.set_up(wire);
-        }
+        self.send(match self.callee(from, dial) {
+            Some(callee) => Packet::Flight(Flight {
+                dialing,
+                callee,
+                leg: Leg::Initial,
+            }),
+            None => Packet::Unanswered(dialing),
+        });
     }
 
     fn ring_again(&mut self, dialing: Dialing) {
         let gone = self.now.millis_since(dialing.began);
         if let Some(at) = INITIALS_SENT_AT_MS.into_iter().find(|at| *at > gone) {
             self.after(at - gone, Datagram::Dial(dialing));
-            return;
         }
-        let left = DIAL_GIVES_UP_AFTER_MS.saturating_sub(gone);
-        let target = dialing.dial.target();
-        self.fail_dial(left, dialing.from.node, target, DialFailure::Unreachable);
     }
 
-    pub(super) fn accept(&mut self, to: Port, dialing: Dialing) {
-        let from = dialing.from;
-        if !self.is_running(to.node) || !self.carried(from, to) {
-            self.ring_again(dialing);
+    pub(super) fn send(&mut self, packet: Packet) {
+        let len = u64::try_from(packet.len()).unwrap_or(u64::MAX);
+        let (medium, is_handshake) = match &packet {
+            Packet::Beacon { from, .. }
+            | Packet::Close {
+                ends: [from, _], ..
+            } => (from.medium, false),
+            Packet::Unanswered(dialing) => (dialing.from.medium, true),
+            Packet::Flight(flight) => (flight.callee.medium, true),
+        };
+        if !matches!(packet, Packet::Beacon { .. })
+            && let Some(m) = self.media.get_mut(medium)
+        {
+            m.load.control_frames += 1;
+            m.load.control_bytes += len;
+            m.load.handshake_bytes += if is_handshake { len } else { 0 };
+        }
+        match self.uplink_for(&packet) {
+            Some((uplink, rate)) => self.queue(uplink, rate, packet),
+            None => self.depart(packet, self.now),
+        }
+    }
+
+    pub(super) fn uplink_for(&self, packet: &Packet) -> Option<(Uplink, NonZeroU64)> {
+        match packet {
+            Packet::Beacon { from, to, .. } => match to.first() {
+                Some(to) => self.uplink_to(*from, *to),
+                None => self.uplink_on(*from),
+            },
+            Packet::Unanswered(dialing) => self.uplink_on(dialing.from),
+            Packet::Flight(flight) => {
+                let [from, to] = flight.ends();
+                match self.wire_of(flight.dialing.from, &flight.dialing.dial) {
+                    Some(wire) => self.uplink_of(from.node, wire),
+                    None => self.uplink_to(from, to),
+                }
+            }
+            Packet::Close { ends, link, .. } => {
+                let [from, _] = ends;
+                self.uplink_of(from.node, *link)
+            }
+        }
+    }
+
+    pub(super) fn depart(&mut self, packet: Packet, sent: Time) {
+        let size = packet.len();
+        match packet {
+            Packet::Beacon { from, to, bytes } => {
+                for to in to {
+                    let medium = self.media.get_mut(from.medium);
+                    let ms = medium.and_then(|m| m.datagram_ms(from, to, SEGMENT_LATENCY_MS));
+                    if let Some(ms) = ms {
+                        let bytes = bytes.clone();
+                        self.at(sent.plus_millis(ms), Datagram::Announce { from, to, bytes });
+                    }
+                }
+            }
+            Packet::Unanswered(dialing) => self.ring_again(dialing),
+            Packet::Flight(flight) => {
+                let is_carried = self.carries_flight(&flight);
+                let medium = self.media.get_mut(flight.callee.medium);
+                let arrival = medium.filter(|_| is_carried).and_then(|m| {
+                    let again = flight.leg.is_sent_again();
+                    m.arrival(sent, flight.ends(), size, SEGMENT_LATENCY_MS, again)
+                });
+                match arrival {
+                    Some(at) => self.at(at, Datagram::Flight(flight)),
+                    None => self.miss(flight),
+                }
+            }
+            Packet::Close { ends, link, local } => {
+                let [from, to] = ends;
+                let Some(l) = self.links.get(&link).filter(|l| self.passes(l)) else {
+                    return;
+                };
+                let unshaped_ms = l.latency_ms();
+                let medium = self.media.get_mut(from.medium);
+                let arrival = medium.and_then(|m| m.arrival(sent, ends, size, unshaped_ms, false));
+                if let Some(at) = arrival {
+                    let to = to.node;
+                    self.at(at, Datagram::Closed { to, link, local });
+                }
+            }
+        }
+    }
+
+    fn carries_flight(&self, flight: &Flight) -> bool {
+        let from = flight.dialing.from;
+        match self.wire_of(from, &flight.dialing.dial) {
+            Some(wire) => self
+                .links
+                .get(&wire)
+                .is_some_and(|l| !l.is_cut() && self.passes(l)),
+            None => self.carried(from, flight.callee),
+        }
+    }
+
+    pub(super) fn miss(&mut self, flight: Flight) {
+        if let Leg::Preamble(link) = flight.leg
+            && let Some(l) = self.links.get_mut(&link)
+        {
+            l.opens(false);
+        }
+        self.ring_again(flight.dialing);
+    }
+
+    pub(super) fn land(&mut self, flight: Flight) {
+        let [_, to] = flight.ends();
+        if !self.is_running(to.node) || !self.carries_flight(&flight) {
+            self.miss(flight);
             return;
         }
-        let medium = self.media.get(to.medium);
-        let back = medium.map_or(0, |m| m.one_way_ms(to, from));
+        match flight.leg {
+            Leg::Initial => self.send(Packet::Flight(flight.then(Leg::Reply))),
+            Leg::Reply if !self.is_dialing(&flight.dialing) => {}
+            Leg::Reply if !self.trusts(&flight.dialing, flight.callee) => {
+                self.fail(&flight.dialing, DialFailure::Untrusted);
+            }
+            Leg::Reply => self.send(Packet::Flight(flight.then(Leg::Finished))),
+            Leg::Finished => self.accept(flight),
+            Leg::Preamble(link) => self.answer(link, &flight.dialing),
+            Leg::Refused => {
+                if self.concludes(&flight.dialing) {
+                    let target = flight.dialing.dial.target();
+                    self.dial_closed(to.node, target, flight.callee.node);
+                }
+            }
+            Leg::OwnAnswer => self.own_answer(&flight.dialing),
+        }
+    }
+
+    fn accept(&mut self, flight: Flight) {
+        let (from, to) = (flight.dialing.from, flight.callee);
+        if let Some(wire) = self.wire_of(from, &flight.dialing.dial) {
+            self.send(Packet::Flight(flight.then(Leg::Preamble(wire))));
+            return;
+        }
         let to_itself = to.node == from.node;
         match self.meet(to, from.node, LinkKind::Accepted) {
             Some(local) if !to_itself => {
                 let link = self.new_link(from, to, false);
                 if let Some(l) = self.links.get_mut(&link) {
-                    l.opening = true;
+                    l.opens(true);
                 }
-                self.after(back, Datagram::Answer { link, dialing });
+                self.send(Packet::Flight(flight.then(Leg::Preamble(link))));
                 self.begin(link, to.node, local);
             }
             Some(_) => self.break_rule(format!("node {} accepted a link to itself", to.node)),
-            None => {
-                let target = dialing.dial.target();
-                self.after(
-                    back,
-                    if to_itself {
-                        Datagram::OwnAnswer { from, target }
-                    } else {
-                        Datagram::DialClosed {
-                            from: from.node,
-                            target,
-                            by: to.node,
-                        }
-                    },
-                );
-            }
+            None if to_itself => self.send(Packet::Flight(flight.then(Leg::OwnAnswer))),
+            None => self.send(Packet::Flight(flight.then(Leg::Refused))),
         }
         self.drain(to.node);
     }
 
-    pub(super) fn answer(&mut self, link: WireId, dialing: Dialing) {
+    fn answer(&mut self, link: WireId, dialing: &Dialing) {
         let from = dialing.from;
         let Some(l) = self.links.get_mut(&link) else {
             return;
         };
-        l.opening = false;
+        if l.is_by_hand() {
+            if l.is_open() {
+                self.concludes(dialing);
+            } else {
+                self.set_up(link);
+            }
+            return;
+        }
+        let early = l.opens(false);
         let to = l.b;
-        let accepted = l.local_at(to.node).is_some();
+        let is_accepted = l.local_at(to.node).is_some();
         let target = dialing.dial.target();
-        if !self.carried(from, to) {
-            self.ring_again(dialing);
-        } else if !accepted {
+        if !self.concludes(dialing) {
+            self.hang_up(link, to.node);
+        } else if !is_accepted {
             self.dial_closed(from.node, target, to.node);
         } else if let Some(local) = self.meet(from, to.node, LinkKind::Dialed(target)) {
             self.links_opened += 1;
             self.begin(link, from.node, local);
             self.start_lifetime(link);
             self.drain(from.node);
+            for frame in early {
+                self.deliver(frame);
+            }
         } else {
             self.hang_up(link, to.node);
             self.drain(from.node);
         }
     }
 
-    pub(super) fn own_answer(&mut self, from: Port, target: DialTarget) {
-        if let Some(_accepted) = self.meet(from, from.node, LinkKind::Dialed(target)) {
+    fn own_answer(&mut self, dialing: &Dialing) {
+        let from = dialing.from;
+        if !self.concludes(dialing) {
+            return;
+        }
+        let kind = LinkKind::Dialed(dialing.dial.target());
+        if self.meet(from, from.node, kind).is_some() {
             self.break_rule(format!("node {} linked to itself", from.node));
         }
         self.drain(from.node);
     }
 
     fn meet(&mut self, at: Port, peer: usize, kind: LinkKind) -> Option<LinkId> {
-        let now = self.now;
+        let now = self.clock(at.node);
         let key = self.key_of(peer)?;
         self.core_mut(at.node)?
             .link_up(now, &key, at.attachment(), kind)

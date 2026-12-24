@@ -19,8 +19,8 @@ use messaging_proto::{Core, CoreConfig, CoreOutput, DialFailure, DialTarget, Lin
 use messaging_wire::{Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
 pub use link::Crossing;
-use link::{InFlight, Sender, SimLink, Uplink, WireId};
-use network::{Dialing, Medium, Static};
+use link::{InFlight, OnAir, Sender, SimLink, Uplink, WireId};
+use network::{Dialing, Flight, Medium, Packet, Static};
 pub use network::{Load, MediumKind, Path, Port};
 pub use radio::{Reception, Traffic};
 
@@ -32,6 +32,8 @@ const NEVER: Time = Time::from_millis(u64::MAX);
 const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
 const NUMBER_STREAM: u64 = 0x6e75_6d62_6572_7321;
 const PEERING_STREAM: u64 = 0x7065_6572_696e_6773;
+const CLOCK_STREAM: u64 = 0x636c_6f63_6b73_2121;
+const CLOCKS_DIFFER_BY_LESS_THAN_MS: u64 = 60 * 60 * 1_000;
 const ISSUER_SEED: [u8; 32] = [0xee; 32];
 const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
@@ -61,28 +63,12 @@ enum Datagram {
         bytes: Vec<u8>,
     },
     Dial(Dialing),
-    Accept {
-        to: Port,
-        dialing: Dialing,
-    },
-    Answer {
-        link: WireId,
-        dialing: Dialing,
-    },
-    OwnAnswer {
-        from: Port,
+    GiveUp(Dialing),
+    Unattached {
+        node: usize,
         target: DialTarget,
     },
-    DialFailed {
-        from: usize,
-        target: DialTarget,
-        why: DialFailure,
-    },
-    DialClosed {
-        from: usize,
-        target: DialTarget,
-        by: usize,
-    },
+    Flight(Flight),
     Closed {
         to: usize,
         link: WireId,
@@ -101,12 +87,12 @@ impl Datagram {
         match self {
             Self::Announce { to, .. } => to.node == node,
             Self::Closed { to, .. } => *to == node,
-            Self::Dial(dialing) | Self::Answer { dialing, .. } => dialing.from.node == node,
-            Self::OwnAnswer { from, .. } => from.node == node,
-            Self::DialFailed { from, .. } | Self::DialClosed { from, .. } => *from == node,
+            Self::Dial(dialing) | Self::GiveUp(dialing) => dialing.from.node == node,
+            Self::Unattached { node: from, .. } => *from == node,
+            Self::Flight(flight) => flight.is_to_the_dialer(node),
             Self::Held(frame) => frame.to.node == node,
             Self::Free(uplink) => uplink.from() == node,
-            Self::Accept { .. } | Self::Expire { .. } => false,
+            Self::Expire { .. } => false,
         }
     }
 }
@@ -170,8 +156,10 @@ impl Arrival {
 
 #[derive(Debug)]
 struct SimNode {
+    clock_ahead_ms: u64,
     open_wires: BTreeSet<WireId>,
     statics: BTreeMap<StaticId, Static>,
+    dials: BTreeMap<DialTarget, u64>,
     dials_from_a_lost_attachment: u64,
     seed: [u8; 32],
     id: NodeId,
@@ -186,6 +174,13 @@ struct SimNode {
     published: Vec<(NodeId, Topic, Vec<u8>)>,
     events: Vec<(Time, Event)>,
     diagnostics: Vec<(Time, Diagnostic)>,
+}
+
+impl SimNode {
+    fn next_timeout(&self) -> Time {
+        let on_its_clock = self.core.poll_timeout().as_millis();
+        Time::from_millis(on_its_clock.saturating_sub(self.clock_ahead_ms))
+    }
 }
 
 #[derive(Debug)]
@@ -244,30 +239,35 @@ impl Sim {
         let runs: Vec<Run> = (0..n).map(|_| Run::from_raw(run_rng.next_u64())).collect();
         let mut peering_rng = SplitMix64::new(seed ^ PEERING_STREAM);
         let peering_config = PeeringConfig::default();
+        let mut clock_rng = SplitMix64::new(seed ^ CLOCK_STREAM);
         let nodes = seeds
             .into_iter()
             .zip(ids)
             .zip(runs)
             .map(|((seed, id), run)| {
+                let clock_ahead_ms = clock_rng.below(CLOCKS_DIFFER_BY_LESS_THAN_MS);
+                let clock = Time::from_millis(clock_ahead_ms);
                 let core = Core::new(
                     CoreConfig {
                         key: NodeKey::new(seed, &trusted)?,
                         members: trusted.clone(),
                         protocol: config,
                         peering: peering_config,
-                        started_ms: wall_clock_ms(Time::ZERO),
+                        started_ms: wall_clock_ms(clock),
                         run,
                         rng_seed: peering_rng.next_u64(),
                     },
-                    Time::ZERO,
+                    clock,
                 )?;
-                Ok(SimNode {
+                let mut node = SimNode {
+                    clock_ahead_ms,
                     open_wires: BTreeSet::new(),
                     statics: BTreeMap::new(),
+                    dials: BTreeMap::new(),
                     dials_from_a_lost_attachment: 0,
                     seed,
                     id,
-                    timer: core.poll_timeout(),
+                    timer: NEVER,
                     core,
                     run,
                     alive: true,
@@ -278,7 +278,9 @@ impl Sim {
                     published: Vec::new(),
                     events: Vec::new(),
                     diagnostics: Vec::new(),
-                })
+                };
+                node.timer = node.next_timeout();
+                Ok(node)
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let timers = nodes.iter().map(|node| node.timer).zip(0..).collect();
@@ -330,12 +332,11 @@ impl Sim {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut sim = Self::new(seed, n, config)?;
         sim.peering_config = peering;
-        let started_ms = wall_clock_ms(sim.now);
         for i in 0..n {
             let Some(run) = sim.run(i) else {
                 continue;
             };
-            sim.start_core(i, started_ms, run)?;
+            sim.start_core(i, wall_clock_ms(sim.clock(i)), run)?;
             sim.drain(i);
         }
         Ok(sim)
@@ -464,15 +465,23 @@ impl Sim {
         let ended = self.leave_all(i);
         if let Some(node) = self.nodes.get_mut(i) {
             node.alive = false;
+            node.dials.clear();
         }
         self.datagrams.retain(|_, datagram| !datagram.is_of(i));
+        let queued = self.senders.extract_if(.., |uplink, _| uplink.from() == i);
+        let queued: Vec<Packet> = queued.flat_map(|(_, s)| s.into_packets()).collect();
+        for packet in queued {
+            if let Packet::Flight(flight) = packet {
+                self.miss(flight);
+            }
+        }
         self.refresh_timer(i);
         ended
     }
 
     fn leave_all(&mut self, i: usize) -> Vec<(WireId, LinkId)> {
         for l in self.links.values_mut().filter(|l| l.a.node == i) {
-            l.opening = false;
+            l.opens(false);
         }
         let held: Vec<WireId> = self
             .nodes
@@ -486,7 +495,7 @@ impl Sim {
     }
 
     pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
-        self.revive_with_clock(i, wall_clock_ms(self.now))
+        self.revive_with_clock(i, wall_clock_ms(self.clock(i)))
     }
 
     pub fn revive_with_run(
@@ -494,7 +503,7 @@ impl Sim {
         i: usize,
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.revive_as(i, wall_clock_ms(self.now), run)
+        self.revive_as(i, wall_clock_ms(self.clock(i)), run)
     }
 
     pub fn revive_with_clock(
@@ -527,6 +536,12 @@ impl Sim {
     #[must_use]
     pub fn now(&self) -> Time {
         self.now
+    }
+
+    #[must_use]
+    pub fn clock(&self, i: usize) -> Time {
+        let ahead_ms = self.nodes.get(i).map_or(0, |node| node.clock_ahead_ms);
+        self.now.plus_millis(ahead_ms)
     }
 
     #[must_use]
@@ -633,7 +648,7 @@ impl Sim {
     }
 
     fn receive(&mut self, to: usize, link: WireId, bytes: &[u8]) {
-        let now = self.now;
+        let now = self.clock(to);
         let Some(local) = self.links.get(&link).and_then(|l| l.local_at(to)) else {
             return;
         };
@@ -647,11 +662,13 @@ impl Sim {
             let on_air = self
                 .senders
                 .values()
-                .flat_map(|s| s.on_air.values().filter_map(|f| f.frame.as_ref()));
+                .flat_map(|s| s.on_air.values().filter_map(OnAir::frame));
+            let early = self.links.values().flat_map(SimLink::early);
             let lsa_in_flight = self
                 .in_flight
                 .values()
                 .chain(on_air)
+                .chain(early)
                 .any(|f| matches!(Frame::decode(&f.bytes), Ok(Frame::Lsa(_))));
             if !lsa_in_flight {
                 return Ok(());
@@ -665,7 +682,7 @@ impl Sim {
     }
 
     pub fn restart(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
-        self.restart_with_clock(i, wall_clock_ms(self.now))
+        self.restart_with_clock(i, wall_clock_ms(self.clock(i)))
     }
 
     pub fn restart_with_run(
@@ -673,7 +690,7 @@ impl Sim {
         i: usize,
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.restart_as(i, wall_clock_ms(self.now), run)
+        self.restart_as(i, wall_clock_ms(self.clock(i)), run)
     }
 
     #[must_use]
@@ -709,7 +726,7 @@ impl Sim {
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.check_tally(i)?;
-        let now = self.now;
+        let now = self.clock(i);
         let Some(core) = self.core_mut(i) else {
             return Ok(());
         };
@@ -729,7 +746,7 @@ impl Sim {
     ) -> Result<RequestId, Box<dyn std::error::Error>> {
         let dst = self.index_id(to)?;
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(from);
         let id = self
             .node_mut(from)?
             .request(now, dst, channel, payload, deadline_ms)?;
@@ -738,7 +755,7 @@ impl Sim {
     }
 
     pub fn abandon(&mut self, i: usize, request: RequestId) {
-        let now = self.now;
+        let now = self.clock(i);
         if let Some(core) = self.core_mut(i) {
             core.abandon(now, request);
         }
@@ -754,7 +771,7 @@ impl Sim {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dst = self.index_id(to)?;
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(from);
         self.node_mut(from)?.notify(now, dst, channel, payload)?;
         self.drain(from);
         Ok(())
@@ -771,7 +788,7 @@ impl Sim {
         handle: &messaging_proto::ReplyHandle,
         scope: messaging_proto::ResponseScope,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let now = self.now;
+        let now = self.clock(at);
         Ok(self.node_mut(at)?.assign_reply(now, handle, scope)?)
     }
 
@@ -782,7 +799,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(at);
         let result = self.node_mut(at)?.close_reply_scope(now, scope, &payload);
         self.drain(at);
         Ok(result?)
@@ -795,7 +812,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(at);
         let result = self.node_mut(at)?.respond(now, handle, payload);
         self.drain(at);
         Ok(result?)
@@ -882,7 +899,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(from);
         let seq = self.node_mut(from)?.publish(now, topic, payload);
         self.publishes += 1;
         self.drain(from);
@@ -894,14 +911,14 @@ impl Sim {
         i: usize,
         pattern: Pattern,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let now = self.now;
+        let now = self.clock(i);
         self.node_mut(i)?.subscribe(now, pattern)?;
         self.drain(i);
         Ok(())
     }
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
-        let now = self.now;
+        let now = self.clock(i);
         if let Some(node) = self.nodes.get_mut(i) {
             let dropped = node.core.unsubscribe(now, pattern);
             node.waiting = node.waiting.saturating_sub(dropped);
@@ -910,8 +927,9 @@ impl Sim {
     }
 
     pub fn poll_event(&mut self, i: usize) -> Option<IncomingEvent> {
+        let now = self.clock(i);
         let node = self.nodes.get_mut(i)?;
-        let event = node.core.poll_event(self.now);
+        let event = node.core.poll_event(now);
         node.waiting = node.core.events().len();
         event
     }
@@ -1043,6 +1061,7 @@ impl Sim {
             .map(|(_, i)| *i)
             .collect();
         for i in due {
+            let now = self.clock(i);
             if let Some(core) = self.core_mut(i) {
                 core.handle_timeout(now);
             }
@@ -1132,7 +1151,7 @@ impl Sim {
     }
 
     fn dial_failed(&mut self, from: usize, target: DialTarget, why: DialFailure) {
-        let now = self.now;
+        let now = self.clock(from);
         if let Some(core) = self.core_mut(from) {
             core.dial_failed(now, target, why);
         }
@@ -1140,7 +1159,7 @@ impl Sim {
     }
 
     fn dial_closed(&mut self, from: usize, target: DialTarget, by: usize) {
-        let now = self.now;
+        let now = self.clock(from);
         if let Some(key) = self.key_of(by)
             && let Some(core) = self.core_mut(from)
         {
@@ -1156,11 +1175,11 @@ impl Sim {
         match datagram {
             Datagram::Announce { from, to, bytes } => self.announced(from, to, &bytes),
             Datagram::Dial(dialing) => self.ring(dialing),
-            Datagram::Accept { to, dialing } => self.accept(to, dialing),
-            Datagram::Answer { link, dialing } => self.answer(link, dialing),
-            Datagram::OwnAnswer { from, target } => self.own_answer(from, target),
-            Datagram::DialFailed { from, target, why } => self.dial_failed(from, target, why),
-            Datagram::DialClosed { from, target, by } => self.dial_closed(from, target, by),
+            Datagram::GiveUp(dialing) => self.give_up(&dialing),
+            Datagram::Unattached { node, target } => {
+                self.dial_failed(node, target, DialFailure::Unreachable);
+            }
+            Datagram::Flight(flight) => self.land(flight),
             Datagram::Closed { to, link, local } => self.closed_by_peer(to, link, local),
             Datagram::Expire { link, epoch } => {
                 if self.links.get(&link).is_some_and(|l| l.epoch == epoch) {
@@ -1181,6 +1200,7 @@ impl Sim {
                 {
                     sender.wake = None;
                     self.drain(uplink.from());
+                    self.settle(uplink);
                 }
             }
         }
@@ -1195,7 +1215,7 @@ impl Sim {
             self.break_rule(violation);
             return;
         }
-        let now = self.now;
+        let now = self.clock(to.node);
         if let Some(core) = self.core_mut(to.node) {
             core.receive_announcement(now, to.attachment(), bytes);
         }
@@ -1222,23 +1242,28 @@ impl Sim {
         m.load.control_frames += 1;
         m.load.control_bytes += len;
         m.load.announce_bytes += len;
-        let mut arrivals = Vec::new();
         if let Some(radio) = &mut m.radio {
             let Some(sent) = radio.broadcast(now, from.node, bytes.len()) else {
                 return;
             };
-            for to in hearers {
-                let heard = radio.receive_broadcast(sent, from.node, to.node);
-                arrivals.extend(heard.map(|at| (to, at)));
+            let heard: Vec<(Port, Time)> = hearers
+                .into_iter()
+                .filter_map(|to| Some((to, radio.receive_broadcast(sent, from.node, to.node)?)))
+                .collect();
+            for (to, at) in heard {
+                let bytes = bytes.to_vec();
+                self.at(at, Datagram::Announce { from, to, bytes });
             }
-        } else {
-            for to in hearers {
-                arrivals.extend(m.datagram_ms(from, to).map(|ms| (to, now.plus_millis(ms))));
-            }
+            return;
         }
-        for (to, at) in arrivals {
+        let (one_by_one, together): (Vec<Port>, Vec<Port>) = hearers
+            .into_iter()
+            .partition(|to| m.rate(from, *to).is_some());
+        let is_heard_together = !together.is_empty() || one_by_one.is_empty();
+        let copies = one_by_one.into_iter().map(|to| vec![to]);
+        for to in copies.chain(is_heard_together.then_some(together)) {
             let bytes = bytes.to_vec();
-            self.at(at, Datagram::Announce { from, to, bytes });
+            self.send(Packet::Beacon { from, to, bytes });
         }
     }
 
@@ -1252,7 +1277,7 @@ impl Sim {
             return Ok(false);
         };
         self.leave_all(i);
-        let now = self.now;
+        let now = self.clock(i);
         let mut core = Core::new(
             CoreConfig {
                 key: NodeKey::new(seed, &self.trusted)?,
@@ -1296,7 +1321,7 @@ impl Sim {
             return;
         };
         let next = if node.alive {
-            node.core.poll_timeout()
+            node.next_timeout()
         } else {
             NEVER
         };
