@@ -1246,6 +1246,68 @@ fn a_seed_that_failed_while_its_old_node_had_a_path_is_dialed_again() -> TestRes
     Ok(())
 }
 
+/// The dial of `target` reaches node 1, which made it.
+fn reach_itself(d: &mut PeeringSide, now: u64, target: DialTarget) {
+    let own = public_key([1; 32]);
+    let kind = LinkKind::Dialed(target);
+    let up = d.core.link_up(at(now), &own, target.attachment(), kind);
+    assert_eq!(up, Err(Refused::Itself));
+}
+
+/// The address of the seed is that of one attachment, and the dial that reaches the node
+/// itself goes from another. When the address leaves during that dial, the seed is dialed again.
+#[test]
+fn a_dial_to_itself_from_another_attachment_is_not_the_last_one_either() -> TestResult {
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        for is_down in [false, true] {
+            let config = PeeringConfig { topology, ..CONFIG };
+            let mut d = peering_side_with(1, &[1, 2], config)?;
+            d.routed_up(Time::ZERO, ATTACHMENT2, addrs("other")?);
+            let seed = d.add_static(Time::ZERO);
+            assert_eq!(static_dials(&drain(&mut d)).len(), 2);
+            if is_down {
+                d.attachment_down(at(10), ATTACHMENT);
+            } else {
+                d.attachment_up(at(10), ATTACHMENT, addrs("another")?);
+            }
+            drain(&mut d);
+            reach_itself(&mut d, 11, seed_there(seed));
+            let after = fails_seeds(&mut d, 11, 600_000, ATTACHMENT2);
+            assert!(!after.is_empty(), "{topology:?}, down: {is_down}");
+        }
+    }
+    Ok(())
+}
+
+/// A change during a dial that then failed or linked says nothing of the next dial: once that
+/// one reaches the node itself, there is no other.
+#[test]
+fn a_change_during_one_dial_to_a_seed_does_not_count_for_the_next() -> TestResult {
+    for links in [false, true] {
+        let mut d = peering_side(1, &[1, 2])?;
+        let seed = d.add_static(Time::ZERO);
+        drain(&mut d);
+        d.attachment_up(at(10), ATTACHMENT, addrs("another")?);
+        if links {
+            let kind = LinkKind::Dialed(at_seed(seed));
+            assert!(d.link_up(at(11), link(1), id(2), ATTACHMENT, kind));
+            d.link_down(at(12), link(1));
+        } else {
+            d.dial_failed(at(11), at_seed(seed));
+        }
+        let mut dials = 0;
+        for ms in (12..600_000).step_by(100) {
+            d.handle_timeout(at(ms));
+            for target in static_dials(&drain(&mut d)) {
+                dials += 1;
+                reach_itself(&mut d, ms, target);
+            }
+        }
+        assert_eq!(dials, 1, "linked: {links}");
+    }
+    Ok(())
+}
+
 /// Where a seed answered before, it is dialed as often as ever, though it still answers from
 /// the other attachment: this is how the second link comes back after an outage.
 #[test]

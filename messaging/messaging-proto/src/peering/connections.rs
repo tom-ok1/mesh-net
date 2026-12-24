@@ -456,9 +456,8 @@ impl Connections {
         self.place_seeds(now, known);
         self.forget_dials(now, known);
         let under_way = self.in_flight.keys().copied();
-        self.outdated.extend(under_way.filter(|target| {
-            matches!(target, DialTarget::Static { .. }) && target.attachment() == attachment
-        }));
+        self.outdated
+            .extend(under_way.filter(|target| matches!(target, DialTarget::Static { .. })));
         let fresh = self.fresh(now);
         let mut was_itself = BTreeSet::new();
         for (on, seed) in &mut self.seeds {
