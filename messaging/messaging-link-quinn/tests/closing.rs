@@ -26,6 +26,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const AT_ONCE: Duration = Duration::from_millis(1);
 /// All that ended together are closed after this, however many they are.
 const A_WHILE: Duration = Duration::from_millis(150);
+const PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Seen {
@@ -91,6 +92,7 @@ impl Host for Watching {
         if seen.at_once {
             Closes::AtOnce
         } else {
+            ThisHost.end(socket);
             Closes::SoonAfter
         }
     }
@@ -263,6 +265,30 @@ async fn the_sockets_of_a_node_that_ended_are_all_closed_within_a_while() -> Tes
     drop(node.attachments);
     let _held = node.transport;
     timeout(2 * A_WHILE, sockets.close()).await?;
+    assert_eq!(host.count(), (3, 3));
+    Ok(())
+}
+
+/// On macOS a socket that was ended can always be read, and reads as nothing. The clock of
+/// tokio goes on only while no task has anything to do, so where one reads on and on it is
+/// the clock of the system that ends the test.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_goes_on_after_its_sockets_were_closed_is_at_rest() -> TestResult {
+    let host = Watching::default();
+    host.hold("wlan0", &["fe80::1"])?;
+    let node = node(&host, Discovery::LinkLocal { port: free_port()? })?;
+    during(A_WHILE, &node).await?;
+    let (never_rests, waited) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(PATIENCE);
+        never_rests.send(())
+    });
+    let going_on =
+        async { tokio::join!(node.listening.sockets().close(), during(PATIENCE, &node)) };
+    tokio::select! {
+        ((), heard) = going_on => assert_eq!(heard?, []),
+        _ = waited => return Err("the node never rests".into()),
+    }
     assert_eq!(host.count(), (3, 3));
     Ok(())
 }

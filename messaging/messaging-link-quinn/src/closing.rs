@@ -199,7 +199,7 @@ pub(crate) struct Outlived {
 }
 
 impl Outlived {
-    fn is_ended(&self) -> bool {
+    pub(crate) fn is_ended(&self) -> bool {
         self.is_ended.load(Ordering::Relaxed)
     }
 }
