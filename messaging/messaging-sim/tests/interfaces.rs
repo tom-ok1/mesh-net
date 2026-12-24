@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use messaging_proto::{DialFailure, Topology};
 use messaging_sim::{
-    Config, Event, LinkId, Load, MediumKind, Path, PeeringConfig, Port, RequestId, Sim,
+    Config, Event, ExtraCost, LinkId, Load, MediumKind, Path, PeeringConfig, Port, RequestId, Sim,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -515,6 +515,40 @@ fn p4_radio_only_reaches_routed_only_the_faster_path_carries_and_either_network_
                     );
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Two nodes share two fast networks and each is on one with node 2. One of the two says that
+/// its interface on a shared network is dear, which the other does not know of its own link.
+/// A link costs what the dearer end says, so while one shared network is dear both send
+/// straight over the other, and when both are, one made so at each end, both go by node 2.
+#[test]
+fn p4_a_link_that_one_end_calls_dear_is_dear_for_the_other_end_too() -> TestResult {
+    let dear = ExtraCost::new(90)?;
+    for seed in SEEDS {
+        let mut sim = sim(seed, 3, Topology::Adaptive)?;
+        let [one, other, left, right] = [(); 4].map(|()| sim.add_medium(MediumKind::Switched));
+        for medium in [one, other, left, right] {
+            sim.set_path(medium, Path::new(2, 0, 0)?);
+        }
+        for (node, on) in [(0, left), (1, right)] {
+            attach(&mut sim, [node], one);
+            attach(&mut sim, [node], other);
+            attach(&mut sim, [node, 2], on);
+        }
+        for (dear_on, at, there, back) in [
+            (one, 0, vec![other], vec![other]),
+            (other, 1, vec![left, right], vec![right, left]),
+        ] {
+            sim.set_extra_cost(Port::new(at, dear_on), dear);
+            settled(&mut sim, SETTLE_MS)?;
+            let said = format!("dear at {at}");
+            all_hear_each_other(&mut sim, &(0..3).collect(), &said)?;
+            let over = |way: &str| crossed(&sim, format!("{said} {way}").as_bytes());
+            assert_eq!(over("0 1"), there, "seed {seed}: {said}");
+            assert_eq!(over("1 0"), back, "seed {seed}: {said}");
         }
     }
     Ok(())
