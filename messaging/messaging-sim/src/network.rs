@@ -90,6 +90,18 @@ impl Path {
             ..self
         }
     }
+
+    fn then(self, next: Self) -> Self {
+        let kept = [self, next].map(|path| 1000 - path.lost_per_mille.min(1000));
+        let [a, b] = kept.map(u32::from);
+        let kept = u16::try_from(a * b / 1000).unwrap_or_default();
+        Self {
+            latency_ms: self.latency_ms.saturating_add(next.latency_ms),
+            jitter_ms: self.jitter_ms.saturating_add(next.jitter_ms),
+            lost_per_mille: 1000 - kept,
+            rate: self.rate.into_iter().chain(next.rate).min(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,13 +177,13 @@ impl Medium {
     }
 
     fn path(&self, from: Port, to: Port) -> Option<Path> {
-        let of_ports = [from, to].into_iter();
-        of_ports
-            .filter_map(|port| self.paths_of_ports.get(&port))
-            .max_by_key(|path| path.latency_ms)
-            .or_else(|| self.paths.get(&(from.node, to.node)))
-            .copied()
-            .or(self.path)
+        let between = self.paths.get(&(from.node, to.node)).copied();
+        let of_ports = [from, to].map(|port| self.paths_of_ports.get(&port).copied());
+        [between.or(self.path)]
+            .into_iter()
+            .chain(of_ports)
+            .flatten()
+            .reduce(Path::then)
     }
 
     pub(super) fn rate(&self, from: Port, to: Port) -> Option<NonZeroU64> {

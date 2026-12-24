@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 
 use messaging_proto::{CandidateSource, CandidateState, DialFailure};
-use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Sim, Time};
+use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Port, Sim, Time};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -216,6 +216,70 @@ fn a_loss_delays_what_a_link_carries_and_a_deaf_direction_ends_it() -> TestResul
     sim.set_path_from(0, 0, 1, Path::new(50, 0, 1_000)?);
     sim.run_for(DEAD_MS + 2 * HELLO_MS)?;
     assert!(sim.links_between(0, 1).is_empty());
+    Ok(())
+}
+
+/// What the path between two ports does to a crossing and what each port of its own does
+/// add up: the latencies, the jitters, and a loss of any of them. The lowest rate counts.
+#[test]
+fn a_crossing_suffers_the_path_and_what_either_port_adds_to_it() -> TestResult {
+    let took = |of: [Path; 3], bytes: usize| -> TestResult<Vec<Option<u64>>> {
+        let [between, near, far] = of;
+        let mut sim = on_one(3, 2, MediumKind::Switched, Some(between))?;
+        sim.set_path_of(Port::new(0, 0), near);
+        sim.set_path_of(Port::new(1, 0), far);
+        sim.run_for(60_000)?;
+        let mut took = Vec::new();
+        for _ in 0..100 {
+            let (sent, before) = (sim.now(), arrivals(&sim, 1).len());
+            let is_linked = sim.notify(0, 1, None, &vec![0; bytes]).is_ok();
+            sim.run_for(3_000)?;
+            let at = arrivals(&sim, 1).get(before).copied().filter(|_| is_linked);
+            took.push(at.map(|at| at.millis_since(sent)));
+        }
+        Ok(took)
+    };
+    let slow = |ms| Path::new(ms, 0, 0);
+    for of in [
+        [slow(3)?, slow(5)?, slow(9)?],
+        [slow(9)?, slow(3)?, slow(5)?],
+    ] {
+        assert_eq!(took(of, 1)?, [Some(17); 100]);
+    }
+    let lossy = Path::new(5, 0, 150)?;
+    for (other_ms, of) in [
+        (1, [slow(0)?, lossy, slow(1)?]),
+        (6, [slow(0)?, lossy, slow(6)?]),
+        (6, [slow(0)?, slow(6)?, lossy]),
+        (6, [lossy, slow(6)?, slow(0)?]),
+    ] {
+        let took = took(of, 1)?;
+        let lost = took.iter().filter(|ms| **ms != Some(5 + other_ms)).count();
+        assert!((5..=30).contains(&lost), "{lost} of 100 late: {took:?}");
+    }
+    let took_both = took([slow(0)?, Path::new(5, 0, 200)?, Path::new(6, 0, 200)?], 1)?;
+    let lost = took_both.iter().filter(|ms| **ms != Some(11)).count();
+    assert!(
+        (36..=60).contains(&lost),
+        "{lost} of 100 late, 36 lost at first"
+    );
+    let late = took([slow(0)?, Path::new(1, 4, 0)?, Path::new(1, 9, 0)?], 1)?;
+    let late = late.into_iter().flatten().collect::<Vec<u64>>();
+    assert_eq!((late.len(), late.iter().min()), (100, Some(&2)));
+    assert!(
+        (12..=15).contains(late.iter().max().ok_or("none")?),
+        "{late:?}"
+    );
+    let at =
+        |rate| -> TestResult<Path> { Ok(slow(1)?.at_rate(NonZeroU64::new(rate).ok_or("rate")?)) };
+    for of in [
+        [at(100_000)?, at(1_000)?, at(10_000)?],
+        [at(1_000)?, at(100_000)?, slow(1)?],
+        [slow(1)?, at(10_000)?, at(1_000)?],
+    ] {
+        let took = took(of, 1_000)?;
+        assert!(took.iter().all(|ms| *ms >= Some(1_000)), "{took:?}");
+    }
     Ok(())
 }
 

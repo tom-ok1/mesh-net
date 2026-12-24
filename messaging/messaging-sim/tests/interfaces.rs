@@ -71,11 +71,21 @@ fn pairs(nodes: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
 
 /// Each of `nodes` notifies each other one, and is heard once.
 fn all_hear_each_other(sim: &mut Sim, nodes: &BTreeSet<usize>, said: &str) -> TestResult {
+    all_hear_each_other_within(3_000, sim, nodes, said)
+}
+
+/// The same, in `ms`.
+fn all_hear_each_other_within(
+    ms: u64,
+    sim: &mut Sim,
+    nodes: &BTreeSet<usize>,
+    said: &str,
+) -> TestResult {
     let payload = |from: usize, to: usize| format!("{said} {from} {to}").into_bytes();
     for (from, to) in pairs(nodes) {
         sim.notify(from, to, None, &payload(from, to))?;
     }
-    sim.run_for(3_000)?;
+    sim.run_for(ms)?;
     for (from, to) in pairs(nodes) {
         let times = heard(sim, to, &payload(from, to));
         assert_eq!(times, 1, "{said}: {from} to {to}");
@@ -138,7 +148,8 @@ fn bridged_lan(seed: u64, topology: Topology) -> TestResult<(Sim, usize)> {
 /// P1. A node with both ports has a link to a neighbour from each, the neighbour likewise,
 /// and no two links are between the same two ports. The one with the wire alone and the one
 /// with Wi-Fi alone link too. The two number the LAN differently, and none takes the other
-/// port of its own for a peer.
+/// port of its own for a peer. When a wire is pulled everyone is heard before any port can
+/// have missed its link to that wire, 3 s later at the soonest, so no dial was needed for it.
 #[test]
 fn p1_wired_and_wifi_ports_of_one_lan_each_link_and_wired_only_meets_wifi_only() -> TestResult {
     for seed in SEEDS {
@@ -166,7 +177,9 @@ fn p1_wired_and_wifi_ports_of_one_lan_each_link_and_wired_only_meets_wifi_only()
         let made = sim.links_created();
         sim.detach_port(Port::new(0, lan));
         sim.run_for(100)?;
-        all_hear_each_other(&mut sim, &(0..4).collect(), "with one wire out")?;
+        let before_a_link_is_missed = DEAD_MS - HELLO_MS - 200;
+        let everyone = (0..4).collect();
+        all_hear_each_other_within(before_a_link_is_missed, &mut sim, &everyone, "one wire out")?;
         assert_eq!(sim.links_created(), made, "seed {seed}: a dial was needed");
     }
     Ok(())
