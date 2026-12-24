@@ -1201,6 +1201,51 @@ fn a_seed_that_was_the_node_itself_is_dialed_soon_from_its_other_attachments() -
     Ok(())
 }
 
+/// A dial of the node to itself that ends once the address of the seed has gone to another
+/// node says nothing of who has it now, so the seed is dialed again.
+#[test]
+fn a_dial_to_itself_that_ends_after_the_address_left_is_not_the_last_one() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, addrs("other")?);
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    let own = public_key([1; 32]);
+    d.attachment_up(at(10), ATTACHMENT, addrs("another")?);
+    drain(&mut d);
+    let up = d
+        .core
+        .link_up(at(11), &own, ATTACHMENT, LinkKind::Dialed(at_seed(seed)));
+    assert_eq!(up, Err(Refused::Itself));
+    let after = fails_seeds(&mut d, 11, 7_200_000, ATTACHMENT);
+    assert!(!after.is_empty(), "never dialed again in two hours");
+    Ok(())
+}
+
+/// A seed that stops answering is dialed again although the node it reached is still there
+/// by another way: another node may take the address.
+#[test]
+fn a_seed_that_failed_while_its_old_node_had_a_path_is_dialed_again() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    let peer = id(2);
+    let to_seed = LinkKind::Dialed(at_seed(seed));
+    assert!(d.link_up(Time::ZERO, link(1), peer, ATTACHMENT, to_seed));
+    d.link_adjacent(Time::ZERO, link(1));
+    drain(&mut d);
+    d.link_down(at(20_000), link(1));
+    d.handle_timeout(at(20_001));
+    assert_eq!(static_dials(&drain(&mut d)), [at_seed(seed)]);
+    // While that dial is under way the peer, now at another address, dials this node.
+    assert!(d.link_up(at(21_000), link(2), peer, ATTACHMENT, LinkKind::Accepted));
+    d.link_adjacent(at(21_000), link(2));
+    drain(&mut d);
+    d.dial_failed(at(38_000), at_seed(seed));
+    let after = fails_seeds(&mut d, 38_000, 7_200_000, ATTACHMENT);
+    assert!(!after.is_empty(), "never dialed again in two hours");
+    Ok(())
+}
+
 /// Where a seed answered before, it is dialed as often as ever, though it still answers from
 /// the other attachment: this is how the second link comes back after an outage.
 #[test]

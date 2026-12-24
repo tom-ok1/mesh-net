@@ -54,6 +54,7 @@ pub(super) struct Connections {
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, VecDeque<Address>>,
+    outdated: BTreeSet<DialTarget>,
     last_dialed: BTreeMap<DialTarget, Time>,
     tried: BTreeSet<(AttachmentId, FindingId)>,
     rng: SplitMix64,
@@ -74,6 +75,7 @@ impl Connections {
             statics: 0,
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            outdated: BTreeSet::new(),
             last_dialed: BTreeMap::new(),
             tried: BTreeSet::new(),
             rng,
@@ -133,7 +135,8 @@ impl Connections {
         let target = seed_target(on);
         self.in_flight.remove(&target);
         self.reset(target, now);
-        if let Some(seed) = self.seeds.get_mut(&on) {
+        let is_outdated = self.outdated.remove(&target);
+        if let Some(seed) = self.seeds.get_mut(&on).filter(|_| !is_outdated) {
             seed.reached = Some(self.me);
         }
     }
@@ -395,10 +398,11 @@ impl Connections {
         }
         if let DialTarget::Static { id, attachment } = target
             && let Some(seed) = self.seeds.get_mut(&(id, attachment))
-            && seed.reached.take().is_some()
-            && !self.answers(id)
         {
-            self.retry_seed(now, id);
+            seed.has_path = false;
+            if seed.reached.take().is_some() && !self.answers(id) {
+                self.retry_seed(now, id);
+            }
         }
         self.back_off(now, target, Some(why), known);
         if let DialTarget::Peer(peer) = target
@@ -451,6 +455,10 @@ impl Connections {
     ) {
         self.place_seeds(now, known);
         self.forget_dials(now, known);
+        let under_way = self.in_flight.keys().copied();
+        self.outdated.extend(under_way.filter(|target| {
+            matches!(target, DialTarget::Static { .. }) && target.attachment() == attachment
+        }));
         let fresh = self.fresh(now);
         let mut was_itself = BTreeSet::new();
         for (on, seed) in &mut self.seeds {
@@ -605,6 +613,7 @@ impl Connections {
             let peer = match target {
                 DialTarget::Static { id, attachment } => {
                     outputs.push_back(PeeringOutput::Dial(Dial::Static { id, attachment }));
+                    self.outdated.remove(&target);
                     self.in_flight.insert(target, VecDeque::new());
                     continue;
                 }
