@@ -151,6 +151,9 @@ impl Beacon for LinkLocalBeacon {
         let fd = self.receiver.as_raw_fd();
         let mut buffer = vec![0u8; RECV_BUFFER];
         loop {
+            if self.outlived.iter().any(Outlived::is_ended) {
+                return Err(LinkError::new(LinkErrorKind::Closed));
+            }
             let received = self
                 .receiver
                 .async_io(Interest::READABLE, || receive_one(fd, &mut buffer))

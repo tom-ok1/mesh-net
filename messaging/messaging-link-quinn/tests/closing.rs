@@ -5,10 +5,12 @@
 //! node ends and closes a socket; the clock is that of tokio, stopped.
 
 use std::collections::BTreeSet;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use messaging_link::{AttachmentId, Beacon, BeaconEvent, Transport};
@@ -26,6 +28,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const AT_ONCE: Duration = Duration::from_millis(1);
 /// All that ended together are closed after this, however many they are.
 const A_WHILE: Duration = Duration::from_millis(150);
+const PATIENCE: Duration = Duration::from_secs(5);
+/// A node with nothing to do takes far fewer turns than this in that time.
+const MOST_TURNS: usize = 10_000;
 
 #[derive(Default)]
 struct Seen {
@@ -91,6 +96,7 @@ impl Host for Watching {
         if seen.at_once {
             Closes::AtOnce
         } else {
+            ThisHost.end(socket);
             Closes::SoonAfter
         }
     }
@@ -263,6 +269,45 @@ async fn the_sockets_of_a_node_that_ended_are_all_closed_within_a_while() -> Tes
     drop(node.attachments);
     let _held = node.transport;
     timeout(2 * A_WHILE, sockets.close()).await?;
+    assert_eq!(host.count(), (3, 3));
+    Ok(())
+}
+
+/// On macOS a socket that was ended can always be read, and reads as nothing, which neither
+/// the beacon nor QUIC may take for a datagram. The dial nobody answers goes on sending. The
+/// clock of tokio goes on only while no task has anything to do, so where one reads on and
+/// on the time never passes, and it is the count of its turns that ends the test.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_goes_on_after_its_sockets_were_closed_is_at_rest() -> TestResult {
+    let host = Watching::default();
+    host.hold("wlan0", &["fe80::1", "127.0.0.1"])?;
+    let node = node(&host, Discovery::LinkLocal { port: free_port()? })?;
+    let nobody = UdpSocket::bind("127.0.0.1:0")?;
+    let to_nobody = node
+        .transport
+        .over(loopback()?, &nobody.local_addr()?.into());
+    let mut dial = std::pin::pin!(node.transport.connect(&to_nobody));
+    let _up = tokio::select! {
+        heard = during(A_WHILE, &node) => heard?,
+        dialed = &mut dial => return Err(format!("{dialed:?}").into()),
+    };
+    let mut going_on = std::pin::pin!(async {
+        tokio::select! {
+            ((), heard) = async {
+                tokio::join!(node.listening.sockets().close(), during(PATIENCE, &node))
+            } => heard,
+            dialed = dial => Err(format!("{dialed:?}").into()),
+        }
+    });
+    let mut turns = 0;
+    let heard = poll_fn(|cx| {
+        turns += 1;
+        if turns > MOST_TURNS {
+            return Poll::Ready(Err("the node never rests".into()));
+        }
+        going_on.as_mut().poll(cx)
+    });
+    assert_eq!(heard.await?, []);
     assert_eq!(host.count(), (3, 3));
     Ok(())
 }

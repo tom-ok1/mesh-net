@@ -230,9 +230,10 @@ and says when `run` would refuse it here as things are now.
 Each interface gets a QUIC socket of its own, bound to it, so that what is sent over a link
 leaves by its interface whatever the routing table prefers. That holds for a `listen` of one
 address too. On Linux it needs 5.7 or later, or CAP_NET_RAW; `run` says so when it is
-refused. `listen = "[::]:<port>"` takes IPv4 as well. On an IPv4 address the node finds no
-one, since multicast needs IPv6: `run` and `check-config` warn of it, and refuse it when the
-file says `enabled = true` under `[discovery]`.
+refused. `listen = "[::]:<port>"` takes IPv4 as well. On an IPv4 address, or on one IPv6
+address that is not link-local, the node finds no one, since multicast needs the IPv6
+link-local address of an interface: `run` and `check-config` warn of it, and refuse it when
+the file says `enabled = true` under `[discovery]`.
 
 A Rust application gives the same rules as `QuicConfig::interfaces`, and passes `start` the
 seeds and how the node discovers: `Discovery::custom` takes a function that makes a

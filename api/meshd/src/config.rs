@@ -781,6 +781,8 @@ mod tests {
             ("0.0.0.0:7400", None, "", true),
             ("0.0.0.0:7400", None, "enabled = false", false),
             ("0.0.0.0:7400", Some(false), "enabled = true", false),
+            ("[2001:db8::1]:7400", None, "", true),
+            ("[fe80::1%5]:7400", None, "enabled = true", false),
         ] {
             let run = asking(listen, discover, discovery).unwrap();
             let said = run.unheard().is_some();
