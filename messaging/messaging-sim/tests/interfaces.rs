@@ -784,6 +784,86 @@ fn p7_stated_addresses_are_dialed_unconfigured_and_one_out_of_reach_a_bounded_nu
     Ok(())
 }
 
+/// Runs until each of `pairs` is linked on `medium`, for less than `ms`, and says how long.
+fn linked_within(
+    ms: u64,
+    sim: &mut Sim,
+    medium: usize,
+    pairs: &[(usize, usize)],
+) -> TestResult<u64> {
+    let began = sim.now();
+    let is_linked = |sim: &Sim, (a, b): &(usize, usize)| {
+        let ends = ends(sim, *a, *b);
+        ends.iter().any(|[a, _]| a.medium == medium)
+    };
+    while !pairs.iter().all(|pair| is_linked(sim, pair)) {
+        sim.run_for(100)?;
+        let waited = sim.now().millis_since(began);
+        assert!(waited < ms, "{pairs:?} not linked after {waited} ms");
+    }
+    Ok(sim.now().millis_since(began))
+}
+
+/// P7. After two hours in which the routed network carried nothing, a node waits ten minutes
+/// and up to a half more between dials of an address there. The first link that comes tells
+/// both its ends that the network carries, and they dial the others at once.
+#[test]
+fn p7_the_first_link_on_a_network_that_carries_again_brings_the_others_at_once() -> TestResult {
+    for seed in SEEDS {
+        let mut sim = sim(seed, 4, Topology::Adaptive)?;
+        let lan = medium(&mut sim, MediumKind::Switched, 2)?;
+        let wan = medium(&mut sim, MediumKind::Routed, 40)?;
+        sim.silence_medium(wan, true);
+        attach(&mut sim, 0..4, lan);
+        attach(&mut sim, 0..4, wan);
+        sim.run_for(2 * 60 * 60 * 1_000)?;
+        sim.silence_medium(wan, false);
+        let came = sim.now();
+        while sim.up_links().iter().all(|(link, ..)| {
+            let ends = sim.ends_of(*link);
+            ends.is_none_or(|[a, _]| a.medium != wan)
+        }) {
+            sim.run_for(100)?;
+            let waited = sim.now().millis_since(came);
+            assert!(waited < 900_000, "seed {seed}: no dial in {waited} ms");
+        }
+        let first = sim.now().millis_since(came);
+        let every = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        let rest = linked_within(5_000, &mut sim, wan, &every)?;
+        report!("P7 seed {seed}: first link after {first} ms, the others {rest} ms later");
+    }
+    Ok(())
+}
+
+/// P7. Two nodes linked on a LAN have dialed each other on a routed network, where nothing
+/// passed between the two, for two hours. When the LAN goes they have no other link and dial
+/// there at once, though each has links there and nothing said that it carries again.
+#[test]
+fn p7_nodes_that_lose_their_last_link_dial_each_other_elsewhere_at_once() -> TestResult {
+    for seed in SEEDS {
+        let mut sim = sim(seed, 3, Topology::Adaptive)?;
+        let lan = medium(&mut sim, MediumKind::Switched, 2)?;
+        let wan = medium(&mut sim, MediumKind::Routed, 40)?;
+        let lose = |sim: &mut Sim, per_mille: u16| -> TestResult {
+            for (from, to) in [(0, 1), (1, 0)] {
+                sim.set_path_from(wan, from, to, Path::new(40, 0, per_mille)?);
+            }
+            Ok(())
+        };
+        lose(&mut sim, 1_000)?;
+        attach(&mut sim, 0..3, lan);
+        attach(&mut sim, 0..3, wan);
+        sim.run_for(2 * 60 * 60 * 1_000)?;
+        let on: Vec<usize> = ends(&sim, 0, 1).iter().map(|[a, _]| a.medium).collect();
+        assert_eq!(on, [lan], "seed {seed}");
+        lose(&mut sim, 0)?;
+        sim.detach(1, lan);
+        let waited = linked_within(5_000, &mut sim, wan, &[(0, 1)])?;
+        report!("P7 seed {seed}: linked elsewhere {waited} ms after the LAN went");
+    }
+    Ok(())
+}
+
 /// P9. Every node has an interface of its own with the address 172.17.0.1, as Docker makes
 /// one, and nobody else on it. No node dials itself, none links to another over it, and no
 /// dial of that address ever reaches a wrong peer. The nodes link on their LAN and on their
