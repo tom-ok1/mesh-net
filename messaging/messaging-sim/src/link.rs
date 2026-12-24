@@ -634,10 +634,10 @@ impl Sim {
     }
 
     pub(super) fn uplink_to(&self, from: Port, to: Port) -> Option<(Uplink, NonZeroU64)> {
-        match self.media.get(from.medium)?.rate(from, to) {
-            Some(rate) => Some((Uplink::Path { from, to }, rate)),
-            None => self.uplink_on(from),
-        }
+        let path = self.media.get(from.medium)?.rate(from, to);
+        let path = path.map(|rate| (Uplink::Path { from, to }, rate));
+        let both = path.into_iter().chain(self.uplink_on(from));
+        both.min_by_key(|(_, rate)| *rate)
     }
 
     pub(super) fn uplink_on(&self, from: Port) -> Option<(Uplink, NonZeroU64)> {

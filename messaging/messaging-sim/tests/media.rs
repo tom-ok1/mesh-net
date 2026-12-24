@@ -619,3 +619,43 @@ fn beacons_and_handshakes_wait_for_the_uplink() -> TestResult {
     assert_eq!(stopped.now().millis_since(began), 370 + 5);
     Ok(())
 }
+
+/// How long 20 kB take from node 0 to node 1 over an uplink and a port of these rates.
+fn crossed_in_ms(uplink: Option<u64>, port: Option<u64>) -> TestResult<u64> {
+    let mut sim = Sim::with_peering(1, 2, Config::default(), PeeringConfig::default())?;
+    let lan = sim.add_medium(MediumKind::Switched);
+    sim.set_path(lan, Path::new(5, 0, 0)?);
+    sim.attach(0, lan);
+    sim.attach(1, lan);
+    sim.run_for(10_000)?;
+    let rate = |bytes_per_s| NonZeroU64::new(bytes_per_s).ok_or("a rate of 0");
+    if let Some(uplink) = uplink {
+        sim.set_uplink(lan, 0, rate(uplink)?);
+    }
+    if let Some(port) = port {
+        let path = Path::new(0, 0, 0)?.at_rate(rate(port)?);
+        sim.set_path_of(Port::new(0, lan), path);
+    }
+    let began = sim.now();
+    sim.notify(0, 1, None, &vec![7; 20_000])?;
+    sim.run_for(30_000)?;
+    let is_it = |event: &Event| matches!(event, Event::Notification { payload, .. } if payload.len() == 20_000);
+    let heard = sim.events(1).iter().find(|(_, event)| is_it(event));
+    let (at, _) = heard.ok_or("lost")?;
+    Ok(at.millis_since(began))
+}
+
+/// Of an uplink and a port the slower one sets how long a message takes.
+#[test]
+fn the_slower_of_an_uplink_and_a_port_counts() -> TestResult {
+    let (slow, fast) = (Some(10_000), Some(1_000_000));
+    for (uplink, port) in [(slow, None), (None, slow), (slow, fast), (fast, slow)] {
+        let took = crossed_in_ms(uplink, port)?;
+        assert!(
+            (2_000..2_500).contains(&took),
+            "{uplink:?} {port:?}: {took} ms"
+        );
+    }
+    assert!(crossed_in_ms(fast, fast)? < 200);
+    Ok(())
+}
