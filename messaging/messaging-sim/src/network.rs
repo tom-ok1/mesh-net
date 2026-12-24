@@ -619,11 +619,11 @@ impl Sim {
             Some(wire) => self.links.get(&wire).and_then(|l| l.other(node)),
             None => self.callee(from, &dial).map(|port| port.node),
         };
-        let expected = match dial {
+        let named = match dial {
             Dial::Peer { peer, .. } => self.index_of.get(&peer).copied(),
-            Dial::Static { .. } => to,
+            Dial::Static { .. } => None,
         };
-        if let Some(to) = expected {
+        if let Some(to) = to.or(named) {
             *self.dial_attempts.entry((node, to)).or_default() += 1;
         }
         let id = self.next_event;
