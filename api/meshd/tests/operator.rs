@@ -980,7 +980,9 @@ const NO_OTHER: &str = "[[interface]]\nname = \"*\"\nuse = false\n";
 /// a record for each from `issue`, the ledger named in both files, timing from the
 /// files, and one list of interfaces and of seeds, the same in both. The seeds are both
 /// nodes, so each dials itself too. `meshd status` on B prints A as adjacent and
-/// reachable once the two are linked, and `meshd links` the interface of the link.
+/// reachable once the two are linked, and `meshd links` the interface of the link. B has
+/// discovered A though both discover nothing by beacons: with A in its link state it has the
+/// address A states on loopback, an interface both files name.
 #[tokio::test]
 async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() -> TestResult {
     let dir = Scratch::new("pair")?;
@@ -1021,7 +1023,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     .map_err(|_| "B never printed A as adjacent and reachable")??;
     assert!(printed.starts_with("node 2\n"), "{printed}");
     assert!(
-        printed.contains("nodes: 1 adjacent, 1 reachable, 2 known, "),
+        printed.contains("nodes: 1 adjacent, 1 reachable, 2 known, 1 discovered\n"),
         "{printed}"
     );
 
