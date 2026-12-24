@@ -35,6 +35,8 @@ A review covers the head it ran at. Commits added afterwards have not been revie
 3. Untrusted input: malformed frames, truncated buffers, huge lengths, duplicated or replayed messages.
 4. Ordering: messages or events arriving reordered, duplicated, dropped, or across a partition.
 5. Identity: a peer that is not who it claims to be, or a one-sided trust assertion.
+   docs/SECURITY.md says what is kept and from whom. Breaking a line of "What is kept" is a
+   finding; what it lists as not kept is not one, unless the change claims otherwise.
 6. Resource use: unbounded queues, maps or retries driven by remote peers.
 7. Boundaries: does the change smuggle I/O, time or randomness into a pure crate,
    or a concrete link above messaging-link? (arch-check should catch it; check anyway.)
