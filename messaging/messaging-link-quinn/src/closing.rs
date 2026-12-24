@@ -258,9 +258,6 @@ impl AsyncUdpSocket for QuicSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        if self.outlived.is_ended() {
-            return Ok(());
-        }
         self.socket.try_send(transmit)
     }
 

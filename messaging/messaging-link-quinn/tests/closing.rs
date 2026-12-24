@@ -269,15 +269,24 @@ async fn the_sockets_of_a_node_that_ended_are_all_closed_within_a_while() -> Tes
     Ok(())
 }
 
-/// On macOS a socket that was ended can always be read, and reads as nothing. The clock of
-/// tokio goes on only while no task has anything to do, so where one reads on and on it is
-/// the clock of the system that ends the test.
+/// On macOS a socket that was ended can always be read, and reads as nothing, which neither
+/// the beacon nor QUIC may take for a datagram. The dial nobody answers goes on sending. The
+/// clock of tokio goes on only while no task has anything to do, so where one reads on and
+/// on it is the clock of the system that ends the test.
 #[tokio::test(start_paused = true)]
 async fn a_node_that_goes_on_after_its_sockets_were_closed_is_at_rest() -> TestResult {
     let host = Watching::default();
-    host.hold("wlan0", &["fe80::1"])?;
+    host.hold("wlan0", &["fe80::1", "127.0.0.1"])?;
     let node = node(&host, Discovery::LinkLocal { port: free_port()? })?;
-    during(A_WHILE, &node).await?;
+    let nobody = UdpSocket::bind("127.0.0.1:0")?;
+    let to_nobody = node
+        .transport
+        .over(loopback()?, &nobody.local_addr()?.into());
+    let mut dial = std::pin::pin!(node.transport.connect(&to_nobody));
+    let _up = tokio::select! {
+        heard = during(A_WHILE, &node) => heard?,
+        dialed = &mut dial => return Err(format!("{dialed:?}").into()),
+    };
     let (never_rests, waited) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         std::thread::sleep(PATIENCE);
@@ -287,6 +296,7 @@ async fn a_node_that_goes_on_after_its_sockets_were_closed_is_at_rest() -> TestR
         async { tokio::join!(node.listening.sockets().close(), during(PATIENCE, &node)) };
     tokio::select! {
         ((), heard) = going_on => assert_eq!(heard?, []),
+        dialed = dial => return Err(format!("{dialed:?}").into()),
         _ = waited => return Err("the node never rests".into()),
     }
     assert_eq!(host.count(), (3, 3));
