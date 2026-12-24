@@ -32,6 +32,8 @@ const NEVER: Time = Time::from_millis(u64::MAX);
 const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
 const NUMBER_STREAM: u64 = 0x6e75_6d62_6572_7321;
 const PEERING_STREAM: u64 = 0x7065_6572_696e_6773;
+const CLOCK_STREAM: u64 = 0x636c_6f63_6b73_2121;
+const CLOCKS_DIFFER_BY_LESS_THAN_MS: u64 = 60 * 60 * 1_000;
 const ISSUER_SEED: [u8; 32] = [0xee; 32];
 const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
@@ -154,6 +156,7 @@ impl Arrival {
 
 #[derive(Debug)]
 struct SimNode {
+    clock_ahead_ms: u64,
     open_wires: BTreeSet<WireId>,
     statics: BTreeMap<StaticId, Static>,
     dials: BTreeMap<DialTarget, u64>,
@@ -171,6 +174,13 @@ struct SimNode {
     published: Vec<(NodeId, Topic, Vec<u8>)>,
     events: Vec<(Time, Event)>,
     diagnostics: Vec<(Time, Diagnostic)>,
+}
+
+impl SimNode {
+    fn next_timeout(&self) -> Time {
+        let on_its_clock = self.core.poll_timeout().as_millis();
+        Time::from_millis(on_its_clock.saturating_sub(self.clock_ahead_ms))
+    }
 }
 
 #[derive(Debug)]
@@ -229,31 +239,35 @@ impl Sim {
         let runs: Vec<Run> = (0..n).map(|_| Run::from_raw(run_rng.next_u64())).collect();
         let mut peering_rng = SplitMix64::new(seed ^ PEERING_STREAM);
         let peering_config = PeeringConfig::default();
+        let mut clock_rng = SplitMix64::new(seed ^ CLOCK_STREAM);
         let nodes = seeds
             .into_iter()
             .zip(ids)
             .zip(runs)
             .map(|((seed, id), run)| {
+                let clock_ahead_ms = clock_rng.below(CLOCKS_DIFFER_BY_LESS_THAN_MS);
+                let clock = Time::from_millis(clock_ahead_ms);
                 let core = Core::new(
                     CoreConfig {
                         key: NodeKey::new(seed, &trusted)?,
                         members: trusted.clone(),
                         protocol: config,
                         peering: peering_config,
-                        started_ms: wall_clock_ms(Time::ZERO),
+                        started_ms: wall_clock_ms(clock),
                         run,
                         rng_seed: peering_rng.next_u64(),
                     },
-                    Time::ZERO,
+                    clock,
                 )?;
-                Ok(SimNode {
+                let mut node = SimNode {
+                    clock_ahead_ms,
                     open_wires: BTreeSet::new(),
                     statics: BTreeMap::new(),
                     dials: BTreeMap::new(),
                     dials_from_a_lost_attachment: 0,
                     seed,
                     id,
-                    timer: core.poll_timeout(),
+                    timer: NEVER,
                     core,
                     run,
                     alive: true,
@@ -264,7 +278,9 @@ impl Sim {
                     published: Vec::new(),
                     events: Vec::new(),
                     diagnostics: Vec::new(),
-                })
+                };
+                node.timer = node.next_timeout();
+                Ok(node)
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let timers = nodes.iter().map(|node| node.timer).zip(0..).collect();
@@ -316,12 +332,11 @@ impl Sim {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut sim = Self::new(seed, n, config)?;
         sim.peering_config = peering;
-        let started_ms = wall_clock_ms(sim.now);
         for i in 0..n {
             let Some(run) = sim.run(i) else {
                 continue;
             };
-            sim.start_core(i, started_ms, run)?;
+            sim.start_core(i, wall_clock_ms(sim.clock(i)), run)?;
             sim.drain(i);
         }
         Ok(sim)
@@ -480,7 +495,7 @@ impl Sim {
     }
 
     pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
-        self.revive_with_clock(i, wall_clock_ms(self.now))
+        self.revive_with_clock(i, wall_clock_ms(self.clock(i)))
     }
 
     pub fn revive_with_run(
@@ -488,7 +503,7 @@ impl Sim {
         i: usize,
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.revive_as(i, wall_clock_ms(self.now), run)
+        self.revive_as(i, wall_clock_ms(self.clock(i)), run)
     }
 
     pub fn revive_with_clock(
@@ -521,6 +536,12 @@ impl Sim {
     #[must_use]
     pub fn now(&self) -> Time {
         self.now
+    }
+
+    #[must_use]
+    pub fn clock(&self, i: usize) -> Time {
+        let ahead_ms = self.nodes.get(i).map_or(0, |node| node.clock_ahead_ms);
+        self.now.plus_millis(ahead_ms)
     }
 
     #[must_use]
@@ -627,7 +648,7 @@ impl Sim {
     }
 
     fn receive(&mut self, to: usize, link: WireId, bytes: &[u8]) {
-        let now = self.now;
+        let now = self.clock(to);
         let Some(local) = self.links.get(&link).and_then(|l| l.local_at(to)) else {
             return;
         };
@@ -661,7 +682,7 @@ impl Sim {
     }
 
     pub fn restart(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
-        self.restart_with_clock(i, wall_clock_ms(self.now))
+        self.restart_with_clock(i, wall_clock_ms(self.clock(i)))
     }
 
     pub fn restart_with_run(
@@ -669,7 +690,7 @@ impl Sim {
         i: usize,
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.restart_as(i, wall_clock_ms(self.now), run)
+        self.restart_as(i, wall_clock_ms(self.clock(i)), run)
     }
 
     #[must_use]
@@ -705,7 +726,7 @@ impl Sim {
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.check_tally(i)?;
-        let now = self.now;
+        let now = self.clock(i);
         let Some(core) = self.core_mut(i) else {
             return Ok(());
         };
@@ -725,7 +746,7 @@ impl Sim {
     ) -> Result<RequestId, Box<dyn std::error::Error>> {
         let dst = self.index_id(to)?;
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(from);
         let id = self
             .node_mut(from)?
             .request(now, dst, channel, payload, deadline_ms)?;
@@ -734,7 +755,7 @@ impl Sim {
     }
 
     pub fn abandon(&mut self, i: usize, request: RequestId) {
-        let now = self.now;
+        let now = self.clock(i);
         if let Some(core) = self.core_mut(i) {
             core.abandon(now, request);
         }
@@ -750,7 +771,7 @@ impl Sim {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dst = self.index_id(to)?;
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(from);
         self.node_mut(from)?.notify(now, dst, channel, payload)?;
         self.drain(from);
         Ok(())
@@ -767,7 +788,7 @@ impl Sim {
         handle: &messaging_proto::ReplyHandle,
         scope: messaging_proto::ResponseScope,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let now = self.now;
+        let now = self.clock(at);
         Ok(self.node_mut(at)?.assign_reply(now, handle, scope)?)
     }
 
@@ -778,7 +799,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(at);
         let result = self.node_mut(at)?.close_reply_scope(now, scope, &payload);
         self.drain(at);
         Ok(result?)
@@ -791,7 +812,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(at);
         let result = self.node_mut(at)?.respond(now, handle, payload);
         self.drain(at);
         Ok(result?)
@@ -878,7 +899,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let now = self.now;
+        let now = self.clock(from);
         let seq = self.node_mut(from)?.publish(now, topic, payload);
         self.publishes += 1;
         self.drain(from);
@@ -890,14 +911,14 @@ impl Sim {
         i: usize,
         pattern: Pattern,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let now = self.now;
+        let now = self.clock(i);
         self.node_mut(i)?.subscribe(now, pattern)?;
         self.drain(i);
         Ok(())
     }
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
-        let now = self.now;
+        let now = self.clock(i);
         if let Some(node) = self.nodes.get_mut(i) {
             let dropped = node.core.unsubscribe(now, pattern);
             node.waiting = node.waiting.saturating_sub(dropped);
@@ -906,8 +927,9 @@ impl Sim {
     }
 
     pub fn poll_event(&mut self, i: usize) -> Option<IncomingEvent> {
+        let now = self.clock(i);
         let node = self.nodes.get_mut(i)?;
-        let event = node.core.poll_event(self.now);
+        let event = node.core.poll_event(now);
         node.waiting = node.core.events().len();
         event
     }
@@ -1039,6 +1061,7 @@ impl Sim {
             .map(|(_, i)| *i)
             .collect();
         for i in due {
+            let now = self.clock(i);
             if let Some(core) = self.core_mut(i) {
                 core.handle_timeout(now);
             }
@@ -1128,7 +1151,7 @@ impl Sim {
     }
 
     fn dial_failed(&mut self, from: usize, target: DialTarget, why: DialFailure) {
-        let now = self.now;
+        let now = self.clock(from);
         if let Some(core) = self.core_mut(from) {
             core.dial_failed(now, target, why);
         }
@@ -1136,7 +1159,7 @@ impl Sim {
     }
 
     fn dial_closed(&mut self, from: usize, target: DialTarget, by: usize) {
-        let now = self.now;
+        let now = self.clock(from);
         if let Some(key) = self.key_of(by)
             && let Some(core) = self.core_mut(from)
         {
@@ -1192,7 +1215,7 @@ impl Sim {
             self.break_rule(violation);
             return;
         }
-        let now = self.now;
+        let now = self.clock(to.node);
         if let Some(core) = self.core_mut(to.node) {
             core.receive_announcement(now, to.attachment(), bytes);
         }
@@ -1254,7 +1277,7 @@ impl Sim {
             return Ok(false);
         };
         self.leave_all(i);
-        let now = self.now;
+        let now = self.clock(i);
         let mut core = Core::new(
             CoreConfig {
                 key: NodeKey::new(seed, &self.trusted)?,
@@ -1298,7 +1321,7 @@ impl Sim {
             return;
         };
         let next = if node.alive {
-            node.core.poll_timeout()
+            node.next_timeout()
         } else {
             NEVER
         };

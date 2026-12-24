@@ -379,7 +379,6 @@ impl Sim {
             return;
         }
         self.in_flight.retain(|_, frame| frame.link != link);
-        let now = self.now;
         let mut met = Vec::new();
         for (end, peer) in [(a, b), (b, a)] {
             let id = self.static_for(end.node, link);
@@ -392,6 +391,7 @@ impl Sim {
                 node.dials.remove(&target);
             }
             let kind = LinkKind::Dialed(target);
+            let now = self.clock(end.node);
             if let Some(Ok((local, _))) = self
                 .core_mut(end.node)
                 .map(|core| core.link_up(now, &key, attachment, kind))
@@ -406,6 +406,7 @@ impl Sim {
             self.start_lifetime(link);
         } else {
             for (end, local) in met {
+                let now = self.clock(end);
                 if let Some(core) = self.core_mut(end) {
                     core.link_down(now, local);
                 }
@@ -451,8 +452,8 @@ impl Sim {
             return;
         };
         let ends = ends.map(|end| (end.node, self.leave(link, end.node)));
-        let now = self.now;
         for (end, local) in ends {
+            let now = self.clock(end);
             if let (Some(core), Some(local)) = (self.core_mut(end), local) {
                 core.link_down(now, local);
             }
@@ -529,7 +530,7 @@ impl Sim {
             return;
         }
         self.leave(link, to);
-        let now = self.now;
+        let now = self.clock(to);
         if let Some(core) = self.core_mut(to) {
             core.link_down(now, local);
         }
@@ -740,7 +741,7 @@ impl Sim {
         if let Some(frame) = frame {
             self.launch(seq, frame, sent, sending.lane());
         }
-        let now = self.now;
+        let now = self.clock(i);
         if let Some(core) = self.core_mut(i) {
             core.sent(now, sending);
         }
@@ -783,7 +784,7 @@ impl Sim {
     }
 
     fn transmit(&mut self, i: usize, link: WireId, local: LinkId) -> Option<(Slot, OnAir)> {
-        let now = self.now;
+        let now = self.clock(i);
         let (sending, bytes) = self
             .core_mut(i)
             .and_then(|core| core.poll_transmit(now, local))?;

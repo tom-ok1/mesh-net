@@ -147,7 +147,7 @@ impl Sim {
 
     fn measured_cost(&self, l: &SimLink, at: usize) -> Option<Cost> {
         let local = l.local_at(at)?.as_raw();
-        let links = self.node(at)?.links(self.now);
+        let links = self.node(at)?.links(self.clock(at));
         let link = links.into_iter().find(|link| link.link == local)?;
         Some(link.cost)
     }

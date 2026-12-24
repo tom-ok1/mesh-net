@@ -590,7 +590,7 @@ fn costs_on(sim: &Sim, medium: usize) -> BTreeSet<u16> {
     let nodes = 0..sim.len();
     let links = nodes.filter_map(|node| {
         let on = Port::new(node, medium).attachment();
-        let links = sim.node(node)?.links(sim.now()).into_iter();
+        let links = sim.node(node)?.links(sim.clock(node)).into_iter();
         Some(links.filter(move |link| link.attachment == on))
     });
     links.flatten().map(|link| link.cost.as_raw()).collect()
@@ -810,7 +810,7 @@ fn p9_one_address_on_every_machine_makes_no_link_to_oneself_and_reaches_no_wrong
                 "seed {seed}: {node} dialed itself"
             );
             let core = sim.node(node).ok_or("no node")?;
-            let candidates = core.peering(sim.now());
+            let candidates = core.peering(sim.clock(node));
             let wrong: Vec<_> = candidates
                 .iter()
                 .filter(|of| of.last_failure == Some(DialFailure::Untrusted))
@@ -857,7 +857,7 @@ fn p9_a_stated_address_that_is_another_nodes_here_makes_no_link_to_that_one() ->
         assert_eq!(linked, [vec![lan], vec![here], vec![]], "seed {seed}");
         let made = sim.links_created();
         assert!(made <= 4, "seed {seed}: {made} links made, two needed");
-        let candidates = sim.node(1).ok_or("no node")?.peering(sim.now());
+        let candidates = sim.node(1).ok_or("no node")?.peering(sim.clock(1));
         reached += candidates
             .iter()
             .filter(|of| of.last_failure == Some(DialFailure::Untrusted))

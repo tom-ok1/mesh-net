@@ -435,7 +435,7 @@ impl Sim {
             return;
         };
         if m.attached.remove(&port) && self.is_running(port.node) {
-            let now = self.now;
+            let now = self.clock(port.node);
             if let Some(core) = self.core_mut(port.node) {
                 core.attachment_down(now, port.attachment());
             }
@@ -449,7 +449,7 @@ impl Sim {
             return;
         };
         if self.is_running(port.node) {
-            let (now, extra) = (self.now, self.extra_cost(port));
+            let (now, extra) = (self.clock(port.node), self.extra_cost(port));
             if let Some(core) = self.core_mut(port.node) {
                 core.attachment_up(now, port.attachment(), addrs, routable, extra);
             }
@@ -512,7 +512,7 @@ impl Sim {
     }
 
     pub(super) fn add_static(&mut self, node: usize, held: Static) {
-        let now = self.now;
+        let now = self.clock(node);
         if let Some(id) = self.core_mut(node).map(|core| core.add_static(now))
             && let Some(node) = self.nodes.get_mut(node)
         {
@@ -957,7 +957,7 @@ impl Sim {
     }
 
     fn meet(&mut self, at: Port, peer: usize, kind: LinkKind) -> Option<LinkId> {
-        let now = self.now;
+        let now = self.clock(at.node);
         let key = self.key_of(peer)?;
         self.core_mut(at.node)?
             .link_up(now, &key, at.attachment(), kind)

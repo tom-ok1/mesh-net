@@ -47,7 +47,7 @@ fn arrivals(sim: &Sim, node: usize) -> Vec<Time> {
 
 fn has_link(sim: &Sim, node: usize) -> bool {
     sim.node(node)
-        .is_some_and(|core| !core.links(sim.now()).is_empty())
+        .is_some_and(|core| !core.links(sim.clock(node)).is_empty())
 }
 
 /// Every announcement and every route a node has comes from a medium it is attached to, so
@@ -133,7 +133,7 @@ fn an_address_given_to_another_node_reaches_that_node() -> TestResult {
         sim.run_for(5_000)?;
         let refused = (0..4).any(|node| {
             sim.node(node).is_some_and(|core| {
-                core.peering(sim.now())
+                core.peering(sim.clock(node))
                     .iter()
                     .any(|candidate| candidate.last_failure == Some(DialFailure::Untrusted))
             })
@@ -375,7 +375,7 @@ fn a_node_that_loses_power_is_missed_and_one_that_stops_says_so() -> TestResult 
 fn seed_of(sim: &Sim, node: usize) -> TestResult<CandidateState> {
     let core = sim.node(node).ok_or("no node")?;
     let found = core
-        .peering(sim.now())
+        .peering(sim.clock(node))
         .into_iter()
         .find(|candidate| matches!(candidate.source, CandidateSource::Static { .. }));
     Ok(found.ok_or("no static address")?.state)
