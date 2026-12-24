@@ -265,6 +265,8 @@ fn beside_interfaces_with_nobody(seed: u64, kinds: &[MediumKind]) -> TestResult<
 /// The link every node sends every other over, and how often that changed.
 struct Routes {
     hops: BTreeMap<(usize, usize), LinkId>,
+    /// How often the neighbour each goes by changed, whichever link leads there.
+    turns: BTreeMap<(usize, usize), usize>,
     moved: usize,
     missing: usize,
 }
@@ -275,6 +277,7 @@ impl Routes {
         let hops = pairs(&nodes).filter_map(|(a, b)| Some(((a, b), hop(sim, a, b)?)));
         Self {
             hops: hops.collect(),
+            turns: BTreeMap::new(),
             moved: 0,
             missing: 0,
         }
@@ -286,6 +289,11 @@ impl Routes {
                 Some(link) if link == *held => {}
                 Some(link) => {
                     self.moved += 1;
+                    let by = [*held, link].map(|link| {
+                        let ends = sim.ends_of(link).into_iter().flatten();
+                        ends.map(|end| end.node).find(|node| node != from)
+                    });
+                    *self.turns.entry((*from, *to)).or_default() += usize::from(by[0] != by[1]);
                     *held = link;
                 }
                 None => self.missing += 1,
@@ -559,6 +567,13 @@ fn costs_on(sim: &Sim, medium: usize) -> BTreeSet<u16> {
 /// their own messages, more than the network that carries takes, or of others that make each
 /// crossing take 200 ms longer. A lasting change of the latency moves each route to the
 /// faster network and back, and the cost follows the round trip.
+///
+/// The links of the first network rise to 136 one by one, each once. Until they all have, a
+/// route may go by each of the four other nodes in turn, for 32, and then straight over the
+/// second network, for 40: 5 neighbours, 150 for all. They fall one by one too, and among
+/// paths of 32 the neighbour of the lowest id carries: 5 neighbours again. The rise shows once
+/// the last short round trip is 30 s old, the fall in two Hellos, and either is stated within
+/// the hold-down of a second, after which no route moves any more.
 #[test]
 fn p5_the_cost_follows_the_round_trip_and_neither_jitter_nor_a_burst_moves_a_route() -> TestResult {
     for seed in SEEDS {
@@ -602,16 +617,22 @@ fn p5_the_cost_follows_the_round_trip_and_neither_jitter_nor_a_burst_moves_a_rou
         assert_eq!(of_others, 0, "seed {seed}: a burst of others");
 
         let mut moved = Vec::new();
-        for (latency_ms, cost) in [(209, 136), (9, 16)] {
+        for (latency_ms, cost, within_ms, most) in [(209, 136, 32_000, 150), (9, 16, 4_000, 60)] {
             sim.set_path(first, Path::new(latency_ms, 3, 0)?);
-            moved.push(watched(&mut sim, &mut routes, 60_000, rest)?);
+            routes.turns.clear();
+            let turned = watched(&mut sim, &mut routes, within_ms, rest)?;
+            moved.push(turned);
+            assert!((30..=most).contains(&turned), "seed {seed}: {turned}");
+            assert!(
+                routes.turns.len() == 30 && routes.turns.values().all(|n| *n <= 5),
+                "seed {seed}: {:?}",
+                routes.turns
+            );
+            let later = watched(&mut sim, &mut routes, 60_000 - within_ms, rest)?;
+            assert_eq!(later, 0, "seed {seed}: moved after {within_ms} ms");
             assert_eq!(costs_on(&sim, first), BTreeSet::from([cost]), "seed {seed}");
         }
         report!("P5 seed {seed}: of 30 routes {moved:?} changes as the latency changed twice");
-        assert!(
-            moved.iter().all(|n| (30..=60).contains(n)),
-            "seed {seed}: {moved:?}"
-        );
         sim.check_routes()?;
     }
     Ok(())
@@ -832,6 +853,11 @@ struct Minute {
 /// `nodes` on a LAN, and on a routed network too if they have `interfaces` 2, each sending no
 /// more than `rate` bytes a second there, run until everyone knows everyone, each network
 /// joins them all and a minute has passed without a new link. Returns those networks too.
+///
+/// The last link is made within 15 minutes, and within 75 of 30 nodes that send 2 kB/s: they
+/// dial as often as on a fast network, a handshake is 2.7 kB each way, and the uplinks drop
+/// most of it. It ends once the peers that do not answer are dialed every 10 minutes: up to
+/// 25 minutes of pauses that double from 0.5 s, 18 s a dial, then 5 of those rounds.
 fn at_rest(nodes: usize, interfaces: usize, rate: Option<u64>) -> TestResult<(Sim, Vec<usize>)> {
     let mut sim = Sim::with_peering(0, nodes, Config::default(), PeeringConfig::default())?;
     let lan = medium(&mut sim, MediumKind::Switched, 2)?;
@@ -852,11 +878,16 @@ fn at_rest(nodes: usize, interfaces: usize, rate: Option<u64>) -> TestResult<(Si
         assert!(sim.now().as_millis() < 600_000, "not settled in 600 s");
     }
     let settled_after = sim.now();
+    let is_crowded = nodes >= 30 && rate.is_some_and(|rate| rate <= 2_000);
+    let last_link_by = if is_crowded { 4_500_000 } else { 900_000 };
     let mut made = None;
     while made != Some(sim.links_created()) {
         made = Some(sim.links_created());
         sim.run_for(60_000)?;
-        assert!(sim.now().as_millis() < 900_000, "links still made at 900 s");
+        assert!(
+            sim.now().as_millis() < last_link_by,
+            "links still made at {last_link_by} ms"
+        );
     }
     report!(
         "P8 {nodes} nodes, {interfaces} interfaces, up at {rate:?} B/s: everyone known after {} s, \

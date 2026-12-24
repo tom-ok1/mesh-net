@@ -19,8 +19,8 @@ use messaging_proto::{Core, CoreConfig, CoreOutput, DialFailure, DialTarget, Lin
 use messaging_wire::{Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
 pub use link::Crossing;
-use link::{InFlight, Sender, SimLink, Uplink, WireId};
-use network::{Dialing, Medium, Static};
+use link::{InFlight, OnAir, Sender, SimLink, Uplink, WireId};
+use network::{Dialing, Flight, Medium, Packet, Static};
 pub use network::{Load, MediumKind, Path, Port};
 pub use radio::{Reception, Traffic};
 
@@ -61,28 +61,12 @@ enum Datagram {
         bytes: Vec<u8>,
     },
     Dial(Dialing),
-    Accept {
-        to: Port,
-        dialing: Dialing,
-    },
-    Answer {
-        link: WireId,
-        dialing: Dialing,
-    },
-    OwnAnswer {
-        from: Port,
+    GiveUp(Dialing),
+    Unattached {
+        node: usize,
         target: DialTarget,
     },
-    DialFailed {
-        from: usize,
-        target: DialTarget,
-        why: DialFailure,
-    },
-    DialClosed {
-        from: usize,
-        target: DialTarget,
-        by: usize,
-    },
+    Flight(Flight),
     Closed {
         to: usize,
         link: WireId,
@@ -101,12 +85,12 @@ impl Datagram {
         match self {
             Self::Announce { to, .. } => to.node == node,
             Self::Closed { to, .. } => *to == node,
-            Self::Dial(dialing) | Self::Answer { dialing, .. } => dialing.from.node == node,
-            Self::OwnAnswer { from, .. } => from.node == node,
-            Self::DialFailed { from, .. } | Self::DialClosed { from, .. } => *from == node,
+            Self::Dial(dialing) | Self::GiveUp(dialing) => dialing.from.node == node,
+            Self::Unattached { node: from, .. } => *from == node,
+            Self::Flight(flight) => flight.is_to_the_dialer(node),
             Self::Held(frame) => frame.to.node == node,
             Self::Free(uplink) => uplink.from() == node,
-            Self::Accept { .. } | Self::Expire { .. } => false,
+            Self::Expire { .. } => false,
         }
     }
 }
@@ -172,6 +156,7 @@ impl Arrival {
 struct SimNode {
     open_wires: BTreeSet<WireId>,
     statics: BTreeMap<StaticId, Static>,
+    dials: BTreeMap<DialTarget, u64>,
     dials_from_a_lost_attachment: u64,
     seed: [u8; 32],
     id: NodeId,
@@ -264,6 +249,7 @@ impl Sim {
                 Ok(SimNode {
                     open_wires: BTreeSet::new(),
                     statics: BTreeMap::new(),
+                    dials: BTreeMap::new(),
                     dials_from_a_lost_attachment: 0,
                     seed,
                     id,
@@ -464,15 +450,23 @@ impl Sim {
         let ended = self.leave_all(i);
         if let Some(node) = self.nodes.get_mut(i) {
             node.alive = false;
+            node.dials.clear();
         }
         self.datagrams.retain(|_, datagram| !datagram.is_of(i));
+        let queued = self.senders.extract_if(.., |uplink, _| uplink.from() == i);
+        let queued: Vec<Packet> = queued.flat_map(|(_, s)| s.into_packets()).collect();
+        for packet in queued {
+            if let Packet::Flight(flight) = packet {
+                self.miss(flight);
+            }
+        }
         self.refresh_timer(i);
         ended
     }
 
     fn leave_all(&mut self, i: usize) -> Vec<(WireId, LinkId)> {
         for l in self.links.values_mut().filter(|l| l.a.node == i) {
-            l.opening = false;
+            l.opens(false);
         }
         let held: Vec<WireId> = self
             .nodes
@@ -647,11 +641,13 @@ impl Sim {
             let on_air = self
                 .senders
                 .values()
-                .flat_map(|s| s.on_air.values().filter_map(|f| f.frame.as_ref()));
+                .flat_map(|s| s.on_air.values().filter_map(OnAir::frame));
+            let early = self.links.values().flat_map(SimLink::early);
             let lsa_in_flight = self
                 .in_flight
                 .values()
                 .chain(on_air)
+                .chain(early)
                 .any(|f| matches!(Frame::decode(&f.bytes), Ok(Frame::Lsa(_))));
             if !lsa_in_flight {
                 return Ok(());
@@ -1156,11 +1152,11 @@ impl Sim {
         match datagram {
             Datagram::Announce { from, to, bytes } => self.announced(from, to, &bytes),
             Datagram::Dial(dialing) => self.ring(dialing),
-            Datagram::Accept { to, dialing } => self.accept(to, dialing),
-            Datagram::Answer { link, dialing } => self.answer(link, dialing),
-            Datagram::OwnAnswer { from, target } => self.own_answer(from, target),
-            Datagram::DialFailed { from, target, why } => self.dial_failed(from, target, why),
-            Datagram::DialClosed { from, target, by } => self.dial_closed(from, target, by),
+            Datagram::GiveUp(dialing) => self.give_up(&dialing),
+            Datagram::Unattached { node, target } => {
+                self.dial_failed(node, target, DialFailure::Unreachable);
+            }
+            Datagram::Flight(flight) => self.land(flight),
             Datagram::Closed { to, link, local } => self.closed_by_peer(to, link, local),
             Datagram::Expire { link, epoch } => {
                 if self.links.get(&link).is_some_and(|l| l.epoch == epoch) {
@@ -1181,6 +1177,7 @@ impl Sim {
                 {
                     sender.wake = None;
                     self.drain(uplink.from());
+                    self.settle(uplink);
                 }
             }
         }
@@ -1222,23 +1219,28 @@ impl Sim {
         m.load.control_frames += 1;
         m.load.control_bytes += len;
         m.load.announce_bytes += len;
-        let mut arrivals = Vec::new();
         if let Some(radio) = &mut m.radio {
             let Some(sent) = radio.broadcast(now, from.node, bytes.len()) else {
                 return;
             };
-            for to in hearers {
-                let heard = radio.receive_broadcast(sent, from.node, to.node);
-                arrivals.extend(heard.map(|at| (to, at)));
+            let heard: Vec<(Port, Time)> = hearers
+                .into_iter()
+                .filter_map(|to| Some((to, radio.receive_broadcast(sent, from.node, to.node)?)))
+                .collect();
+            for (to, at) in heard {
+                let bytes = bytes.to_vec();
+                self.at(at, Datagram::Announce { from, to, bytes });
             }
-        } else {
-            for to in hearers {
-                arrivals.extend(m.datagram_ms(from, to).map(|ms| (to, now.plus_millis(ms))));
-            }
+            return;
         }
-        for (to, at) in arrivals {
+        let (one_by_one, together): (Vec<Port>, Vec<Port>) = hearers
+            .into_iter()
+            .partition(|to| m.rate(from, *to).is_some());
+        let is_heard_together = !together.is_empty() || one_by_one.is_empty();
+        let copies = one_by_one.into_iter().map(|to| vec![to]);
+        for to in copies.chain(is_heard_together.then_some(together)) {
             let bytes = bytes.to_vec();
-            self.at(at, Datagram::Announce { from, to, bytes });
+            self.send(Packet::Beacon { from, to, bytes });
         }
     }
 
