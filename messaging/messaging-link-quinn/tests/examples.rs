@@ -46,6 +46,28 @@ fn a_node_that_multicast_cannot_help_is_told_what_to_do() -> Result<(), AddrPars
     Ok(())
 }
 
+/// Multicast is heard, and what it tells of dialed, by the link-local address of an interface.
+#[test]
+fn a_node_on_one_ipv6_address_is_helped_by_multicast_only_if_that_is_link_local()
+-> Result<(), AddrParseError> {
+    let said = |listen: &str| -> Result<_, AddrParseError> {
+        let unheard = Unheard::on(listen.parse()?, &Discovery::LINK_LOCAL);
+        Ok(unheard.map(|unheard| unheard.to_string()))
+    };
+    for listen in ["[::1]:7300", "[2001:db8::1]:7300"] {
+        let unheard = said(listen)?.unwrap_or_default();
+        for needle in [
+            "needs an IPv6 link-local address",
+            &format!("on {listen} alone"),
+            "listen on [::]:7300,",
+        ] {
+            assert!(unheard.contains(needle), "{needle}: {unheard}");
+        }
+    }
+    assert_eq!(said("[fe80::1%5]:7300")?, None);
+    Ok(())
+}
+
 #[test]
 fn an_ipv4_address_encodes_as_family_octets_and_big_endian_port_and_decodes_back()
 -> Result<(), AddrParseError> {

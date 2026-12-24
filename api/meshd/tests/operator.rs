@@ -503,16 +503,19 @@ async fn a_node_that_can_find_no_one_starts_and_check_config_and_the_log_say_so_
 }
 
 #[tokio::test]
-async fn check_config_and_run_refuse_multicast_asked_for_on_ipv4_alone() -> TestResult {
+async fn check_config_and_run_refuse_multicast_asked_for_on_an_address_it_cannot_help() -> TestResult
+{
     let dir = Scratch::new("unheard-asked")?;
     dir.admit("a", 7).await?;
     let config = dir.config("a", "", "[discovery]\nenabled = true\n")?;
     for command in ["check-config", "run"] {
-        let refused = meshd(&[command, "--config", &config, "--listen", "0.0.0.0:0"]).await?;
-        assert!(!refused.status.success(), "{command}: {refused:?}");
-        let reason = text(&refused.stderr);
-        for needle in [config.as_str(), "under [discovery]", "listen on [::]:0,"] {
-            assert!(reason.contains(needle), "{command}: {needle}: {reason}");
+        for listen in ["0.0.0.0:0", "[::1]:0"] {
+            let refused = meshd(&[command, "--config", &config, "--listen", listen]).await?;
+            assert!(!refused.status.success(), "{command}: {refused:?}");
+            let reason = text(&refused.stderr);
+            for needle in [config.as_str(), "under [discovery]", "listen on [::]:0,"] {
+                assert!(reason.contains(needle), "{command}: {needle}: {reason}");
+            }
         }
     }
     Ok(())

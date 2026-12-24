@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -109,18 +109,26 @@ pub struct Unheard {
 impl Unheard {
     #[must_use]
     pub fn on(listen: SocketAddr, discovery: &Discovery) -> Option<Self> {
-        let ipv4_alone = listen.ip().to_canonical().is_ipv4();
+        let has_link_local = match listen.ip().to_canonical() {
+            IpAddr::V4(_) => false,
+            IpAddr::V6(ip) => ip.is_unspecified() || ip.is_unicast_link_local(),
+        };
         let by_multicast = matches!(discovery, Discovery::LinkLocal { .. });
-        (ipv4_alone && by_multicast).then_some(Self { listen })
+        (by_multicast && !has_link_local).then_some(Self { listen })
     }
 }
 
 impl fmt::Display for Unheard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (needed, alone) = if self.listen.ip().to_canonical().is_ipv4() {
+            ("IPv6", ", IPv4 alone")
+        } else {
+            ("an IPv6 link-local address", " alone")
+        };
         write!(
             f,
-            "no node is found by link-local discovery: it needs IPv6, and the node listens on {}, \
-             IPv4 alone. Either listen on [::]:{}, which takes IPv4 as well, or turn discovery off \
+            "no node is found by link-local discovery: it needs {needed}, and the node listens on \
+             {}{alone}. Either listen on [::]:{}, which takes IPv4 as well, or turn discovery off \
              and give the address of a node",
             self.listen,
             self.listen.port()
