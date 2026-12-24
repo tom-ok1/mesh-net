@@ -609,7 +609,11 @@ impl Sim {
                 match self.uplink_for(&packet) {
                     Some((uplink, _)) => {
                         let sender = self.senders.entry(uplink).or_default();
+                        if sender.on_air.is_empty() {
+                            sender.since_us = now_us;
+                        }
                         sender.waiting.push_back(packet);
+                        sender.put_next_on_air();
                     }
                     None => self.depart(packet, self.now),
                 }

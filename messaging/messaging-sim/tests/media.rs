@@ -659,3 +659,31 @@ fn the_slower_of_an_uplink_and_a_port_counts() -> TestResult {
     assert!(crossed_in_ms(fast, fast)? < 200);
     Ok(())
 }
+
+/// Handshakes that wait for an uplink of 1 kB/s go on over the ports of 5 kB/s once the uplink
+/// is fast. What is left of them takes about a second.
+#[test]
+fn no_handshake_stays_behind_when_an_uplink_gets_faster() -> TestResult {
+    let nodes = 5;
+    let config = PeeringConfig::default();
+    let mut sim = Sim::with_peering(1, nodes, Config::default(), config)?;
+    let net = sim.add_medium(MediumKind::Routed);
+    sim.set_path(net, Path::new(5, 0, 0)?);
+    let rate = |bytes_per_s| NonZeroU64::new(bytes_per_s).ok_or("a rate of 0");
+    sim.set_uplink(net, 0, rate(1_000)?);
+    for node in 1..nodes {
+        sim.add_seed(node, net);
+        let path = Path::new(0, 0, 0)?.at_rate(rate(5_000)?);
+        sim.set_path_of(Port::new(node, net), path);
+    }
+    for node in 0..nodes {
+        sim.attach(node, net);
+    }
+    sim.run_for(2_900)?;
+    let are_linked = |sim: &Sim| (1..nodes).all(|node| !sim.links_between(0, node).is_empty());
+    assert!(!are_linked(&sim));
+    sim.set_uplink(net, 0, rate(1_000_000)?);
+    sim.run_for(1_200)?;
+    assert!(are_linked(&sim));
+    Ok(())
+}
