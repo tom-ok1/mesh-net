@@ -678,7 +678,8 @@ async fn two_nodes_with_no_configuration_link_and_deliver() -> TestResult {
         .collect();
     for node in 0..2 {
         let linked = on(&running, node);
-        assert!(!linked.is_empty());
+        let has = running.nodes.get(node).map(|on| (on.links(), on.peering()));
+        assert!(!linked.is_empty(), "node {node}: {has:?}");
         assert!(
             !loopback
                 .iter()

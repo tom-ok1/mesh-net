@@ -175,6 +175,9 @@ async fn a_dial_leaves_by_its_attachment_while_the_default_route_points_to_anoth
         let dialed = timeout(Duration::from_millis(1_500), node.connect(&to)).await;
         assert!(dialed.is_err(), "a dial to no one ended: {dialed:?}");
         let by = received_since(before)?;
+        // A dial given up says so in a datagram as long as its first, by its own interface.
+        // It has left before the next dial is counted.
+        drop(timeout(Duration::from_millis(300), std::future::pending::<()>()).await);
         assert!(
             by[leaves_by] >= FIRST_DATAGRAM && by[1 - leaves_by] < FIRST_DATAGRAM,
             "a dial from {name}: {} B by a, {} B by b",
