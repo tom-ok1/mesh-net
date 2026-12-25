@@ -31,6 +31,10 @@ pub enum Diagnostic {
         entity: EntityId,
         origin: NodeId,
     },
+    NoRoom {
+        entity: EntityId,
+        origin: NodeId,
+    },
     Undecodable {
         delivery: Delivery,
         src: NodeId,
@@ -61,7 +65,9 @@ impl Tally {
     pub(crate) fn record(&mut self, outputs: &mut VecDeque<Output>, diagnostic: Diagnostic) {
         let counters = &mut self.0;
         match &diagnostic {
-            Diagnostic::EntityDropped { .. } => counters.entities_dropped += 1,
+            Diagnostic::EntityDropped { .. } | Diagnostic::NoRoom { .. } => {
+                counters.entities_dropped += 1;
+            }
             Diagnostic::Unsubscribed { .. } => counters.unsubscribed += 1,
             Diagnostic::Undecodable { .. } => counters.undecodable += 1,
         }

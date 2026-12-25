@@ -171,7 +171,8 @@ message MessagingCounters {
 
 // Counts of the coordination layer: entities and tasks.
 message CoordinationCounters {
-  // Entities that lost to the record held.
+  // Entities that lost to the record held, or that found no room: the node bounds
+  // what it holds of others' entities, and the log line says reason=no-room.
   uint64 entities_dropped = 1;
   // Task creates that failed the owner's checks.
   uint64 creates_dropped = 2;

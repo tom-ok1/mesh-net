@@ -22,7 +22,7 @@ impl Entities {
         Self {
             next_version: epoch.saturating_mul(1000),
             me,
-            records: Records::default(),
+            records: Records::new(me),
             subscriptions: BTreeMap::new(),
         }
     }
@@ -188,6 +188,11 @@ impl Entities {
                 held,
                 reason,
             });
+            return;
+        }
+        self.expire_entities(effects, now);
+        if !self.records.has_room(origin, &id, &entity) {
+            effects.diagnose(Diagnostic::NoRoom { entity: id, origin });
             return;
         }
         let record = EntityRecord {
