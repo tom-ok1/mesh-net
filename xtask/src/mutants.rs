@@ -51,6 +51,7 @@ const TIMED_OUT: i32 = 124;
 #[derive(Deserialize)]
 struct Mutant {
     name: String,
+    package: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,8 +114,9 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
     std::fs::write(&diff, changes(root, base)?)
         .map_err(|e| Failure::Gate(format!("cannot write {}: {e}", diff.display())))?;
     let diff = diff.to_string_lossy();
-    let of = count(root, &diff)?;
+    let of = list(root, &["--in-diff", &diff])?.len();
     let report = if of == 0 {
+        finds_mutants(&list(root, &[])?)?;
         Report {
             of,
             judged: BTreeMap::new(),
@@ -151,29 +153,45 @@ fn changes(root: &Path, base: &str) -> Result<String, Failure> {
     )
 }
 
-/// The arguments that pick the mutants of `diff`.
-fn selection(diff: &str) -> Vec<&str> {
-    let mut args = vec!["mutants", "--no-config", "--in-diff", diff];
-    args.extend(["--exclude-re", TEXT]);
+/// The arguments that pick the mutants of [`CRATES`].
+fn selection() -> Vec<&'static str> {
+    let mut args = vec!["mutants", "--no-config", "--exclude-re", TEXT];
     args.extend(CRATES.iter().flat_map(|name| ["-p", name]));
     args
 }
 
-/// How many mutants `diff` has. cargo-mutants prints no list when it has none.
-fn count(root: &Path, diff: &str) -> Result<usize, Failure> {
+/// The mutants of [`CRATES`] that `filter` leaves. cargo-mutants prints no list at all when
+/// a diff has none.
+fn list(root: &Path, filter: &[&str]) -> Result<Vec<Mutant>, Failure> {
     let listed = run::captured(
         run::cargo_command()
-            .args(selection(diff))
+            .args(selection())
+            .args(filter)
             .args(["--list", "--json"])
             .current_dir(root),
         "cargo mutants --list",
     )?;
     if listed.trim().is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    let mutants: Vec<Mutant> = serde_json::from_str(&listed)
-        .map_err(|e| Failure::Gate(format!("mutants: cannot read the list of mutants: {e}")))?;
-    Ok(mutants.len())
+    serde_json::from_str(&listed)
+        .map_err(|e| Failure::Gate(format!("mutants: cannot read the list of mutants: {e}")))
+}
+
+/// Refuses a cargo-mutants that finds no mutant in one of [`CRATES`], `all` being those it
+/// finds without a diff: that it finds none in a diff then says nothing of the diff. It
+/// only warns of a crate it does not find.
+fn finds_mutants(all: &[Mutant]) -> Outcome {
+    match CRATES
+        .iter()
+        .find(|name| !all.iter().any(|mutant| mutant.package == **name))
+    {
+        None => Ok(()),
+        Some(name) => Err(Failure::Gate(format!(
+            "mutants: `cargo mutants` finds no mutant in the whole of {name}: it does not work \
+             here, or the crate has another name"
+        ))),
+    }
 }
 
 /// The `--config` value that gives each test process [`TEST_BYTES`] and no more.
@@ -182,8 +200,9 @@ fn limited_tests() -> String {
 }
 
 fn test_args(diff: &str, out: &str) -> Vec<String> {
-    let mut args: Vec<String> = selection(diff).into_iter().map(str::to_owned).collect();
+    let mut args: Vec<String> = selection().into_iter().map(str::to_owned).collect();
     args.extend([
+        format!("--in-diff={diff}"),
         "--shuffle".to_owned(),
         format!("--jobs={JOBS}"),
         "--test-tool=nextest".to_owned(),
@@ -489,16 +508,22 @@ mod tests {
     }
 
     #[test]
-    fn every_crate_to_mutate_is_one_of_the_workspace() {
-        let root = crate::workspace_root();
-        for name in CRATES {
-            let found = crate::LAYERS
+    fn a_tool_that_finds_no_mutant_in_a_whole_crate_is_refused() {
+        let found = |packages: &[&str]| -> Vec<Mutant> {
+            packages
                 .iter()
-                .any(|layer| root.join(layer).join(name).join("Cargo.toml").exists());
-            assert!(
-                found,
-                "cargo-mutants only warns of a package it does not find: {name}"
-            );
+                .map(|package| Mutant {
+                    name: WEAK.to_owned(),
+                    package: (*package).to_owned(),
+                })
+                .collect()
+        };
+        assert!(finds_mutants(&found(&CRATES)).is_ok());
+        assert!(finds_mutants(&found(&[])).is_err());
+        for missing in CRATES {
+            let others: Vec<&str> = CRATES.into_iter().filter(|name| *name != missing).collect();
+            let refused = finds_mutants(&found(&others)).unwrap_err().to_string();
+            assert!(refused.contains(missing), "{refused}");
         }
     }
 }
