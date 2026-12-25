@@ -55,8 +55,9 @@ pub(crate) mod scratch {
     autocrlf = false
     fsmonitor = false
 [color]
-    ui = false
     grep = false
+[diff]
+    orderFile = /dev/null
 [grep]
     lineNumber = false
     column = false
@@ -213,16 +214,22 @@ mod tests {
             std::fs::set_permissions(&hook, executable).unwrap();
         }
         write("ignored", "*.rs\n");
+        write("attributes", "*.rs filter=refuses\n");
         write(
             "settings",
             &format!(
-                "[core]\nhooksPath = {}\nexcludesFile = {}\n\
+                "[core]\nhooksPath = {}\nexcludesFile = {}\nattributesFile = {}\n\
+                 autocrlf = true\nsafecrlf = true\n\
+                 [filter \"refuses\"]\nclean = false\nrequired = true\n\
+                 [user]\nuseConfigOnly = true\n\
+                 [diff]\norderFile = /nonexistent\n\
                  [commit]\ngpgSign = true\n[gpg]\nprogram = false\n\
                  [color]\nui = always\ngrep = always\n\
                  [grep]\nlineNumber = true\ncolumn = true\n\
                  [submodule]\nrecurse = true\n",
                 hooks.display(),
                 theirs.join("ignored").display(),
+                theirs.join("attributes").display(),
             ),
         );
         let failed = failed_under("GIT_CONFIG_GLOBAL", &theirs.join("settings"));
