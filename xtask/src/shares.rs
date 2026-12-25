@@ -315,6 +315,18 @@ mod tests {
     }
 
     #[test]
+    fn a_share_names_its_simulations_in_full() {
+        let part = parse_partition("1/1").expect("a partition");
+        let listed = "messaging-sim::added hundred_nodes_added_1\n\
+                      messaging-sim::other tests::a_100_node_mesh\n";
+        assert_eq!(
+            filter(listed, part).expect("a filter"),
+            "(binary_id(=messaging-sim::added) & test(=hundred_nodes_added_1)) \
+             | (binary_id(=messaging-sim::other) & test(=tests::a_100_node_mesh))"
+        );
+    }
+
+    #[test]
     fn a_list_without_simulations_is_refused() {
         let part = parse_partition("1/1").expect("a partition");
         for listed in ["", "messaging-sim::publish\n"] {

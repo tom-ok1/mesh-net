@@ -193,10 +193,18 @@ fn simulations(root: &Path, partition: Option<Partition>) -> Outcome {
                 cargo_command().args(&list).current_dir(root),
                 &format!("cargo {}", list.join(" ")),
             )?;
-            let filter = shares::filter(&listed, part)?;
-            cargo(root, &nextest_args(Tests::HundredNodesOnly, &filter))
+            let args = share_args(&listed, part)?;
+            cargo(root, &args.iter().map(String::as_str).collect::<Vec<_>>())
         }
     }
+}
+
+/// The arguments that run share `part` of the simulations `listed`, which is what
+/// [`nextest_list_args`] prints, and no other.
+fn share_args(listed: &str, part: Partition) -> Result<Vec<String>, Failure> {
+    let filter = shares::filter(listed, part)?;
+    let args = nextest_args(Tests::HundredNodesOnly, &filter);
+    Ok(args.into_iter().map(str::to_owned).collect())
 }
 
 /// nextest's `count` partition deals the tests left by the filter out in turn, so
@@ -456,6 +464,7 @@ mod tests {
     use super::{
         Partition, Tests, cargo_command, libtest_runs, nextest_args, nextest_filter,
         nextest_list_args, nextest_partition, packages, parse_partition, set_by_cargo_run,
+        share_args,
     };
 
     #[test]
@@ -562,6 +571,37 @@ mod tests {
                 "f"
             ]
         );
+    }
+
+    #[test]
+    fn each_share_runs_the_simulations_dealt_to_it_and_no_other() {
+        let listed = "messaging-sim::added hundred_nodes_added_0\n\
+                      messaging-sim::added hundred_nodes_added_1\n";
+        for (spec, filter) in [
+            (
+                "1/2",
+                "(binary_id(=messaging-sim::added) & test(=hundred_nodes_added_0))",
+            ),
+            (
+                "2/2",
+                "(binary_id(=messaging-sim::added) & test(=hundred_nodes_added_1))",
+            ),
+        ] {
+            let part = parse_partition(spec).expect("a partition");
+            assert_eq!(
+                share_args(listed, part).expect("the arguments of a share"),
+                [
+                    "nextest",
+                    "run",
+                    "-p",
+                    "messaging-sim",
+                    "--no-tests=pass",
+                    "-E",
+                    filter
+                ],
+                "{spec}"
+            );
+        }
     }
 
     #[test]
