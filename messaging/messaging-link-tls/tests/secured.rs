@@ -427,18 +427,21 @@ async fn a_dial_that_begins_is_heard_before_the_link() -> TestResult {
     let a = node(&net, 1, &[1, 2]).ok_or("no node 1")?;
     let b = node(&net, 2, &[1, 2]).ok_or("no node 2")?;
     let heard = AtomicBool::new(false);
-    let (dialed, (accepted, was_heard), on) = tokio::join!(
-        a.connect(&2),
-        async {
-            let link = b.accept().await;
-            (link, heard.load(Ordering::Relaxed))
-        },
-        async {
-            let on = b.knocked().await;
-            heard.store(true, Ordering::Relaxed);
-            on
-        }
-    );
+    let (dialed, (accepted, was_heard), on) = within(async {
+        tokio::join!(
+            a.connect(&2),
+            async {
+                let link = b.accept().await;
+                (link, heard.load(Ordering::Relaxed))
+            },
+            async {
+                let on = b.knocked().await;
+                heard.store(true, Ordering::Relaxed);
+                on
+            }
+        )
+    })
+    .await?;
     dialed?;
     accepted?;
     assert_eq!((on, was_heard), (AttachmentId::ONLY, true));
