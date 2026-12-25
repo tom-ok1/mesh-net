@@ -1832,3 +1832,43 @@ fn whoever_knocks_puts_a_dial_off_to_the_announce_interval_at_most() -> TestResu
     }
     Ok(())
 }
+
+/// A dial that began to come in long before the peer was heard does not cut the two seconds
+/// short, and those are never more than the announce interval.
+#[test]
+fn the_quiet_time_is_neither_cut_by_an_old_knock_nor_longer_than_the_interval() -> TestResult {
+    let at = Time::from_millis;
+    for rng in 0..50 {
+        for (announce_interval_ms, knocked_at, first) in
+            [(5_000, Some(5_500), 13_000), (500, None, 11_500)]
+        {
+            let config = PeeringConfig {
+                announce_interval_ms,
+                ..as_a_node_runs()
+            };
+            let members = trusted(&[1, 2])?;
+            let mut d = PeeringSide::new(key(2)?, members, config, 1_000, rng, at(0))?;
+            d.attachment_up(at(0), ATTACHMENT, addrs("eth0")?);
+            let mut dialed = None;
+            for ms in (0..20_000).step_by(10) {
+                if knocked_at == Some(ms) {
+                    d.core.knocked(at(ms), ATTACHMENT);
+                }
+                if ms == 10_000 {
+                    d.receive(at(ms), ATTACHMENT, &announcement(1, 5, "a")?);
+                }
+                d.handle_timeout(at(ms));
+                if !dialed_at(&drain(&mut d), id(1)).is_empty() {
+                    dialed = Some(ms);
+                    break;
+                }
+            }
+            assert_eq!(
+                dialed,
+                Some(first),
+                "interval {announce_interval_ms}, rng {rng}"
+            );
+        }
+    }
+    Ok(())
+}
