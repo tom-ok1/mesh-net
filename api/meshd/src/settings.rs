@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -142,7 +143,7 @@ pub enum LogFormat {
     Json,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Loaded {
     pub seed: [u8; 32],
     pub seed_exposed: Option<u32>,
@@ -197,6 +198,20 @@ impl Loaded {
             .iter()
             .filter(|record| record.mesh == run.mesh && record.public_key == key)
             .max_by_key(|record| record.revision)
+    }
+}
+
+impl fmt::Debug for Loaded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            seed: _,
+            seed_exposed,
+            members,
+        } = self;
+        f.debug_struct("Loaded")
+            .field("seed_exposed", seed_exposed)
+            .field("members", members)
+            .finish_non_exhaustive()
     }
 }
 
@@ -287,5 +302,38 @@ mod tests {
         std::fs::write(&run.seed_file, "07".repeat(32)).unwrap();
         let refused = run.load().unwrap_err().to_string();
         assert!(refused.contains("members"), "{refused}");
+    }
+
+    #[test]
+    fn what_a_run_loaded_shows_all_but_its_seed() {
+        let seed: [u8; 32] = std::array::from_fn(|i| 0xa1 + u8::try_from(i).unwrap());
+        let record = messaging_testkit::issuer()
+            .issue(MESH, NodeId::from_raw(1), public_key(seed), 1)
+            .unwrap();
+        let loaded = Loaded {
+            seed,
+            seed_exposed: Some(0o644),
+            members: vec![record],
+        };
+
+        let decimal = seed.map(|byte| byte.to_string()).concat();
+        for shown in [
+            format!("{loaded:?}"),
+            format!("{loaded:#?}"),
+            format!("{loaded:02x?}"),
+            format!("{loaded:02X?}"),
+        ] {
+            let run_together = shown.replace([',', ' ', '\n'], "").to_lowercase();
+            assert!(!run_together.contains(&decimal), "{shown}");
+            assert!(!run_together.contains(&crate::text::hex(&seed)), "{shown}");
+        }
+
+        let shown = format!("{loaded:?}");
+        for field in [
+            format!("seed_exposed: {:?}", loaded.seed_exposed),
+            format!("members: {:?}", loaded.members),
+        ] {
+            assert!(shown.contains(&field), "no {field} in {shown}");
+        }
     }
 }

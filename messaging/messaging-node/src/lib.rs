@@ -31,7 +31,7 @@ pub use model::{
     RequestError, RequestId, ResponseScope, Route, RuntimeError, Status, Topic,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct MeshConfig {
     pub seed: [u8; 32],
@@ -55,6 +55,28 @@ impl MeshConfig {
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
         }
+    }
+}
+
+impl fmt::Debug for MeshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            seed: _,
+            mesh,
+            issuer,
+            members,
+            neighbours,
+            protocol,
+            runtime,
+        } = self;
+        f.debug_struct("MeshConfig")
+            .field("mesh", mesh)
+            .field("issuer", issuer)
+            .field("members", members)
+            .field("neighbours", neighbours)
+            .field("protocol", protocol)
+            .field("runtime", runtime)
+            .finish_non_exhaustive()
     }
 }
 
