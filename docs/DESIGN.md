@@ -57,9 +57,5 @@ coordination assumes nothing of how this one works.
 
 Take a line out when it stops being true.
 
-- The simulations of a hundred nodes that move, fade and fail send requests and
-  notifications, and no published message. Those of published messages at that size send
-  one at a time over a mesh at rest. So nothing shows yet that messaging carries the
-  entities of a large mesh in DDIL conditions.
-- Mutants are made by hand, for the lines of a change. Nothing measures which tests of the
-  rest of the code catch none.
+- CI makes mutants only of the lines a change touches in messaging-proto and
+  coordination-proto. Nothing measures which tests of the rest of the code catch none.
