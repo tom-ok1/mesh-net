@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::Poll;
 
 use futures_util::StreamExt;
 use futures_util::future::AbortHandle;
-use futures_util::stream::{Abortable, BoxStream, SelectAll, select_all, unfold};
+use futures_util::stream::{Abortable, BoxStream, SelectAll, poll_fn, select_all, unfold};
 use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NodeId};
 use tokio::sync::{Notify, watch};
 
@@ -20,7 +21,8 @@ const UNREADABLE: u8 = 0;
 const MOST_HEARD_BETWEEN_RESCANS: usize = 1_024;
 
 type Done = (AttachmentId, Duty, Result<Option<BeaconEvent>, LinkError>);
-type Working = Abortable<SelectAll<BoxStream<'static, Done>>>;
+type Duties = Arc<Mutex<Option<SelectAll<BoxStream<'static, Done>>>>>;
+type Working = Abortable<BoxStream<'static, Done>>;
 
 pub struct Attachments {
     endpoints: Arc<Endpoints>,
@@ -48,11 +50,18 @@ struct Running {
     announcement: watch::Sender<Vec<u8>>,
     failing: BTreeMap<Duty, String>,
     working: AbortHandle,
+    duties: Duties,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.working.abort();
+        let duties = self
+            .duties
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(duties);
     }
 }
 
@@ -264,12 +273,15 @@ impl State {
             announce(id, Arc::clone(&beacon), announcement.subscribe()),
             hear(id, beacon, rescans.subscribe()),
         ]);
-        self.started.push(Abortable::new(duties, aborted));
+        let duties = Arc::new(Mutex::new(Some(duties)));
+        self.started
+            .push(Abortable::new(work(Arc::clone(&duties)), aborted));
         Some(Running {
             rescans,
             announcement,
             failing: BTreeMap::new(),
             working,
+            duties,
         })
     }
 
@@ -306,6 +318,16 @@ impl State {
             running.rescans.send_replace(());
         }
     }
+}
+
+fn work(duties: Duties) -> BoxStream<'static, Done> {
+    poll_fn(move |cx| {
+        let mut duties = duties.lock().unwrap_or_else(PoisonError::into_inner);
+        duties
+            .as_mut()
+            .map_or(Poll::Ready(None), |duties| duties.poll_next_unpin(cx))
+    })
+    .boxed()
 }
 
 fn look(

@@ -1714,3 +1714,51 @@ async fn a_beacon_that_always_has_an_event_is_heard_at_a_pace_and_holds_up_no_ot
     }
     Ok(())
 }
+
+/// A beacon of an application, on a port that only one socket can have.
+struct OnOnePort(tokio::net::UdpSocket);
+
+impl Beacon for OnOnePort {
+    type Addr = SocketAddr;
+
+    fn decode_addr(&self, _: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
+        decode_addr(bytes)
+    }
+
+    async fn send(&self, _: AttachmentId, _: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        let _ = self.0.recv_from(&mut [0; 100]).await;
+        std::future::pending().await
+    }
+}
+
+/// The beacon of before is gone, and its port free, when the one for the new address is made.
+#[tokio::test]
+async fn a_beacon_with_a_port_of_its_own_is_made_again_when_the_address_changes() -> TestResult {
+    let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    let made = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&made);
+    let by = Discovery::custom(move |_: &Attached| {
+        let socket = UdpSocket::bind(("127.0.0.1", port))?;
+        socket.set_nonblocking(true)?;
+        let socket = tokio::net::UdpSocket::from_std(socket)?;
+        counted.fetch_add(1, Ordering::Relaxed);
+        Ok::<_, io::Error>(OnOnePort(socket))
+    });
+    let host = FakeHost::default();
+    host.hold("eth0", WLAN, "10.0.0.1", 24)?;
+    let (_transport, attachments) = listening("0.0.0.0:0", 1, &host, Vec::new(), by)?;
+    next(&attachments).await?;
+    quiet(&attachments).await?;
+    host.hold("eth0", WLAN, "10.0.0.2", 24)?;
+    attachments.rescan().await?;
+    assert_eq!(made.load(Ordering::Relaxed), 2);
+    Ok(())
+}
