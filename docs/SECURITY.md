@@ -48,6 +48,11 @@ These are known. They are not findings, unless a change claims otherwise.
   whoever listens there.
 - **Jamming and flooding.** The mesh routes around a dead link if there is another way. It
   does not hold a link up against someone who can fill it.
+- **A member can crowd out the entities of others.** A node holds at most 16 MiB of other
+  nodes' entities, and one origin can take about half of it; several together can fill it.
+  A node without room refuses new entities and records that grow, and counts them in
+  `entities_dropped`. Any member with a lower id can take an entity over, and takeovers of
+  a node's own entities are taken even past the 16 MiB.
 - **`/metrics` has no authentication.** It is off by default; bind it to an address only
   the scraper reaches.
 - **Root on the machine, and meshd's own user**, can read the seed and be the node.
