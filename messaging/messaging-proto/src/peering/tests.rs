@@ -165,6 +165,29 @@ fn the_dials_of_attachments_long_gone_are_forgotten() -> TestResult {
 }
 
 #[test]
+fn the_announcements_heard_on_attachments_long_gone_are_forgotten() -> TestResult {
+    let links = Links::default();
+    let mut d = discovery(1, &[1, 2])?;
+    let mut now = Time::ZERO;
+    for nth in 0..200 {
+        let attachment = AttachmentId::from_raw(10 + nth);
+        d.attachment_up(now, attachment, addrs("me")?, AddrList::default(), &links);
+        d.receive(
+            now,
+            attachment,
+            &announcement(2, u64::from(nth) + 1, "there")?,
+            &links,
+        );
+        let held = d.remembered_announcements();
+        assert!((1..=11).contains(&held), "{held} after {nth}");
+        now = now.plus_millis(60_000);
+        d.attachment_down(now, attachment, &links);
+    }
+    assert!(d.remembered_announcements() >= 9);
+    Ok(())
+}
+
+#[test]
 fn a_flood_of_forged_own_copies_costs_few_signature_checks() -> TestResult {
     let mut d = discovery(1, &[1, 2])?;
     let before = d.signature_checks();

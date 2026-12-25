@@ -25,8 +25,8 @@ change against this file; a change that makes a line here false changes the line
   link state and the hop limit of a published message are outside the signature, because
   every hop lowers them: a member can shorten or lengthen those.
 - **What a peer or an outsider sends does not crash a node.** In messaging, lengths, queues,
-  tables and retries have limits. Input past a limit, or that does not decode, is dropped
-  and counted.
+  tables and retries have limits. Input past a limit, or that does not decode, is dropped.
+  On a link it is counted too.
 - **The seed of a node stays in its file.** `keygen` makes it with mode 0600, `run` warns
   when others than its owner can read it, and nothing in this repository logs it.
 - **A socket admits the users its group or mode names**, and `run` refuses one that others

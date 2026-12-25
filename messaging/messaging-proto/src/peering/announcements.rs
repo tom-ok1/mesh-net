@@ -6,6 +6,7 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, Announce, NodeId};
 use model::AttachmentId;
 
+use super::connections::DETACHED_MS;
 use super::{PeerOn, PeeringConfig, PeeringOutput};
 use crate::node::Statement;
 use crate::rng::SplitMix64;
@@ -380,10 +381,11 @@ impl HeardRuns {
         if self.0.iter().any(stale) {
             return None;
         }
+        let is_new_run = self.0.iter().all(|held| held.run != run);
         self.0.retain(|held| held.run != run);
         self.0.push_back(HeardRun { run, seq, at: now });
         let highest = self.highest();
-        let hurried = highest == Some(run) || self.0.len() < REMEMBERED_RUNS;
+        let hurried = highest == Some(run) || (is_new_run && self.0.len() < REMEMBERED_RUNS);
         let full = self.0.len() > REMEMBERED_RUNS;
         let outnumbered = |held: &HeardRun| full && Some(held.run) != highest;
         let forgotten = self.0.iter().position(outnumbered);
@@ -412,6 +414,7 @@ pub(super) struct Announcements {
     announced_full: BTreeSet<AttachmentId>,
     known: Known,
     seen: BTreeMap<PeerOn, Seen>,
+    detached: BTreeMap<AttachmentId, Time>,
     pacing: Pacing,
     signature_checks: u64,
     rng: SplitMix64,
@@ -435,6 +438,7 @@ impl Announcements {
             announced_full: BTreeSet::new(),
             known: Known::default(),
             seen: BTreeMap::new(),
+            detached: BTreeMap::new(),
             pacing: Pacing::new(now),
             signature_checks: 0,
             rng,
@@ -467,11 +471,28 @@ impl Announcements {
             self.pacing.start_over(now, &self.config);
         }
         self.known.attachments.insert(attachment, up);
+        self.detached.remove(&attachment);
+        self.forget_detached(now);
         true
     }
 
+    fn forget_detached(&mut self, now: Time) {
+        let long_gone = |_: &AttachmentId, at: &mut Time| now.millis_since(*at) >= DETACHED_MS;
+        let gone: BTreeSet<AttachmentId> = self
+            .detached
+            .extract_if(.., long_gone)
+            .map(|(attachment, _)| attachment)
+            .collect();
+        self.seen.retain(|on, _| !gone.contains(&on.attachment));
+    }
+
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.seen.len()
+    }
+
     #[must_use]
-    pub(super) fn attachment_down(&mut self, attachment: AttachmentId) -> bool {
+    pub(super) fn attachment_down(&mut self, now: Time, attachment: AttachmentId) -> bool {
         if self.known.attachments.remove(&attachment).is_none() {
             return false;
         }
@@ -482,6 +503,7 @@ impl Announcements {
                 seen.give_back_due = None;
             }
         }
+        self.detached.insert(attachment, now);
         let stays = |on: &PeerOn| on.attachment != attachment;
         self.known.announced.retain(|on, _| stays(on));
         self.known.beaconed.retain(|on, _| stays(on));

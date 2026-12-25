@@ -272,6 +272,11 @@ impl Peering {
         self.handle_timeout(now, links);
     }
 
+    #[cfg(test)]
+    fn remembered_announcements(&self) -> usize {
+        self.announcements.remembered()
+    }
+
     pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId, links: &Links) {
         for link in links_on(links, attachment) {
             self.outputs.push_back(PeeringOutput::Close {
@@ -279,7 +284,7 @@ impl Peering {
                 reason: CloseReason::Detached,
             });
         }
-        if self.announcements.attachment_down(attachment) {
+        if self.announcements.attachment_down(now, attachment) {
             let known = self.announcements.known();
             self.connections.attachment_changed(now, attachment, known);
             self.connections.reselect(now, known);

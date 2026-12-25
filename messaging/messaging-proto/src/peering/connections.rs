@@ -16,7 +16,8 @@ use crate::rng::SplitMix64;
 use crate::time::Time;
 
 const UNPROVEN_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
-const DETACHED_DIALS_MS: u64 = 10 * 60 * 1_000;
+pub(super) const DETACHED_MS: u64 = 10 * 60 * 1_000;
+const ITSELF_AGAIN_MS: u64 = 10 * 60 * 1_000;
 const MAX_LINKS_TO_A_PEER: usize = 2 * messaging_wire::MAX_ATTACHMENTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,9 +135,12 @@ impl Connections {
     pub(super) fn reached_itself(&mut self, now: Time, on: SeedOn) {
         let target = seed_target(on);
         self.in_flight.remove(&target);
-        self.reset(target, now);
-        let is_outdated = self.outdated.remove(&target);
-        if let Some(seed) = self.seeds.get_mut(&on).filter(|_| !is_outdated) {
+        if self.outdated.remove(&target) {
+            self.reset(target, now);
+            return;
+        }
+        self.reset(target, now.plus_millis(ITSELF_AGAIN_MS));
+        if let Some(seed) = self.seeds.get_mut(&on) {
             seed.reached = Some(self.me);
         }
     }
@@ -155,6 +159,9 @@ impl Connections {
             return;
         };
         seed.reached = Some(peer);
+        if let Some(schedule) = self.targets.get_mut(&target) {
+            schedule.has_linked = true;
+        }
         let (_, attachment) = on;
         self.rerouted(surroundings);
         if let Some(link) = link_to(surroundings.links, PeerOn { peer, attachment }) {
@@ -492,7 +499,7 @@ impl Connections {
     fn forget_dials(&mut self, now: Time, known: &Known) {
         let attached = known.attached();
         self.last_dialed.retain(|target, at| {
-            attached.contains(&target.attachment()) || now.millis_since(*at) < DETACHED_DIALS_MS
+            attached.contains(&target.attachment()) || now.millis_since(*at) < DETACHED_MS
         });
     }
 
@@ -809,7 +816,13 @@ impl Connections {
                 DialTarget::Peer(_) | DialTarget::Static { .. } => CandidateState::NotSelected,
             };
         };
+        let is_itself = matches!(
+            target,
+            DialTarget::Static { id, attachment }
+                if self.seeds.get(&(id, attachment)).is_some_and(|seed| seed.reached == Some(self.me))
+        );
         self.held(target, known, links)
+            .or(is_itself.then_some(CandidateState::NotSelected))
             .unwrap_or_else(|| CandidateState::Waiting {
                 retry_in: Duration::from_millis(schedule.next_attempt.millis_since(now)),
             })
@@ -864,8 +877,7 @@ impl Connections {
         if is_linked {
             return Some(CandidateState::Linked);
         }
-        let itself = seed.reached == Some(self.me);
-        (itself || seed.has_path).then_some(CandidateState::NotSelected)
+        seed.has_path.then_some(CandidateState::NotSelected)
     }
 
     fn is_dialable(&self, peer: PeerOn, known: &Known, links: &Links) -> bool {

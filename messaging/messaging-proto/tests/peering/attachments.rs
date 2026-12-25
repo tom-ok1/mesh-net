@@ -902,6 +902,29 @@ fn a_run_with_a_clock_set_back_is_dialed_soon() -> TestResult {
     Ok(())
 }
 
+/// The statements of one old run, each with another address, are played again in their
+/// order. Only the first of them, as that of a run never heard, brings a dial forward.
+#[test]
+fn one_old_run_played_again_does_not_hurry_the_dials() -> TestResult {
+    let dials = |plays: bool| -> TestResult<usize> {
+        let mut d = Listener::new()?;
+        d.hears((31, 1_000, "new"), 1)?;
+        d.wait(60 * 60_000)?;
+        d.dialed.clear();
+        for nth in 0..400 {
+            if plays {
+                let addr = if nth % 2 == 0 { "old a" } else { "old b" };
+                d.hears((1, 10 + nth, addr), 1)?;
+            }
+            d.wait(1_490)?;
+        }
+        Ok(d.rounds().len())
+    };
+    let (quiet, played) = (dials(false)?, dials(true)?);
+    assert!(played <= quiet + 12, "{quiet} rounds, {played} when played");
+    Ok(())
+}
+
 /// Each run is remembered for a day from its own last statement.
 #[test]
 fn a_run_is_forgotten_a_day_after_its_last_statement() -> TestResult {
@@ -1188,7 +1211,18 @@ fn a_seed_that_was_the_node_itself_is_dialed_soon_from_its_other_attachments() -
     }
     let moved = 2 * 60 * 60 * 1_000;
     let often = CONFIG.probe_max_ms + 100;
-    let itself = fails_seeds(&mut d, 0, moved, ATTACHMENT2);
+    let mut itself = Vec::new();
+    for ms in (0..=moved).step_by(100) {
+        d.handle_timeout(at(ms));
+        for target in static_dials(&drain(&mut d)) {
+            if target == at_seed(seed) {
+                reach_itself(&mut d, ms, target);
+            } else {
+                d.dial_failed(at(ms), target);
+                itself.push(ms);
+            }
+        }
+    }
     assert!(longest_gap(&itself) > Some(often), "{itself:?}");
 
     d.attachment_up(at(moved), ATTACHMENT, addrs("another")?);
@@ -1329,6 +1363,29 @@ fn a_seed_is_dialed_often_where_it_answered_before() -> TestResult {
     let dialed = fails_seeds(&mut d, 60_000, 60 * 60 * 1_000, ATTACHMENT2);
     let longest = longest_gap(&dialed);
     assert!(longest <= Some(CONFIG.probe_max_ms + 100), "{longest:?}");
+    Ok(())
+}
+
+/// A seed that closed the dial because the two were linked has answered there as well.
+#[test]
+fn a_seed_is_dialed_often_where_it_closed_a_dial_before() -> TestResult {
+    let mut d = peering_side(2, &[1, 2])?;
+    d.routed_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
+    let seed = d.add_static(Time::ZERO);
+    drain(&mut d);
+    let kind = LinkKind::Dialed(at_seed(seed));
+    assert!(d.link_up(Time::ZERO, link(1), id(1), ATTACHMENT, kind));
+    d.link_adjacent(Time::ZERO, link(1));
+    assert!(d.link_up(Time::ZERO, link(2), id(1), ATTACHMENT2, LinkKind::Accepted));
+    d.link_adjacent(Time::ZERO, link(2));
+    d.dial_closed(Time::ZERO, seed_there(seed), 1);
+    d.link_down(at(60_000), link(2));
+    let dialed = fails_seeds(&mut d, 60_000, 60 * 60 * 1_000, ATTACHMENT2);
+    let longest = longest_gap(&dialed);
+    assert!(
+        longest.is_some() && longest <= Some(CONFIG.probe_max_ms + 100),
+        "{longest:?}"
+    );
     Ok(())
 }
 
@@ -1532,6 +1589,36 @@ fn a_seed_that_is_the_node_itself_is_known_from_a_dial_that_was_closed_too() -> 
     d.dial_closed(at(10), at_seed(seed), 1);
     let held = run(&mut d, at(10), at(60_000), 100);
     assert_eq!(static_dials(&held), []);
+    Ok(())
+}
+
+/// Where a dial leads can change without a change here: a forwarded port goes to another
+/// node, or somebody on the path sent the node its own packets for a while. So a seed that was
+/// the node itself is dialed again after ten minutes, and not before.
+#[test]
+fn a_seed_that_was_the_node_itself_is_dialed_again_after_ten_minutes() -> TestResult {
+    for closed in [false, true] {
+        let mut d = peering_side(1, &[1, 2])?;
+        let seed = d.add_static(Time::ZERO);
+        assert_eq!(static_dials(&drain(&mut d)), [at_seed(seed)]);
+        let ten_minutes = 600_000;
+        for round in 0..3 {
+            let now = round * ten_minutes;
+            if closed {
+                d.dial_closed(at(now), at_seed(seed), 1);
+            } else {
+                reach_itself(&mut d, now, at_seed(seed));
+            }
+            let next = now + ten_minutes;
+            let before = run(&mut d, at(now), at(next - 100), 100);
+            assert_eq!(static_dials(&before), [], "{round}, closed: {closed}");
+            d.handle_timeout(at(next));
+            assert_eq!(static_dials(&drain(&mut d)), [at_seed(seed)], "{round}");
+        }
+        let now = 3 * ten_minutes;
+        let kind = LinkKind::Dialed(at_seed(seed));
+        assert!(d.link_up(at(now), link(1), id(2), ATTACHMENT, kind));
+    }
     Ok(())
 }
 
