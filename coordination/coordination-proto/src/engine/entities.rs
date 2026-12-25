@@ -7,11 +7,14 @@ use crate::wire::{Entity, MAX_ACCEPTS};
 use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 use std::collections::BTreeMap;
 
+mod records;
+use records::Records;
+
 #[derive(Debug)]
 pub(super) struct Entities {
     me: NodeId,
     next_version: u64,
-    records: BTreeMap<EntityId, EntityRecord>,
+    records: Records,
     subscriptions: BTreeMap<Pattern, usize>,
 }
 impl Entities {
@@ -19,7 +22,7 @@ impl Entities {
         Self {
             next_version: epoch.saturating_mul(1000),
             me,
-            records: BTreeMap::new(),
+            records: Records::default(),
             subscriptions: BTreeMap::new(),
         }
     }
@@ -80,8 +83,8 @@ impl Entities {
             .push_back(Output::Unsubscribe(pattern.clone()));
         let me = self.me;
         let subscriptions = &self.subscriptions;
-        self.records.retain(|id, record| {
-            record.owner == me || subscriptions.keys().any(|p| p.matches(id.topic()))
+        self.records.retain(|record| {
+            record.owner == me || subscriptions.keys().any(|p| p.matches(record.id.topic()))
         });
     }
 
@@ -99,7 +102,7 @@ impl Entities {
     }
 
     pub(super) fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
-        self.records.values().filter(move |r| r.expires_at > now)
+        self.records.iter().filter(move |r| r.expires_at > now)
     }
 
     pub(super) fn publish_entity(
@@ -132,7 +135,7 @@ impl Entities {
             expires_at: now.plus_millis(entity.lifetime_ms),
             entity,
         };
-        self.records.insert(record.id.clone(), record.clone());
+        self.records.insert(record.clone());
         effects.outputs.push_back(Output::Publish {
             topic: record.id.topic().clone(),
             payload,
@@ -193,29 +196,21 @@ impl Entities {
             expires_at: now.plus_millis(entity.lifetime_ms),
             entity,
         };
-        self.records.insert(record.id.clone(), record.clone());
+        self.records.insert(record.clone());
         effects.event(Event::EntityChanged(record));
     }
 
     #[must_use]
     pub(super) fn entity_timeout(&self) -> Option<Time> {
-        self.records.values().map(|r| r.expires_at).min()
+        self.records.next_expiry()
     }
 
     pub(super) fn expire_entities(&mut self, effects: &mut Effects, now: Time) {
-        let expired: Vec<EntityId> = self
-            .records
-            .iter()
-            .filter(|(_, r)| r.expires_at <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            if let Some(record) = self.records.remove(&id) {
-                effects.event(Event::EntityExpired {
-                    id,
-                    owner: record.owner,
-                });
-            }
+        while let Some(record) = self.records.take_expired(now) {
+            effects.event(Event::EntityExpired {
+                id: record.id,
+                owner: record.owner,
+            });
         }
     }
 }

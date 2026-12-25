@@ -170,6 +170,23 @@ fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock()
 }
 
 #[test]
+fn an_update_moves_the_time_its_entity_expires_and_a_forgotten_one_has_none() -> TestResult {
+    let mut owner = engine(2);
+    let mut receiver = engine(1);
+    for (now, lifetime_ms, expires_at) in [(0, 1_000, 1_000), (500, 1_000, 1_500), (600, 300, 900)]
+    {
+        owner.publish_entity(at(now), new_entity("x", lifetime_ms, Vec::new())?)?;
+        for (t, p) in published(&mut owner) {
+            receiver.handle_published(at(now), node(2), &t, &p);
+        }
+        assert_eq!(receiver.poll_timeout(), Some(at(expires_at)));
+    }
+    receiver.unsubscribe(&pattern("**")?);
+    assert_eq!(receiver.poll_timeout(), None);
+    Ok(())
+}
+
+#[test]
 fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     let mut e = owner().unwrap();
     let mut author = engine(1);
