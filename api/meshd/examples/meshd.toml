@@ -1,8 +1,8 @@
 # meshd's configuration file: `meshd run --config <this file>`.
 #
 # Every key is optional and is written here at its default, so removing a line
-# changes nothing, but for the group of each socket, which has none and is shown
-# in a comment. The five under [node] that have no default (seed_file, listen,
+# changes nothing, but for the group of each socket and the interfaces, which have
+# none and are shown in comments. The five under [node] that have no default (seed_file, listen,
 # socket, mesh, issuer) and the socket under [admin] must be given here or as a
 # flag, and the two written here for mesh and issuer are examples. A flag wins over this file;
 # --member, --members-file and --dial add to its lists. A key meshd does not know is an error:
@@ -15,7 +15,11 @@
 # meshd runs as should be able to read. `meshd keygen --out <file>` makes one and
 # prints its public key; `meshd public-key --seed-file <file>` prints it again.
 seed_file = "/var/lib/meshd/seed"
-# The QUIC address other nodes link to. [::] takes IPv4 as well.
+# The QUIC address other nodes link to. [::] is every address of every interface, IPv4 as
+# well; on an IPv4 address, or on one IPv6 address that is not link-local, the node finds
+# no one by multicast. Each interface gets a socket of its own on the port, bound to it,
+# also when this is one address of one interface: on Linux that needs 5.7 or later, or the
+# capability CAP_NET_RAW.
 listen = "[::]:7300"
 # The Unix domain socket applications call the node on, for its entities and
 # tasks (mesh.v1.Mesh in mesh.proto). It must not exist when meshd starts;
@@ -39,11 +43,29 @@ issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 #   members_files = ["/etc/meshd/members"]
 members = []
 members_files = []
-# Addresses to keep a link to whether or not discovery finds them, such as a
-# node across a router. They are dialed again at the pace of backoff_min_ms,
-# backoff_max_ms, probe_max_ms and stable_link_ms under [discovery]:
-#   dial = ["192.0.2.10:7300", "[2001:db8::10]:7300"]
-dial = []
+
+# The interfaces of the machine. The node uses every one, as they come and go: it finds
+# the nodes near each by IPv6 multicast, holds a link to a node over each interface the
+# two share, and sends over the links whose costs add up to the least. An entry is only
+# for an interface to leave out or to use less:
+#   [[interface]]
+#   name = "docker*"
+#   use = false
+#   [[interface]]
+#   name = "veth*"
+#   use = false
+#   [[interface]]
+#   name = "wwan*"
+#   extra_cost = 50
+# name: the interface, where * stands for any part of a name. The first entry that
+# matches an interface counts, so one list may serve every machine.
+# use: true when left out. false for an interface that leads to no other node, such as
+# those of containers: no socket, no multicast and no link on it.
+# extra_cost: 0 to 1000, added to the cost of each link on the interface, for one to use
+# only when others are worse, such as a metered one. The cost itself is measured from the
+# round trip of the link: 10 up to 8 ms, 24 around 50 ms, 40 around 100 ms, 520 above a
+# second. It does not know how much more a link could carry.
+# Loopback is used, but the node looks for no one there unless an entry names it in full.
 
 [admin]
 # The Unix domain socket the operator calls the node on (mesh.admin.v1.Admin in
@@ -57,22 +79,30 @@ socket = "/run/meshd/admin.sock"
 #   group = "mesh-admin"
 
 [discovery]
-# Find neighbours on every interface but loopback, by IPv6 link-local multicast.
-# With false the node links only to `dial` and to whoever dials it.
+# Whether the node finds the nodes near each interface by IPv6 link-local multicast. With
+# false it starts from its seeds and from whoever dials it. --discover and --no-discover
+# win over it.
 enabled = true
+# Addresses of nodes to start from, for what multicast does not cross: a cellular or a
+# satellite network, a tunnel, another segment. One node that answers is enough, since the
+# others are learnt from it; more keep the way in while one is down. Each is dialed from
+# every interface while the node has no path to it there, down to once in ten minutes where
+# it never answered while it does from another. This node may be among them:
+#   seeds = ["10.20.0.1:7300", "[2001:db8::1]:7300"]
+seeds = []
 # Which neighbours the node links to. "fixed" links to the first max_neighbors.
 # "adaptive" links to everyone while at most 7 nodes are in reach. Among more it
 # dials nodes it has not tried yet first, those without a route before the rest,
 # and gives up a link when both ends agree that short detours remain even if any
-# one node on them fails. It ignores max_neighbors, and interface_preference when
-# it gives up a link: traffic can move from a wire to a detour over radio.
-# Where nodes move, set fast_contacts under [protocol] as well.
-# A node from before this setting rejects the Hellos that offer to give up a
-# link: upgrade every node first.
-topology = "fixed"
-# With "fixed": the most nodes this one keeps a link to, whether or not discovery is enabled.
-# Links beyond it are refused, first come first served; the addresses of `dial`
-# are counted and never refused.
+# one node on them fails. It ignores max_neighbors. A detour counts only when it changes
+# interface inside no node, so the nodes of a radio stay connected by radio links.
+# Nodes that start from seeds learn of every other at once: with "fixed" the first ones
+# fill each other's max_neighbors and the rest stay alone, so keep "adaptive" where there
+# are more nodes than that.
+topology = "adaptive"
+# With "fixed": the most nodes this one keeps a link to on each interface, whether or not
+# it found them there. Links beyond it are refused, first come first served; seeds are
+# counted and never refused.
 max_neighbors = 10
 # How often the node announces itself on each interface.
 announce_interval_ms = 5000
@@ -82,17 +112,17 @@ startup_interval_ms = 250
 # How long a neighbour that is not linked is remembered without an announcement;
 # at least two announce intervals.
 expiry_ms = 15000
-# The shortest and the longest delay before a neighbour or an address of `dial`
-# is dialed again. A link that goes down young doubles the delay, up to the
+# The shortest and the longest delay before a neighbour or a seed is dialed
+# again. A link that goes down young doubles the delay, up to the
 # longest, so a flapping link is dialed ever more rarely. A neighbour that could
-# not be reached doubles it and is tried again at once when it announces itself.
-# An address of `dial` whose handshake failed for a key, its own or this node's,
+# not be reached doubles it and is tried again at once when it announces itself; one
+# known only from what the others say is tried ever more rarely, up to every 10 minutes.
+# A seed whose handshake failed for a key, its own or this node's,
 # waits the longest each time. The first must be positive and the second no
 # shorter.
 backoff_min_ms = 500
 backoff_max_ms = 30000
-# The longest delay before an address of `dial` that could not be reached is
-# tried again: each failure doubles the delay up to this, so a dead address is
+# The longest delay before a seed that could not be reached is tried again: each failure doubles the delay up to this, so a dead address is
 # dialed about once in this long and its link is back within this long of the
 # address. An interface that comes up or changes its addresses tries it again
 # at once. At least backoff_min_ms, which probes as often as the shortest delay
@@ -141,9 +171,10 @@ link_publish_bytes = 1048576
 # announced as poor, and routes prefer up to four good hops to one poor one.
 # A route keeps its next hop while no shorter one exists, and unchanged
 # statements are renewed at moments spread between the nodes. It costs more
-# traffic. A node from before this setting rejects the statements of a node that
-# has a poor link: upgrade every node, then turn it on on every node.
-# Until both ends of a link have it on, that link goes up and down.
+# traffic. Set it alike on every node: until both ends of a link have it on, that
+# link goes up and down. Leave it off where a link loses packets over a long
+# path, such as a cellular or a satellite one: a packet sent again reads as silence,
+# routes keep moving, and messages are lost meanwhile.
 fast_contacts = false
 
 [link]
@@ -152,20 +183,6 @@ fast_contacts = false
 # A link carries at most this much a round trip, so a fast path with a long
 # delay needs at least its rate times its round trip.
 send_window = 1048576
-# A preference for each interface, by name, higher first: of the links to one
-# neighbour, the one over the interface of the highest preference carries what
-# waits for the neighbour. Each end picks for what it sends from its own list.
-# An interface not listed has 0, so a negative number ranks below it. Only a
-# link between IPv6 link-local addresses, as discovery makes, knows its
-# interface; a link to an IPv4, a global or a loopback address has 0 whatever
-# is listed. Discovery dials a neighbour again over an interface it hears the
-# neighbour on when its own list ranks that interface above every link it has
-# to the neighbour, and keeps those links to fall back on. A publish the old
-# link was still carrying when the new one takes over arrives late and out of
-# order. A name is looked up as each interface and each link comes up, so an
-# interface that is made again keeps its preference:
-#   interface_preference = { eth0 = 10, wlan0 = 1 }
-interface_preference = {}
 
 [log]
 # What to log on stderr, as RUST_LOG takes it: "info", "meshd=debug,warn",

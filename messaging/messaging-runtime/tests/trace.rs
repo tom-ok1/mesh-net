@@ -9,18 +9,18 @@ pub mod net;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use messaging_link::{LaneSender, NoBeacon, Transport};
+use messaging_link::{AttachmentId, LaneSender, NoBeacon, Transport};
 use messaging_proto::{Config, Core, MAX_PENDING_REQUESTS, PeeringConfig};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Payload, Publish, PublishBody, Signature};
 use model::{ChannelId, IncomingEvent as Event, NodeId, Pattern, Topic};
-use model_testkit::capture::{Capture, Seen, SpanSeen};
+use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
 use model_testkit::running::Running;
 use tracing::Level;
 
 use crate::net::{
-    FAST_PEERING, MESH_PROTO, MemTransport, Nodes, QUIET_PROTO, TestResult, cut, data_len,
-    fail_dialed_sends_over, hold_messages_over, stall_dialed_links_of,
+    FAST_PEERING, MESH_PROTO, MemTransport, Nodes, Place, QUIET_PROTO, TestResult, cut, data_len,
+    fail_dialed_sends_over, hold_messages_over, seeds, stall_dialed_links_of,
 };
 
 /// What the spans of the runtime say about where a span or an event was.
@@ -66,7 +66,7 @@ impl Plan {
         &self,
         i: usize,
         dial: Vec<usize>,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         self.plain_with(i, dial, self.config)
     }
 
@@ -75,12 +75,12 @@ impl Plan {
         i: usize,
         dial: Vec<usize>,
         config: Config,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         let (runtime, _) = LinkRuntime::new(
             self.core(i, config, FAST_PEERING)?,
             self.nodes.transport(i)?,
             NoBeacon::default(),
-            dial,
+            seeds(dial),
             RuntimeConfig::default(),
         );
         Ok(runtime)
@@ -91,7 +91,7 @@ impl Plan {
         &self,
         i: usize,
         max_neighbors: usize,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<Place>>> {
         let config = PeeringConfig {
             max_neighbors,
             ..FAST_PEERING
@@ -495,7 +495,11 @@ async fn a_frame_that_does_not_decode_warns_inside_the_span_of_its_link() -> Tes
     let mut running = Running::default();
     running.start(Box::new(plan.plain(0, Vec::new())?));
     let impostor = plan.nodes.transport(1)?;
-    let mut link = impostor.connect(&0).await?;
+    let here = Place {
+        over: AttachmentId::ONLY,
+        node: 0,
+    };
+    let mut link = impostor.connect(&here).await?;
     running.advance(100).await?;
     link.sender.send(vec![0xff, 0x00]).await?;
     running.advance(100).await?;
@@ -1035,6 +1039,8 @@ async fn a_link_refused_at_the_neighbour_limit_warns_and_the_refused_end_closes(
     Ok(())
 }
 
+/// The first failure warns, and those after it say the same at DEBUG: a seed is dialed again
+/// from every interface for as long as it does not answer there.
 #[tokio::test(start_paused = true)]
 async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestResult {
     let (capture, _guard) = Capture::install();
@@ -1046,9 +1052,11 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
     let seen = capture.seen();
     let failed: Vec<_> = seen.events_saying("dial failed").collect();
     assert!(failed.len() >= 2, "the dial was not retried: {failed:?}");
-    for event in failed {
-        assert_eq!(event.level, Level::WARN);
+    for (time, event) in failed.into_iter().enumerate() {
+        let level = if time == 0 { Level::WARN } else { Level::DEBUG };
+        assert_eq!(event.level, level, "failure {time} of one address");
         assert_eq!(event.field("reason"), Some("transport"));
+        assert!(event.field("error").is_some(), "{event:?}");
         let dial = &seen.spans[event.span.expect("a failed dial outside any span")];
         assert_eq!((dial.name, dial.field("source")), ("dial", Some("static")));
         assert!(dial.closed, "a failed dial kept its span open");
@@ -1057,6 +1065,36 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
             Some(plan.nodes.ids[0].to_string().as_str())
         );
     }
+    Ok(())
+}
+
+/// An address that answered and stops answering is news again.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_fails_after_a_link_was_up_warns_again() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, MESH_PROTO)?;
+    let peer = plan.nodes.ids[1];
+    let mut running = Running::default();
+    running.start(Box::new(plan.plain(0, vec![1])?));
+    let linked = |s: &model::Status| s.adjacent.contains(&peer);
+    for _ in 0..2 {
+        running.start(Box::new(plan.plain(1, Vec::new())?));
+        assert!(running.advance_until(0, 20_000, linked).await?);
+        running.stop_last();
+        running.advance(10_000).await?;
+    }
+
+    let seen = capture.seen();
+    let warned: Vec<_> = seen
+        .events
+        .iter()
+        .filter(|e| ["dial failed", "link up", "link down"].contains(&e.message()))
+        .filter(|e| seen.node_of(e.span) == Some(plan.nodes.ids[0].to_string().as_str()))
+        .filter(|e| e.level != Level::DEBUG)
+        .map(EventSeen::message)
+        .collect();
+    let each_time = ["link up", "link down", "dial failed"];
+    assert_eq!(warned, [each_time, each_time].concat());
     Ok(())
 }
 

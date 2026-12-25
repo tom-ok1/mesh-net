@@ -1,6 +1,6 @@
 ---
 name: adversarial-review
-description: Verify a diff against its promises, PASS, FAIL or UNKNOWN each, and report only findings proven by a failing test, a simulation seed, a fuzz input or a command transcript. Use before opening a risky PR (CLAUDE.md says which), or when asked to review a change. Works the same from Claude Code (via the adversary subagent) and Codex.
+description: Verify a diff against its promises, PASS, FAIL or UNKNOWN each, and report only findings proven by a failing test, a simulation seed, a fuzz input or a command transcript. Use before pushing a risky change to main or opening its PR (CLAUDE.md says which), or when asked to review a change. Works the same from Claude Code (via the adversary subagent) and Codex.
 ---
 
 # adversarial-review
@@ -12,13 +12,13 @@ it), or UNKNOWN (you could not test it; say what would).
 
 ## Inputs
 
-The whole pull request, from its merge base with main to its head
-(`git diff $(git merge-base origin/main HEAD)...HEAD` unless told otherwise), its description,
-and its commit messages.
+The whole change, from its merge base with origin/main to its head
+(`git diff $(git merge-base origin/main HEAD)...HEAD` unless told otherwise), its commit
+messages, and the description of its pull request if it has one.
 
 Never review the last commits alone against the commit before them. A base that already holds
-part of the pull request hides what that part broke. If the caller names a narrower range,
-review it and say in the report which commits of the pull request you did not see.
+part of the change hides what that part broke. If the caller names a narrower range,
+review it and say in the report which commits of the change you did not see.
 
 A review covers the head it ran at. Commits added afterwards have not been reviewed.
 
@@ -35,6 +35,8 @@ A review covers the head it ran at. Commits added afterwards have not been revie
 3. Untrusted input: malformed frames, truncated buffers, huge lengths, duplicated or replayed messages.
 4. Ordering: messages or events arriving reordered, duplicated, dropped, or across a partition.
 5. Identity: a peer that is not who it claims to be, or a one-sided trust assertion.
+   docs/SECURITY.md says what is kept and from whom. Breaking a line of "What is kept" is a
+   finding; what it lists as not kept is not one, unless the change claims otherwise.
 6. Resource use: unbounded queues, maps or retries driven by remote peers.
 7. Boundaries: does the change smuggle I/O, time or randomness into a pure crate,
    or a concrete link above messaging-link? (arch-check should catch it; check anyway.)

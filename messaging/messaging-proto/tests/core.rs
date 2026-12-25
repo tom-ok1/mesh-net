@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreOutput, Diagnostic, Dial, DialTarget, LIVENESS, LinkKind,
-    PeeringConfig, Preference, Refused, Run, StaticId, Time,
+    AttachmentId, Config, Core, CoreConfig, CoreOutput, Diagnostic, Dial, DialTarget, ExtraCost,
+    LIVENESS, LinkKind, PeeringConfig, Refused, Run, StaticId, Time,
 };
-use messaging_wire::{MAX_NEIGHBORS, MeshId, NodeId};
+use messaging_wire::{AddrList, MAX_NEIGHBORS, MeshId, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -56,9 +56,7 @@ fn a_link_id_is_never_given_twice() -> TestResult {
     let mut now = Time::ZERO;
     for round in 0..50u64 {
         now = now.plus_millis(round);
-        if let Ok((link, _)) =
-            core.link_up(now, &peer, None, Preference::default(), LinkKind::Accepted)
-        {
+        if let Ok((link, _)) = core.link_up(now, &peer, AttachmentId::ONLY, LinkKind::Accepted) {
             assert!(given.insert(link), "link {link:?} given twice");
             if round % 2 == 0 {
                 core.link_down(now, link);
@@ -92,8 +90,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
             core.link_up(
                 Time::ZERO,
                 &public_key([seed; 32]),
-                None,
-                Preference::default(),
+                AttachmentId::ONLY,
                 LinkKind::Accepted
             )
             .is_ok()
@@ -104,13 +101,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
     let peer = core.membership().node_of(&third).ok_or("4 is no member")?;
 
     assert_eq!(
-        core.link_up(
-            Time::ZERO,
-            &third,
-            None,
-            Preference::default(),
-            LinkKind::Accepted
-        ),
+        core.link_up(Time::ZERO, &third, AttachmentId::ONLY, LinkKind::Accepted),
         Err(Refused::NeighbourLimit { peer })
     );
     let outputs: Vec<CoreOutput> = std::iter::from_fn(|| core.poll_output()).collect();
@@ -121,8 +112,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
         core.link_up(
             Time::ZERO,
             &public_key([9; 32]),
-            None,
-            Preference::default(),
+            AttachmentId::ONLY,
             LinkKind::Accepted
         ),
         Err(Refused::Untrusted)
@@ -150,8 +140,7 @@ fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestRes
         .link_up(
             Time::ZERO,
             &public_key([2; 32]),
-            None,
-            Preference::default(),
+            AttachmentId::ONLY,
             LinkKind::Accepted,
         )
         .map_err(|refused| format!("{refused:?}"))?;
@@ -196,11 +185,13 @@ fn a_static_dial_refused_at_the_wire_limit_waits_before_the_next_try() -> TestRe
         },
         Time::ZERO,
     )?;
+    let nothing = AddrList::default;
+    let on = AttachmentId::from_raw(1);
+    core.attachment_up(Time::ZERO, on, nothing(), nothing(), ExtraCost::default());
     let connect = |core: &mut Core, now: Time, member: u16, id: StaticId| {
-        let kind = LinkKind::Dialed(DialTarget::Static(id));
+        let kind = LinkKind::Dialed(DialTarget::Static { id, attachment: on });
         let key = public_key(seed_of(member));
-        core.link_up(now, &key, None, Preference::default(), kind)
-            .is_ok()
+        core.link_up(now, &key, on, kind).is_ok()
     };
     for member in 1..=limit {
         let id = core.add_static(Time::ZERO);
@@ -214,7 +205,7 @@ fn a_static_dial_refused_at_the_wire_limit_waits_before_the_next_try() -> TestRe
             core.handle_timeout(now);
         }
         while let Some(output) = core.poll_output() {
-            if matches!(output, CoreOutput::Dial(Dial::Static(id)) if id == extra) {
+            if matches!(output, CoreOutput::Dial(Dial::Static { id, .. }) if id == extra) {
                 assert!(dials < 100, "{dials} dials by {now:?}");
                 dials += 1;
                 assert!(!connect(&mut core, now, limit + 1, extra));

@@ -1,8 +1,9 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use model::{AttachmentId, LinkSample, NodeId, Preference};
+pub use model::{AttachmentId, ExtraCost, LinkSample, NodeId};
 
 pub const MAX_MESSAGE_LEN: usize = 65_535;
 
@@ -33,6 +34,7 @@ impl fmt::Debug for PeerKey {
 pub struct LinkError {
     kind: LinkErrorKind,
     source: Option<Box<dyn Error + Send + Sync>>,
+    reached: Option<PeerKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,11 @@ pub enum LinkErrorKind {
 impl LinkError {
     #[must_use]
     pub fn new(kind: LinkErrorKind) -> Self {
-        Self { kind, source: None }
+        Self {
+            kind,
+            source: None,
+            reached: None,
+        }
     }
 
     #[must_use]
@@ -58,12 +64,26 @@ impl LinkError {
         Self {
             kind,
             source: Some(source.into()),
+            reached: None,
+        }
+    }
+
+    #[must_use]
+    pub fn reaching(self, peer: PeerKey) -> Self {
+        Self {
+            reached: Some(peer),
+            ..self
         }
     }
 
     #[must_use]
     pub fn kind(&self) -> LinkErrorKind {
         self.kind
+    }
+
+    #[must_use]
+    pub fn reached(&self) -> Option<PeerKey> {
+        self.reached
     }
 }
 
@@ -130,8 +150,7 @@ pub trait LinkReceiver: Send + 'static {
 
 pub struct Link<S, R> {
     pub peer: PeerKey,
-    pub attachment: Option<AttachmentId>,
-    pub preference: Preference,
+    pub attachment: AttachmentId,
     pub sender: S,
     pub receiver: R,
 }
@@ -149,9 +168,17 @@ pub trait Transport: Send + Sync + 'static {
     type Sender: LinkSender;
     type Receiver: LinkReceiver;
 
+    fn over(&self, _attachment: AttachmentId, addr: &Self::Addr) -> Self::Addr {
+        addr.clone()
+    }
+
     fn accept(
         &self,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
+
+    fn knocked(&self) -> impl Future<Output = AttachmentId> + Send {
+        std::future::pending()
+    }
 
     fn connect(
         &self,
@@ -195,7 +222,8 @@ pub enum BeaconEvent {
     AttachmentUp {
         attachment: AttachmentId,
         addrs: Vec<Vec<u8>>,
-        preference: Preference,
+        routable: Vec<Vec<u8>>,
+        extra_cost: ExtraCost,
     },
     AttachmentDown {
         attachment: AttachmentId,
@@ -220,12 +248,14 @@ pub trait Beacon: Send + Sync + 'static {
 
 pub struct NoBeacon<A> {
     addr: std::marker::PhantomData<fn() -> A>,
+    reported: AtomicBool,
 }
 
 impl<A> Default for NoBeacon<A> {
     fn default() -> Self {
         Self {
             addr: std::marker::PhantomData,
+            reported: AtomicBool::new(false),
         }
     }
 }
@@ -252,6 +282,14 @@ impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
     }
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
-        std::future::pending().await
+        if self.reported.swap(true, Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
+        Ok(BeaconEvent::AttachmentUp {
+            attachment: AttachmentId::ONLY,
+            addrs: Vec::new(),
+            routable: Vec::new(),
+            extra_cost: ExtraCost::default(),
+        })
     }
 }

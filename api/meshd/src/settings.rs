@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use coordination_node::{
     Discovery, MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig,
-    public_key,
+    Unheard, public_key,
 };
 
 use crate::{Failure, Group, keys, members};
@@ -21,7 +21,7 @@ pub struct Layer {
     pub issuer: Option<[u8; 32]>,
     pub members: Vec<MemberRecord>,
     pub members_files: Vec<PathBuf>,
-    pub dial: Vec<SocketAddr>,
+    pub seeds: Vec<SocketAddr>,
     pub discover: Option<bool>,
     pub log_filter: Option<LogFilter>,
     pub log_format: Option<LogFormat>,
@@ -55,7 +55,7 @@ impl Layer {
             issuer: self.issuer.or(below.issuer),
             members: append(below.members, self.members),
             members_files: append(below.members_files, self.members_files),
-            dial: append(below.dial, self.dial),
+            seeds: append(below.seeds, self.seeds),
             discover: self.discover.or(below.discover),
             log_filter: self.log_filter.or(below.log_filter),
             log_format: self.log_format.or(below.log_format),
@@ -87,7 +87,7 @@ pub struct Run {
     pub log_format: LogFormat,
     pub metrics: Option<SocketAddr>,
     pub quic: QuicConfig,
-    pub dial: Vec<SocketAddr>,
+    pub seeds: Vec<SocketAddr>,
     pub discovery: Discovery,
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
@@ -166,6 +166,11 @@ impl SocketConfig {
 }
 
 impl Run {
+    #[must_use]
+    pub fn unheard(&self) -> Option<Unheard> {
+        Unheard::on(self.quic.listen, &self.discovery)
+    }
+
     pub fn seed(&self) -> Result<([u8; 32], Option<u32>), Failure> {
         let seed = keys::read_seed(&self.seed_file)?;
         Ok((seed, keys::exposed(&self.seed_file)))
@@ -239,8 +244,8 @@ mod tests {
             log_format: LogFormat::Text,
             metrics: None,
             quic: QuicConfig::new("127.0.0.1:0".parse().unwrap()),
-            dial: Vec::new(),
-            discovery: Discovery::Off,
+            seeds: Vec::new(),
+            discovery: Discovery::None,
             neighbours: PeeringConfig::default(),
             protocol: ProtocolConfig::default(),
             runtime: RuntimeConfig::default(),

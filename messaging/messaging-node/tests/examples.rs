@@ -1,7 +1,7 @@
 use messaging_link_memory::{RadioBeacon, RadioTransport};
 use messaging_node::{
-    DEFAULT_BEACON_PORT, InterfaceSelection, Issuer, LinkBeacon, MeshConfig, MeshId, NodeId,
-    QuicConfig, Raw, RawTransport, StartError, Topic, link_local, no_beacon, public_key, start,
+    DEFAULT_BEACON_PORT, Issuer, LinkBeacon, MeshConfig, MeshId, NodeId, QuicConfig, Raw,
+    RawTransport, StartError, Topic, link_local, no_beacon, public_key, start,
 };
 
 async fn start_a_quic_node_that_subscribes_publishes_and_awaits_an_event()
@@ -15,7 +15,7 @@ async fn start_a_quic_node_that_subscribes_publishes_and_awaits_an_event()
     ];
     let config = MeshConfig::new(seed, mesh, issuer.public_key(), members);
     let quic = QuicConfig::new("[::]:7300".parse()?);
-    let beacon = link_local(InterfaceSelection::All, DEFAULT_BEACON_PORT);
+    let beacon = link_local(DEFAULT_BEACON_PORT);
     let started = start(&config, quic, Vec::new(), beacon)?;
     let mut node = started.node;
     node.subscribe("drone**".parse()?)?;
@@ -71,6 +71,7 @@ async fn a_new_quic_config_dials_no_one() -> Result<(), Box<dyn std::error::Erro
     let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
     let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
     let quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    assert_eq!(quic.interfaces, []);
     let started = start(&config, quic, Vec::new(), no_beacon)?;
     assert!(started.node.peering().is_empty());
     Ok(())

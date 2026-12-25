@@ -87,11 +87,11 @@ async fn a_dial_whose_preamble_is_lost_twice_on_a_slow_path_still_links() {
     let toward_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let toward_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = toward_a.local_addr().unwrap();
-    let b = acceptor.local_addr().unwrap();
+    let b = acceptor.local_addr();
     let linked = tokio::time::timeout(PATIENCE, async {
         tokio::select! {
             relayed = relay(&toward_a, &toward_b, b) => unreachable!("relay stopped: {relayed:?}"),
-            linked = async { tokio::join!(client.connect(&relay_addr), acceptor.accept()) } => linked,
+            linked = async { tokio::join!(async { client.connect(&relay_addr.into()).await }, acceptor.accept()) } => linked,
         }
     })
     .await;

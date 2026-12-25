@@ -7,9 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messaging_identity::Membership;
-use messaging_link::{Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, Transport};
+use messaging_link::{
+    Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, NodeId, PeerKey, Transport,
+};
 use messaging_link_quinn::QuinnTransport;
 use messaging_link_tls::{TlsConfigs, tls_configs};
+use messaging_testkit::members;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -21,7 +24,7 @@ const STALL: Duration = Duration::from_millis(500);
 const PATIENCE: Duration = Duration::from_secs(3);
 
 fn trusted() -> TestResult<Membership> {
-    messaging_testkit::members(&[1, 2])
+    members(&[1, 2])
 }
 
 fn raw_acceptor(seed: u8) -> TestResult<quinn::Endpoint> {
@@ -57,7 +60,7 @@ async fn the_dialer_has_its_link_only_once_it_read_the_acceptors_preamble() -> T
     let to = acceptor.local_addr()?;
     let (go, gone) = oneshot::channel();
     let dialing = async {
-        let connect = dialer.connect(&to);
+        let connect = async { dialer.connect(&to.into()).await };
         tokio::pin!(connect);
         let before = timeout(STALL, &mut connect).await;
         assert!(
@@ -84,6 +87,43 @@ async fn the_dialer_has_its_link_only_once_it_read_the_acceptors_preamble() -> T
     Ok(())
 }
 
+/// An acceptor that already has a link to the dialer closes the new one at once, before
+/// the dialer has it. TLS has shown by then who the acceptor is, and the failed dial says
+/// so. That of a stranger is still refused as untrusted.
+#[tokio::test]
+async fn a_dial_the_acceptor_closes_says_whom_it_reached() -> TestResult {
+    let dialer = QuinnTransport::bind("127.0.0.1:0".parse()?, [1; 32], &trusted()?)?;
+    let acceptor = raw_acceptor(2)?;
+    let to = acceptor.local_addr()?;
+    let closing = async {
+        let connection = acceptor.accept().await.ok_or("no dial")?.await?;
+        connection.close(1u32.into(), b"has one");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (outcome, closed) = tokio::join!(
+        timeout(PATIENCE, async { dialer.connect(&to.into()).await }),
+        closing
+    );
+    closed?;
+    let failed = outcome?.err().ok_or("the dialer took a closed link")?;
+    assert_eq!(failed.kind(), LinkErrorKind::Transport);
+    let peer = trusted()?.key_of(NodeId::from_raw(2)).ok_or("no key")?;
+    assert_eq!(failed.reached(), Some(PeerKey::from_bytes(peer)));
+
+    let stranger = QuinnTransport::bind("127.0.0.1:0".parse()?, [3; 32], &members(&[2, 3])?)?;
+    let (outcome, ()) = tokio::join!(
+        timeout(PATIENCE, async { stranger.connect(&to.into()).await }),
+        async {
+            if let Some(dial) = acceptor.accept().await {
+                drop(dial.await);
+            }
+        }
+    );
+    let refused = outcome?.err().ok_or("a stranger was taken")?;
+    assert_eq!(refused.kind(), LinkErrorKind::Untrusted);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_dialer_refuses_a_link_whose_preamble_is_another_byte() -> TestResult {
     let dialer = QuinnTransport::bind("127.0.0.1:0".parse()?, [1; 32], &trusted()?)?;
@@ -92,7 +132,7 @@ async fn a_dialer_refuses_a_link_whose_preamble_is_another_byte() -> TestResult 
     let (go, gone) = oneshot::channel();
     let _ = go.send(());
     let (outcome, held) = tokio::join!(
-        timeout(PATIENCE, dialer.connect(&to)),
+        timeout(PATIENCE, async { dialer.connect(&to.into()).await }),
         accept_and_open(&acceptor, gone, 0x00)
     );
     held?;

@@ -7,19 +7,23 @@ use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, Topic,
 };
 use model::{
-    AttachmentId, Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Preference,
+    AttachmentId, Counters, DialFailure, ExtraCost, LinkInfo, LinkStateRecord, PeerCandidate,
     RequestError, Route,
 };
 
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
-use crate::node::{self, CloseReason, LinkId, Node, Run, Sending};
+use crate::node::{self, Attached, CloseReason, LinkId, Node, Run, Sending};
 use crate::peering::{
-    Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput, StaticId,
+    Dial, DialTarget, LinkKind, PeerOn, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
+    StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreOutput {
@@ -38,7 +42,9 @@ pub enum CoreOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     Untrusted,
+    Itself,
     NeighbourLimit { peer: NodeId },
+    OtherAttachment { peer: NodeId },
 }
 
 #[derive(Debug)]
@@ -135,8 +141,7 @@ impl Core {
         &mut self,
         now: Time,
         key: &[u8; 32],
-        attachment: Option<AttachmentId>,
-        preference: Preference,
+        attachment: AttachmentId,
         kind: LinkKind,
     ) -> Result<(LinkId, NodeId), Refused> {
         let reached = self
@@ -144,8 +149,8 @@ impl Core {
             .membership()
             .node_of(key)
             .filter(|peer| match kind {
-                LinkKind::Dialed(DialTarget::Peer(target)) => *peer == target,
-                LinkKind::Dialed(DialTarget::Static(_)) | LinkKind::Accepted => true,
+                LinkKind::Dialed(DialTarget::Peer(target)) => *peer == target.peer,
+                LinkKind::Dialed(DialTarget::Static { .. }) | LinkKind::Accepted => true,
             });
         let Some(peer) = reached else {
             if let LinkKind::Dialed(target) = kind {
@@ -155,17 +160,28 @@ impl Core {
             self.settle(now);
             return Err(Refused::Untrusted);
         };
-        let id = LinkId::from_raw(self.next_link);
-        let Some(link) = self
-            .peering
-            .link_up(now, id, peer, attachment, kind, self.node.links())
-        else {
-            self.node.refused(peer);
+        if peer == self.node.node_id() {
+            if let LinkKind::Dialed(DialTarget::Static { id, attachment }) = kind {
+                self.peering.reached_itself(now, (id, attachment));
+            }
             self.settle(now);
-            return Err(Refused::NeighbourLimit { peer });
+            return Err(Refused::Itself);
+        }
+        let id = LinkId::from_raw(self.next_link);
+        let on = PeerOn { peer, attachment };
+        let taken = self.peering.link_up(now, id, on, kind, self.node.links());
+        let link = match taken {
+            Ok(link) => link,
+            Err(refused) => {
+                if matches!(refused, Refused::NeighbourLimit { .. }) {
+                    self.node.refused(peer);
+                }
+                self.settle(now);
+                return Err(refused);
+            }
         };
         self.next_link += 1;
-        self.node.link_up(now, id, link.with_preference(preference));
+        self.node.link_up(now, id, link);
         self.settle(now);
         Ok((id, peer))
     }
@@ -207,23 +223,54 @@ impl Core {
         &mut self,
         now: Time,
         attachment: AttachmentId,
-        preference: Preference,
         addrs: AddrList,
+        routable: AddrList,
+        extra_cost: ExtraCost,
     ) {
+        let attached = Attached {
+            routable: routable.clone(),
+            extra_cost,
+        };
         self.peering
-            .attachment_up(now, attachment, preference, addrs, self.node.links());
+            .attachment_up(now, attachment, addrs, routable, self.node.links());
+        self.node.attachment_up(now, attachment, attached);
         self.settle(now);
     }
 
     pub fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
         self.peering
             .attachment_down(now, attachment, self.node.links());
+        self.node.attachment_down(now, attachment);
         self.settle(now);
+    }
+
+    pub fn knocked(&mut self, now: Time, attachment: AttachmentId) {
+        self.peering.knocked(now, attachment);
     }
 
     pub fn dial_failed(&mut self, now: Time, target: DialTarget, why: DialFailure) {
         self.peering
             .dial_failed(now, target, why, self.node.links());
+        self.settle(now);
+    }
+
+    pub fn dial_closed(&mut self, now: Time, target: DialTarget, key: &[u8; 32]) {
+        let me = self.node.node_id();
+        match (target, self.node.membership().node_of(key)) {
+            (DialTarget::Static { id, attachment }, Some(peer)) if peer == me => {
+                self.peering.reached_itself(now, (id, attachment));
+            }
+            (DialTarget::Static { id, attachment }, Some(peer)) => {
+                let seed = (id, attachment);
+                self.peering
+                    .seed_closed(now, seed, peer, &self.node.surroundings());
+            }
+            (_, peer) => {
+                let why = peer.map_or(DialFailure::Untrusted, |_| DialFailure::Unreachable);
+                self.peering
+                    .dial_failed(now, target, why, self.node.links());
+            }
+        }
         self.settle(now);
     }
 
@@ -475,17 +522,20 @@ impl Core {
 
     fn settle(&mut self, now: Time) {
         loop {
-            let (drained, ended) = self.take_node_outputs();
+            let (drained, ended) = self.take_node_outputs(now);
             for link in ended {
                 self.end(now, link);
             }
-            if !self.take_peering_outputs(now) && !drained {
+            if self.node.take_rerouted() {
+                self.peering.rerouted(now, &self.node.surroundings());
+            }
+            if !self.take_peering_outputs(now) && !drained && !self.node.state_changes(now) {
                 return;
             }
         }
     }
 
-    fn take_node_outputs(&mut self) -> (bool, Vec<LinkId>) {
+    fn take_node_outputs(&mut self, now: Time) -> (bool, Vec<LinkId>) {
         let mut drained = false;
         let mut ended = Vec::new();
         while let Some(output) = self.node.poll_output() {
@@ -494,6 +544,10 @@ impl Core {
                 node::Output::Close { link, reason } => {
                     ended.push(link);
                     self.outputs.push_back(CoreOutput::Close { link, reason });
+                }
+                node::Output::Met(link) => self.peering.met(link, self.node.links()),
+                node::Output::Stated(statement) => {
+                    self.peering.stated(now, statement, self.node.links());
                 }
                 node::Output::Event(event) => self.events.push_back(event),
                 node::Output::Diagnostic(diagnostic) => {
@@ -509,16 +563,15 @@ impl Core {
         while let Some(output) = self.peering.poll_output() {
             drained = true;
             match output {
-                PeeringOutput::Close { link } => {
-                    self.outputs.push_back(CoreOutput::Close {
-                        link,
-                        reason: CloseReason::Replaced,
-                    });
+                PeeringOutput::Close { link, reason } => {
+                    self.outputs.push_back(CoreOutput::Close { link, reason });
                     self.end(now, link);
                 }
                 PeeringOutput::OfferRelease { link, release } => {
-                    self.node.offer_release(link, release);
+                    self.node.offer_release(now, link, release);
                 }
+                PeeringOutput::Retire { link } => self.node.retire(now, link),
+                PeeringOutput::GiveWay { link } => self.node.give_way(now, link),
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),

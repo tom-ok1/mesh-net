@@ -362,6 +362,16 @@ impl Node {
         }
     }
 
+    pub(super) fn lose_copies_over(&mut self, peer: NodeId) {
+        for pending in self.requests.pending.values_mut() {
+            if let Delivery::Remote { attempt, .. } = &mut pending.delivery
+                && attempt.via() == Some(peer)
+            {
+                *attempt = Attempt::Unrouted { sent: true };
+            }
+        }
+    }
+
     pub(super) fn retry_due(&mut self, now: Time) {
         let mut due: Vec<(Time, RequestId)> = self
             .requests
@@ -415,7 +425,9 @@ impl Node {
                     joined.contains(&p.dst)
                         || (matches!(attempt, Attempt::Unrouted { .. })
                             && self.reported.contains(&p.dst))
-                        || attempt.via().is_some_and(|peer| !self.links.is_up(peer))
+                        || attempt
+                            .via()
+                            .is_some_and(|peer| !self.links.is_two_way(peer))
                 }
             })
             .map(|(id, _)| *id)

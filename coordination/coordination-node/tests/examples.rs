@@ -71,9 +71,9 @@ fn two_generated_seeds_differ() -> Result<(), SeedError> {
 #[test]
 fn a_new_config_dials_nothing_discovers_and_has_the_default_tuning() -> Result<(), Box<dyn Error>> {
     let config = QuicConfig::new("[::]:7300".parse()?);
-    assert_ne!(Discovery::default(), Discovery::Off);
+    assert_eq!(config.interfaces, []);
+    assert_eq!(Discovery::default(), Discovery::LINK_LOCAL);
     assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
-    assert!(config.interface_preference.is_empty());
     Ok(())
 }
 

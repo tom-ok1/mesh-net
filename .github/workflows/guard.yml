@@ -7,15 +7,24 @@ name: guard
 # with the base's .cargo and toolchain, into a directory outside the checkout, and run
 # without cargo: nothing the pull request changes or adds, in xtask/, .cargo/ or
 # target/, changes what checks it.
+#
+# A push to main is checked the same way against the main before it. No label can approve
+# it, so a weakening that is meant goes through a pull request: GitHub's own merge of
+# one with the label into main passes, as a merge commit or squashed. GitHub signs those,
+# so a merge made elsewhere, which can hold more than the pull request, does not pass. The
+# next push compares with this one, so each keeps its own run.
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: guard-${{ github.ref }}
+  group: guard-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -31,7 +40,7 @@ jobs:
           fetch-depth: 0
       - name: Check out the base
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           echo "TREE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git checkout --quiet --detach "$BASE_SHA"
@@ -39,12 +48,13 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Build the guard of the base
         run: cargo build --locked --quiet --package xtask --target-dir "$RUNNER_TEMP/guard"
-      - name: Check out the pull request again
+      - name: Check out the change again
         run: git checkout --quiet --detach "$TREE_SHA"
       - name: guard
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'weakening-approved') }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if "$RUNNER_TEMP/guard/debug/xtask" guard --base "$BASE_SHA"; then
             exit 0
@@ -52,5 +62,21 @@ jobs:
           if [ "$LABELED" = true ]; then
             echo "R-101: a human approved this pull request with the label weakening-approved."
             exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$(git rev-parse "$GITHUB_SHA^1")" = "$BASE_SHA" ]; then
+            # The head a merge commit merged, so a pull request stacked on a labelled one is
+            # not approved with it. A squash has no second parent.
+            MERGED_HEAD=$(git rev-parse --verify --quiet "$GITHUB_SHA^2" || true)
+            export MERGED_HEAD
+            by_github=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq \
+              '.committer.login == "web-flow" and .commit.verification.verified')
+            approved=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
+              '.[] | select(.merge_commit_sha == env.GITHUB_SHA and .merged_at != null and .base.ref == "main")
+                   | select(env.MERGED_HEAD == "" or .head.sha == env.MERGED_HEAD)
+                   | select(any(.labels[]; .name == "weakening-approved")) | .number')
+            if [ "$by_github" = true ] && [ -n "$approved" ]; then
+              echo "R-101: this push merges pull request $approved, which a human approved with the label weakening-approved."
+              exit 0
+            fi
           fi
           exit 1

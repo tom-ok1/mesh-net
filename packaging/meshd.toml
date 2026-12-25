@@ -20,8 +20,21 @@ socket = "/run/meshd/meshd.sock"
 #   issuer = "64 hex digits"
 #   members_files = ["/etc/meshd/members"]
 
-# Addresses to keep a link to whatever discovery finds, such as "192.0.2.7:7300".
-dial = []
+# The node uses every interface: it finds the nodes near each by IPv6 multicast, links to
+# them over each, and sends over the links that cost least, by a cost it measures from
+# their round trips and which does not know their spare bandwidth. Where multicast does not
+# reach, such as over a cellular or a satellite network, give it the address of one node or
+# more to start from; the rest is learnt from it:
+#   [discovery]
+#   seeds = ["10.20.0.1:7300"]
+# Leave out an interface that leads to no other node, such as those of containers, and
+# give a metered one an extra cost, so that it carries only what the others cannot:
+#   [[interface]]
+#   name = "docker*"
+#   use = false
+#   [[interface]]
+#   name = "wwan*"
+#   extra_cost = 50
 
 # The operator's socket, with no group: the user meshd's alone, mode 0600, so that a
 # member of the group meshd, which may open the socket of applications, cannot read

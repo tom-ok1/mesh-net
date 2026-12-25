@@ -1,10 +1,10 @@
 use std::num::NonZeroU64;
 
 use messaging_wire::{
-    AddrList, Announce, AnnounceBody, CapacityError, ChannelId, ChannelStamp, Class, Data,
-    DecodeError, DecodeErrorKind, Frame, Hello, HexError, LsaBody, LsaRequest, MAX_ADDR_LEN,
-    MemberRecord, MeshId, NeighborList, NodeId, Payload, Publish, PublishBody, RequestId,
-    Signature, Subscriptions, Topic,
+    AddrList, Announce, AnnounceBody, AttachmentId, AttachmentStatement, AttachmentTable,
+    CapacityError, ChannelId, ChannelStamp, Class, Cost, Data, DecodeError, DecodeErrorKind, Echo,
+    Frame, Hello, HexError, LsaBody, LsaRequest, MAX_ADDR_LEN, MemberRecord, MeshId, NodeId,
+    Origin, Payload, Publish, PublishBody, RequestId, Signature, Subscriptions, Topic,
 };
 
 #[test]
@@ -30,13 +30,19 @@ fn a_signature_gives_back_the_bytes_it_was_made_from() {
 }
 
 #[test]
-fn a_neighbor_list_sorts_and_deduplicates_the_nodes_it_is_given() -> Result<(), CapacityError> {
-    let a = NodeId::from_raw(1);
-    let b = NodeId::from_raw(2);
-    let list = NeighborList::new([b, a, b])?;
-    assert_eq!(list.as_slice(), &[a, b]);
-    assert!(list.contains(&b));
-    Ok(())
+fn an_attachment_states_its_links_in_the_order_of_their_ends() {
+    let [a, b] = [1, 2].map(NodeId::from_raw);
+    let [first, second] = [1, 2].map(AttachmentId::from_raw);
+    let ends = [(b, first), (a, second), (a, first), (b, first)];
+    let statement = AttachmentStatement {
+        links: ends.map(|end| (end, Cost::DEFAULT)).into(),
+        ..AttachmentStatement::default()
+    };
+    let stated: Vec<_> = statement
+        .links()
+        .map(|link| (link.peer, link.peer_attachment))
+        .collect();
+    assert_eq!(stated, [(a, first), (a, second), (b, first)]);
 }
 
 #[test]
@@ -143,7 +149,16 @@ fn an_announce_round_trips_through_encode_and_decode() -> Result<(), Box<dyn std
 fn a_hello_frame_round_trips_through_encode_and_decode() -> Result<(), DecodeError> {
     let hello = Frame::Hello(Hello {
         heard: false,
-        release: false,
+        sent: 7,
+        echo: Some(Echo {
+            sent: 5,
+            held_ms: 2,
+        }),
+        origin: Some(Origin {
+            run: 9,
+            attachment: AttachmentId::ONLY,
+        }),
+        release: None,
     });
     assert_eq!(Frame::decode(&hello.encode())?, hello);
     Ok(())
@@ -167,12 +182,12 @@ fn lsa_signing_bytes_start_with_the_lsa_tag() {
         origin: NodeId::from_raw(1),
         seq: 7,
         run: 42,
-        neighbors: NeighborList::default(),
+        attachments: AttachmentTable::default(),
         subscriptions: Subscriptions::default(),
     };
     assert!(
         body.signing_bytes(&MeshId::from_bytes([9; 16]))
-            .starts_with(b"mesh-lsa-v4")
+            .starts_with(b"mesh-lsa-v5")
     );
 }
 

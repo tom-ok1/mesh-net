@@ -16,8 +16,11 @@ pub enum DecodeErrorKind {
     InvalidClass(u8),
     InvalidChannelFlag(u8),
     ZeroChannelNumber,
-    TooManyNeighbors,
-    NeighborsNotCanonical,
+    TooManyAttachments,
+    AttachmentsNotCanonical,
+    InvalidCost(u16),
+    TooManyLinks,
+    LinksNotCanonical,
     TooManyPatterns,
     PatternsNotCanonical,
     InvalidPatternKind(u8),
@@ -26,6 +29,7 @@ pub enum DecodeErrorKind {
     TrailingBytes,
     TooManyAddrs,
     AddrTooLong,
+    AddrsNotCanonical,
 }
 
 impl DecodeError {
@@ -52,11 +56,22 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::InvalidClass(c) => write!(f, "invalid Data class {c}"),
             DecodeErrorKind::InvalidChannelFlag(b) => write!(f, "invalid Data channel flag {b}"),
             DecodeErrorKind::ZeroChannelNumber => f.write_str("Data channel number 0"),
-            DecodeErrorKind::TooManyNeighbors => {
-                write!(f, "LSA lists more than {} neighbors", crate::MAX_NEIGHBORS)
+            DecodeErrorKind::TooManyAttachments => {
+                write!(
+                    f,
+                    "LSA lists more than {} attachments",
+                    crate::MAX_ATTACHMENTS
+                )
             }
-            DecodeErrorKind::NeighborsNotCanonical => {
-                f.write_str("LSA neighbors are not strictly ascending")
+            DecodeErrorKind::AttachmentsNotCanonical => {
+                f.write_str("LSA attachments are not strictly ascending")
+            }
+            DecodeErrorKind::InvalidCost(cost) => write!(f, "invalid link cost {cost}"),
+            DecodeErrorKind::TooManyLinks => {
+                write!(f, "LSA lists more than {} links", crate::MAX_NEIGHBORS)
+            }
+            DecodeErrorKind::LinksNotCanonical => {
+                f.write_str("LSA links are not strictly ascending")
             }
             DecodeErrorKind::TooManyPatterns => write!(
                 f,
@@ -80,6 +95,9 @@ impl fmt::Display for DecodeError {
                 "announced address longer than {} bytes",
                 crate::MAX_ADDR_LEN
             ),
+            DecodeErrorKind::AddrsNotCanonical => {
+                f.write_str("LSA addresses of an attachment are not strictly ascending")
+            }
         }
     }
 }

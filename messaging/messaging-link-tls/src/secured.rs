@@ -9,8 +9,8 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
-    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
-    PeerKey, Preference, RawTransport, Transport,
+    AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, PeerKey, RawTransport, Transport,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ServerConnection};
@@ -50,6 +50,7 @@ pub struct Secured<R: RawTransport> {
     client_of: BTreeMap<PeerKey, Arc<rustls::ClientConfig>>,
     server: Arc<rustls::ServerConfig>,
     pending: tokio::sync::Mutex<FuturesUnordered<Handshake<R>>>,
+    knocks: tokio::sync::Notify,
 }
 
 impl<R: RawTransport> fmt::Debug for Secured<R> {
@@ -75,6 +76,7 @@ impl<R: RawTransport> Secured<R> {
                 .collect(),
             server: Arc::new(server),
             pending: tokio::sync::Mutex::new(FuturesUnordered::new()),
+            knocks: tokio::sync::Notify::new(),
         })
     }
 
@@ -107,11 +109,17 @@ impl<R: RawTransport> Transport for Secured<R> {
                 }
                 raw = self.raw.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
                     let (tx, rx) = raw?;
+                    self.knocks.notify_one();
                     let tls = ServerConnection::new(Arc::clone(&self.server)).map_err(untrusted)?;
                     pending.push(Box::pin(handshake::<R>(Connection::Server(tls), tx, rx)));
                 }
             }
         }
+    }
+
+    async fn knocked(&self) -> AttachmentId {
+        self.knocks.notified().await;
+        AttachmentId::ONLY
     }
 
     async fn connect(&self, addr: &R::Addr) -> Result<SecuredLink<R>, LinkError> {
@@ -298,8 +306,7 @@ async fn handshake<R: RawTransport>(
     });
     Ok(Link {
         peer,
-        attachment: None,
-        preference: Preference::default(),
+        attachment: AttachmentId::ONLY,
         sender: SecuredSender {
             shared: Arc::clone(&shared),
         },

@@ -126,7 +126,7 @@ async fn open_link(endpoint: &quinn::Endpoint, to: SocketAddr) -> TestResult<Raw
 #[tokio::test]
 async fn dialer_presenting_a_trusted_key_it_does_not_hold_is_refused() {
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let impostor = raw_client(public(2), 9).unwrap();
     let attack = async {
         if let Ok((connection, _send, _recv)) = open_link(&impostor, b_addr).await {
@@ -144,7 +144,7 @@ async fn dialer_presenting_a_trusted_key_it_does_not_hold_is_refused() {
 #[tokio::test]
 async fn length_prefix_above_the_limit_is_refused_without_allocating() {
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let peer = raw_client(public(2), 2).unwrap();
     let (opened, accepted) = tokio::join!(open_link(&peer, b_addr), b.accept());
     let (_connection, mut send, _recv) = opened.unwrap();
@@ -160,7 +160,7 @@ async fn length_prefix_above_the_limit_is_refused_without_allocating() {
 #[tokio::test]
 async fn stalled_handshake_from_a_stranger_does_not_block_trusted_peers() {
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
     let (forwarded, first_packet_through) = oneshot::channel();
@@ -178,14 +178,14 @@ async fn stalled_handshake_from_a_stranger_does_not_block_trusted_peers() {
     };
     let stranger = server(9, &[9]).unwrap();
     let stalled = async {
-        drop(stranger.connect(&proxy_addr).await);
+        drop(stranger.connect(&proxy_addr.into()).await);
         std::future::pending::<()>().await;
     };
     let a = server(2, &[1, 2]).unwrap();
     let trusted = async {
         first_packet_through.await.unwrap();
         tokio::join!(
-            timeout(PATIENCE, a.connect(&b_addr)),
+            timeout(PATIENCE, async { a.connect(&b_addr.into()).await }),
             timeout(PATIENCE, b.accept())
         )
     };
@@ -209,7 +209,7 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
     const SLOTS: usize = 64;
     const QUINN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
     let b = server(1, &[1, 2]).unwrap();
-    let b_addr = b.local_addr().unwrap();
+    let b_addr = b.local_addr();
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(0u32.into());
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
@@ -232,7 +232,10 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
         )
         .await
         .is_ok();
-        (released, timeout(PATIENCE, a.connect(&b_addr)).await)
+        (
+            released,
+            timeout(PATIENCE, async { a.connect(&b_addr.into()).await }).await,
+        )
     };
     let (accepted, (released, dialed)) = tokio::join!(
         timeout(QUINN_IDLE_TIMEOUT + PATIENCE * 3, b.accept()),
@@ -272,7 +275,7 @@ async fn a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends() {
     };
     let dialed = tokio::select! {
         () = silent => unreachable!("the silent acceptor finished"),
-        dialed = timeout(Duration::from_secs(20), client.connect(&to)) => dialed,
+        dialed = timeout(Duration::from_secs(20), async { client.connect(&to.into()).await }) => dialed,
     };
     assert!(
         matches!(dialed, Ok(Err(_))),
@@ -290,7 +293,7 @@ async fn raw_dialer_of(
     messaging_link::Link<messaging_link_quinn::QuinnSender, messaging_link_quinn::QuinnReceiver>,
 )> {
     let peer = raw_client(public(2), 2)?;
-    let (opened, accepted) = tokio::join!(open_link(&peer, b.local_addr()?), b.accept());
+    let (opened, accepted) = tokio::join!(open_link(&peer, b.local_addr()), b.accept());
     Ok((opened?, peer, accepted?))
 }
 

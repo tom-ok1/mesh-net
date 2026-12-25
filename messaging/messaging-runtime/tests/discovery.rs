@@ -11,9 +11,10 @@ pub mod segment;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use messaging_link::{AttachmentId, BeaconEvent, Preference};
+use messaging_link::{AttachmentId, BeaconEvent, ExtraCost};
 use messaging_proto::ORDERED;
 use messaging_runtime::Notice;
+use model::LinkInfo;
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 
@@ -146,30 +147,56 @@ async fn an_attachment_with_more_addresses_than_an_announcement_holds_is_announc
     Ok(())
 }
 
-/// Node 0, whose beacon reports attachment 2 at a higher preference than attachment
-/// 1, is linked to node 1 over attachment 1 and then hears it on attachment 2: it
-/// dials node 1 there too, the transport hands the new link with that preference,
-/// and what waits for node 1 leaves on it, the link over attachment 1 staying up.
+/// The beacon of each node reports nine addresses that any node can dial from any
+/// attachment, one more than a statement holds. The attachment comes up all the same, and the node
+/// says once that one was left out.
 #[tokio::test(start_paused = true)]
-async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_carries_its_queue()
--> TestResult {
-    let preferred = Preference::from_raw(5);
+async fn an_attachment_with_more_routable_addresses_than_a_statement_holds_comes_up() -> TestResult
+{
+    let (capture, _guard) = Capture::install();
     let segment = Segment::new(2)?;
-    let on = |attachments: Vec<u32>, preferences: BTreeMap<u32, Preference>| Spec {
+    let mut running = Running::default();
+    for i in 0..2 {
+        let spec = Spec {
+            spare_routable: 9,
+            ..Spec::on_attachment_1(1)
+        };
+        running.start(Box::new(segment.start_with(i, spec)?.0));
+    }
+    let peer = segment.nodes.ids[1];
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "never linked: {:?}",
+        running.nodes[0].status()
+    );
+    let seen = capture.seen();
+    let left_out: Vec<_> = seen
+        .events_saying("beacon addresses left out")
+        .map(|e| (e.field("reported"), e.field("kept"), e.field("left_out")))
+        .collect();
+    assert_eq!(left_out, [(Some("routable"), Some("8"), Some("1")); 2]);
+    Ok(())
+}
+
+/// Node 0, whose beacon adds to the cost of attachment 1, is linked to node 1 over it and
+/// then hears it on attachment 2: it dials node 1 there too, and what waits for node 1
+/// leaves on the new link, the link over attachment 1 staying up.
+#[tokio::test(start_paused = true)]
+async fn a_peer_heard_on_a_cheaper_attachment_gets_a_second_link_that_carries_its_queue()
+-> TestResult {
+    let segment = Segment::new(2)?;
+    let extra_cost = ExtraCost::new(40)?;
+    let on = |attachments: Vec<u32>| Spec {
         attachments,
-        preferences,
+        extra_costs: BTreeMap::from([(1, extra_cost)]),
         interface_poll_ms: 100,
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(Box::new(
-        segment
-            .start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?
-            .0,
-    ));
-    running.start(Box::new(
-        segment.start_with(1, on(vec![1], BTreeMap::new()))?.0,
-    ));
+    running.start(Box::new(segment.start_with(0, on(vec![1, 2]))?.0));
+    running.start(Box::new(segment.start_with(1, on(vec![1]))?.0));
     let peer = segment.nodes.ids[1];
     assert!(
         running
@@ -179,7 +206,6 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
     running.advance(1_000).await?;
     assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 1);
 
-    segment.nodes.net.lock().map_err(|_| "poisoned")?.preference = preferred;
     segment.set_attachment(1, 2, true)?;
     let mut waited = 0;
     while live_links(&segment.nodes.net, 0, 1)? < 2 {
@@ -206,6 +232,48 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         "the notification did not leave on the link over attachment 2"
     );
     assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 2);
+    assert_eq!(
+        links_over(&running, 0),
+        BTreeMap::from([(1, (Some(1), 50)), (2, (Some(2), 10))])
+    );
+    Ok(())
+}
+
+/// The attachment at the other end and the cost of each link of node `i`, by the
+/// attachment it is on.
+fn links_over(running: &Running, i: usize) -> BTreeMap<u32, (Option<u32>, u16)> {
+    let links = running.nodes.get(i).map(|node| node.links());
+    let there = |link: &LinkInfo| link.peer_attachment.map(AttachmentId::as_raw);
+    links
+        .iter()
+        .flatten()
+        .map(|link| {
+            let ends = (there(link), link.cost.as_raw());
+            (link.attachment.as_raw(), ends)
+        })
+        .collect()
+}
+
+/// Neither beacon tells an address, so all the links come from the one static address of
+/// node 0, which it dials from each of its attachments.
+#[tokio::test(start_paused = true)]
+async fn a_static_address_is_dialed_over_every_attachment() -> TestResult {
+    let segment = Segment::new(2)?;
+    let on = |dial: Vec<usize>| Spec {
+        attachments: vec![1, 2],
+        dialable: false,
+        dial,
+        ..Spec::on_attachment_1(1)
+    };
+    let mut running = Running::default();
+    running.start(Box::new(segment.start_with(0, on(vec![1]))?.0));
+    running.start(Box::new(segment.start_with(1, on(Vec::new()))?.0));
+    running.advance(5_000).await?;
+    let both = BTreeMap::from([(1, (Some(1), 10)), (2, (Some(2), 10))]);
+    assert_eq!(
+        [0, 1].map(|i| links_over(&running, i)),
+        [both.clone(), both]
+    );
     Ok(())
 }
 
@@ -404,14 +472,18 @@ async fn an_attachment_reported_with_no_usable_address_keeps_the_ones_it_had() -
     let mut running = Running::default();
     running.start(Box::new(segment.start_with(1, Spec::on_attachment_1(1))?.0));
     running.advance(500).await?;
-    segment.say(
-        1,
-        BeaconEvent::AttachmentUp {
-            attachment: AttachmentId::from_raw(1),
-            addrs: vec![vec![0; 65]],
-            preference: Preference::default(),
-        },
-    )?;
+    let unusable = || vec![vec![0; 65]];
+    for (addrs, routable) in [(unusable(), vec![]), (vec![], unusable())] {
+        segment.say(
+            1,
+            BeaconEvent::AttachmentUp {
+                attachment: AttachmentId::from_raw(1),
+                addrs,
+                routable,
+                extra_cost: ExtraCost::default(),
+            },
+        )?;
+    }
     running.advance(500).await?;
     let undialable = Spec {
         dialable: false,

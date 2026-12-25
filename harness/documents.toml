@@ -9,6 +9,8 @@ files = [
     "CLAUDE.md",
     "README.md",
     "clients/python/README.md",
+    "docs/DESIGN.md",
+    "docs/SECURITY.md",
     "docs/rules.md",
     ".github/pull_request_template.md",
 ]

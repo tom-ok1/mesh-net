@@ -7,14 +7,18 @@ pub mod common;
 pub mod node_side;
 
 use common::{
-    HELLO_MS, Harness, LIFETIME_MS, Output, PEER_RUN, TestResult, config, diagnostics, link,
-    pattern, payload, topic,
+    HELLO_MS, Harness, LIFETIME_MS, Output, PEER_RUN, RUN, SECOND, TestResult, config, diagnostics,
+    link, pattern, payload, time_stamp, topic,
 };
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Diagnostic, Event, LIVENESS, ORDERED, Preference, PublishDrop, Sending, Time, Timeout,
+    Config, Diagnostic, Event, LIVENESS, ORDERED, PublishDrop, Sending, StatedAttachment, Time,
+    Timeout,
 };
-use messaging_wire::{Class, Data, Frame, Hello, LsaRequest, NodeId, Publish};
+use messaging_wire::{
+    AttachmentId, AttachmentStatement, AttachmentTable, Class, Cost, Data, Echo, Frame, Hello,
+    LsaRequest, NodeId, Origin, Publish, StatedLink,
+};
 
 impl Harness {
     /// Node 0 linked two-way to every peer of `1..n`; each peer lists node 0 and
@@ -143,6 +147,7 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
             Frame::Data(_) => "data",
             Frame::Publish(_) => "publish",
             Frame::LsaRequest(_) => "lsa-request",
+            Frame::Drained(_) => "drained",
         })
         .collect();
     assert_eq!(kinds, ["hello", "lsa", "publish"]);
@@ -161,7 +166,16 @@ fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
         frames,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            sent: time_stamp(h.now),
+            echo: Some(Echo {
+                sent: time_stamp(h.now),
+                held_ms: 0
+            }),
+            origin: Some(Origin {
+                run: RUN,
+                attachment: SECOND
+            }),
+            release: None
         })]
     );
     Ok(())
@@ -1079,6 +1093,7 @@ fn kind(frame: &Frame) -> &'static str {
         Frame::Data(_) => "data",
         Frame::Publish(_) => "publish",
         Frame::LsaRequest(_) => "lsa-request",
+        Frame::Drained(_) => "drained",
     }
 }
 
@@ -1092,7 +1107,7 @@ fn unsent_at_link_end(outputs: &[Output]) -> Vec<Diagnostic> {
 /// L13: of two links to one peer, when the one that carries the traffic ends, the
 /// other takes over every frame that waited for the peer, of every kind and in its
 /// order, and the LSDB again, since what the link that ended took may not have arrived:
-/// nothing is counted unsent and no LSA is originated.
+/// nothing is counted unsent, and the one LSA originated no longer lists the link.
 #[test]
 fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[(1, &["**"])])?;
@@ -1177,12 +1192,17 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
     let mut held: Vec<(NodeId, u64)> = h.node.lsdb().map(|body| (body.origin, body.seq)).collect();
     held.sort_unstable();
     assert_eq!(sent, held, "the LSAs that left are not the LSDB");
-    assert_eq!(h.own_seq(), originated, "node 0 originated an LSA");
+    let once = originated.map(|seq| seq + 1);
+    assert_eq!(
+        h.own_seq(),
+        once,
+        "node 0 states once that the link is gone"
+    );
     Ok(())
 }
 
 /// S15: of the links to one peer only the selected one takes what waits for the peer,
-/// and another two-way link takes its own Hellos only; of two links of one preference,
+/// and another two-way link takes its own Hellos only; of two links that cost the same,
 /// the lowest is selected when it became two-way first.
 #[test]
 fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
@@ -1191,13 +1211,7 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
-    assert_eq!(
-        h.take_all(5)?,
-        [Frame::Hello(Hello {
-            heard: true,
-            release: false
-        })]
-    );
+    assert_eq!(h.take_all(5)?, [h.hello_owed()]);
     assert_eq!(
         h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "lsa", "data"]
@@ -1213,11 +1227,21 @@ fn message_payloads(frames: &[Frame]) -> Vec<String> {
         .collect()
 }
 
-/// Brings up link `raw` to peer 1 with `preference`; the link has heard no Hello yet.
-fn link_to_1(h: &mut Harness, raw: u64, preference: i32) {
+/// An attachment on which a link costs less than those of a [`star_at`].
+const CHEAP: AttachmentId = AttachmentId::from_raw(2);
+
+/// A star of 3 whose links cost `cost` each for node 0.
+fn star_at(cost: u16) -> TestResult<Harness> {
+    let mut h = Harness::star(3, config(), &[])?;
+    h.node.costs(h.now, AttachmentId::ONLY, cost)?;
+    h.flush();
+    Ok(h)
+}
+
+/// Brings up link `raw` to peer 1 on `on`; the link has heard no Hello yet.
+fn link_to_1(h: &mut Harness, raw: u64, on: AttachmentId) {
     let peer = h.id(1);
-    h.node
-        .link_up_with_preference(h.now, link(raw), peer, Preference::from_raw(preference));
+    h.node.link_up_on(h.now, link(raw), peer, on);
 }
 
 /// Lets every link owe a Hello again.
@@ -1226,28 +1250,22 @@ fn owe_hellos(h: &mut Harness) {
     h.node.handle_timeout(h.now);
 }
 
-/// A link of a higher preference that becomes two-way is selected at once: it takes
+/// A cheaper link that becomes two-way is selected at once: it takes
 /// what waits for the peer, what waited before it came up included, and the link
 /// selected before takes its own Hellos only.
 #[test]
-fn a_link_of_a_higher_preference_takes_what_waits_for_the_peer_once_it_is_two_way() -> TestResult {
-    let mut h = Harness::star(3, config(), &[])?;
+fn a_cheaper_link_takes_what_waits_for_the_peer_once_it_is_two_way() -> TestResult {
+    let mut h = star_at(50)?;
     h.node.notify(h.now, h.id(1), None, payload(b"before"))?;
-    link_to_1(&mut h, 5, 1);
+    link_to_1(&mut h, 5, CHEAP);
     h.hello(5, true);
     h.node.notify(h.now, h.id(1), None, payload(b"after"))?;
     owe_hellos(&mut h);
-    assert_eq!(
-        h.take_all(1)?,
-        [Frame::Hello(Hello {
-            heard: true,
-            release: false
-        })]
-    );
+    assert_eq!(h.take_all(1)?, [h.hello_owed()]);
     let frames = h.take_all(5)?;
     assert_eq!(
         frames.iter().map(kind).collect::<Vec<_>>(),
-        ["hello", "data", "data"]
+        ["hello", "lsa", "data", "data"]
     );
     assert_eq!(message_payloads(&frames), ["before", "after"]);
     Ok(())
@@ -1257,60 +1275,45 @@ fn a_link_of_a_higher_preference_takes_what_waits_for_the_peer_once_it_is_two_wa
 /// sending on the ordered lane: the new link takes what waits meanwhile, and once the
 /// frame is sent the link left takes its own Hellos only.
 #[test]
-fn a_link_of_a_higher_preference_takes_over_while_the_one_it_replaces_is_still_sending()
--> TestResult {
-    let mut h = Harness::star(3, config(), &[])?;
+fn a_cheaper_link_takes_over_while_the_one_it_replaces_is_still_sending() -> TestResult {
+    let mut h = star_at(50)?;
     h.node.notify(h.now, h.id(1), None, payload(b"long"))?;
     h.node.notify(h.now, h.id(1), None, payload(b"next"))?;
     let (long, taken) = h.start(1)?.ok_or("link 1 took nothing")?;
     assert_eq!((long.lane(), taken), (ORDERED, "data"));
 
-    link_to_1(&mut h, 5, 1);
+    link_to_1(&mut h, 5, CHEAP);
     h.hello(5, true);
     let frames = h.take_all(5)?;
     assert_eq!(
         frames.iter().map(kind).collect::<Vec<_>>(),
-        ["hello", "data"]
+        ["hello", "lsa", "data"]
     );
     assert_eq!(message_payloads(&frames), ["next"]);
 
     h.sent(long);
     h.node.notify(h.now, h.id(1), None, payload(b"later"))?;
     owe_hellos(&mut h);
-    assert_eq!(
-        h.take_all(1)?,
-        [Frame::Hello(Hello {
-            heard: true,
-            release: false
-        })]
-    );
+    assert_eq!(h.take_all(1)?, [h.hello_owed()]);
     assert_eq!(message_payloads(&h.take_all(5)?), ["later"]);
     Ok(())
 }
 
-/// A link that becomes two-way leaves the selection where it is when its preference is
-/// no higher, though its number is lower: the selected link keeps taking what waits for
+/// A link that becomes two-way leaves the selection where it is when it is no cheaper, though its number is lower: the selected link keeps taking what waits for
 /// the peer, and the new one takes its own Hellos only.
 #[test]
-fn a_link_of_an_equal_preference_that_becomes_two_way_leaves_the_selection_where_it_is()
--> TestResult {
+fn a_link_that_costs_the_same_and_becomes_two_way_leaves_the_selection_where_it_is() -> TestResult {
     let mut h = Harness::star(3, config(), &[])?;
     h.node.link_down(h.now, link(1));
-    link_to_1(&mut h, 5, 0);
-    link_to_1(&mut h, 6, 0);
+    link_to_1(&mut h, 5, AttachmentId::ONLY);
+    link_to_1(&mut h, 6, SECOND);
     h.hello(6, true);
     h.flush();
     h.hello(5, true);
     h.flush();
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     owe_hellos(&mut h);
-    assert_eq!(
-        h.take_all(5)?,
-        [Frame::Hello(Hello {
-            heard: true,
-            release: false
-        })]
-    );
+    assert_eq!(h.take_all(5)?, [h.hello_owed()]);
     assert_eq!(
         h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "data"]
@@ -1318,16 +1321,18 @@ fn a_link_of_an_equal_preference_that_becomes_two_way_leaves_the_selection_where
     Ok(())
 }
 
-/// When the selected link ends, the two-way link of the highest preference among those
-/// left takes over what waits for the peer, the lowest of them on a tie, though a link
-/// of a lower preference has a lower number still.
+/// When the selected link ends, the cheapest two-way link among those left takes over
+/// what waits for the peer, the lowest of them on a tie, though a dearer link has a lower
+/// number still.
 #[test]
-fn when_the_selected_link_ends_the_two_way_link_of_the_highest_preference_left_takes_over()
--> TestResult {
-    let mut h = Harness::star(3, config(), &[])?;
-    link_to_1(&mut h, 5, 2);
-    link_to_1(&mut h, 6, 1);
-    link_to_1(&mut h, 7, 1);
+fn when_the_selected_link_ends_the_cheapest_two_way_link_left_takes_over() -> TestResult {
+    let mut h = star_at(100)?;
+    let [sixth, seventh] = [3, 4].map(AttachmentId::from_raw);
+    h.node.costs(h.now, sixth, 50)?;
+    h.node.costs(h.now, seventh, 50)?;
+    link_to_1(&mut h, 5, CHEAP);
+    link_to_1(&mut h, 6, sixth);
+    link_to_1(&mut h, 7, seventh);
     h.hello(7, true);
     h.hello(6, true);
     h.hello(5, true);
@@ -1335,24 +1340,102 @@ fn when_the_selected_link_ends_the_two_way_link_of_the_highest_preference_left_t
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.node.link_down(h.now, link(5));
     owe_hellos(&mut h);
-    assert_eq!(
-        h.take_all(1)?,
-        [Frame::Hello(Hello {
-            heard: true,
-            release: false
-        })]
-    );
-    assert_eq!(
-        h.take_all(7)?,
-        [Frame::Hello(Hello {
-            heard: true,
-            release: false
-        })]
-    );
+    assert_eq!(h.take_all(1)?, [h.hello_owed()]);
+    assert_eq!(h.take_all(7)?, [h.hello_owed()]);
     assert_eq!(
         h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
-        ["hello", "data"]
+        ["hello", "lsa", "lsa", "lsa", "data"]
     );
+    Ok(())
+}
+
+/// The table of a peer that states its link to node 0 on the only attachment, at the default
+/// cost, and that between their attachments `other`, at `cost`.
+fn beside_the_only(me: NodeId, other: AttachmentId, cost: u16) -> TestResult<AttachmentTable> {
+    let to_me = |attachment, cost| {
+        let link = StatedLink {
+            peer: me,
+            peer_attachment: attachment,
+            cost,
+        };
+        (attachment, link)
+    };
+    Ok(messaging_testkit::stating([
+        to_me(AttachmentId::ONLY, Cost::DEFAULT),
+        to_me(other, Cost::new(cost)?),
+    ])?)
+}
+
+/// What the peer states about a link counts for it as it does for the routes: the larger
+/// cost of the two ends, which is five times as much when the peer marks the link degraded.
+#[test]
+fn the_link_to_a_peer_follows_what_the_peer_states_about_each_link() -> TestResult {
+    let mut h = star_at(100)?;
+    h.node.costs(h.now, CHEAP, 50)?;
+    link_to_1(&mut h, 5, CHEAP);
+    h.hello(5, true);
+    h.flush();
+    for (cost, carries) in [
+        (50, 5),
+        (90, 5),
+        (100, 5),
+        (110, 1),
+        (5 * 100, 1),
+        (10, 5),
+        (5 * 50, 1),
+        (10, 5),
+    ] {
+        let table = beside_the_only(h.me(), CHEAP, cost)?;
+        h.states(2, 1, table)?;
+        h.flush();
+        assert_eq!(
+            h.node.next_hop(&h.id(1)),
+            Some(link(carries)),
+            "stated {cost}"
+        );
+    }
+    Ok(())
+}
+
+/// The attachments of a peer in the link state are those it stated last, one without a link
+/// among them.
+#[test]
+fn the_link_state_shows_each_attachment_of_an_origin_as_the_origin_stated_it() -> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    let links = [(h.me(), 50), (h.id(2), 250)].map(|(peer, cost)| {
+        Ok(StatedLink {
+            peer,
+            peer_attachment: SECOND,
+            cost: Cost::new(cost)?,
+        })
+    });
+    let links: Vec<StatedLink> = links.into_iter().collect::<TestResult<_>>()?;
+    let ends = links
+        .iter()
+        .map(|link| ((link.peer, link.peer_attachment), link.cost));
+    let with_links = AttachmentStatement {
+        links: ends.collect(),
+        ..AttachmentStatement::default()
+    };
+    let table = [
+        (AttachmentId::ONLY, AttachmentStatement::default()),
+        (CHEAP, with_links),
+    ];
+    h.states(2, 1, AttachmentTable::new(table.into())?)?;
+    h.flush();
+    let stated = [
+        StatedAttachment {
+            attachment: AttachmentId::ONLY,
+            links: Vec::new(),
+        },
+        StatedAttachment {
+            attachment: CHEAP,
+            links,
+        },
+    ];
+    let held = h.node.link_state(h.now);
+    let of_1 = held.iter().find(|record| record.origin == h.id(1));
+    assert_eq!(of_1.ok_or("no record")?.attachments, stated);
     Ok(())
 }
 
@@ -1629,18 +1712,24 @@ fn an_lsa_is_flooded_once_to_each_adjacent_peer_and_never_back_to_its_sender() -
 }
 
 /// A peer is sent the LSDB when it becomes adjacent, and not again when a further link
-/// to it becomes two-way.
+/// to it becomes two-way: only the LSA that lists the further link goes to it.
 #[test]
 fn the_lsdb_goes_to_a_peer_once_when_it_becomes_adjacent_not_for_each_link() -> TestResult {
     let mut h = Harness::star(3, config(), &[])?;
     h.node.link_up(h.now, link(5), h.id(1));
     h.hello(5, true);
-    assert_eq!(h.take_all(1)?, []);
+    assert_eq!(lsa_origins(&h.take_all(1)?), [h.me()]);
     assert_eq!(
         h.take_all(5)?,
         [Frame::Hello(Hello {
             heard: true,
-            release: false
+            sent: time_stamp(h.now),
+            echo: Some(Echo {
+                sent: time_stamp(h.now),
+                held_ms: 0
+            }),
+            origin: None,
+            release: None
         })]
     );
 
@@ -1698,12 +1787,12 @@ fn a_timeout_that_ends_a_link_to_each_of_two_peers_sends_the_lsdb_to_both() -> T
 }
 
 /// L13: a link to a peer that carried no LSA lost none: when it ends while the peer
-/// stays adjacent, no LSA waits for the peer.
+/// stays adjacent, only the LSA that no longer lists the link waits for the peer.
 #[test]
 fn a_link_that_carried_no_lsa_sends_none_again_when_it_ends() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[])?;
     h.flush();
     h.node.link_down(h.now, link(5));
-    assert_eq!(lsa_origins(&h.take_all(1)?), Vec::<NodeId>::new());
+    assert_eq!(lsa_origins(&h.take_all(1)?), [h.me()]);
     Ok(())
 }

@@ -1,8 +1,8 @@
 //! Single entry point for every gate. The same commands run locally, in agent
 //! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
 //! request and push to main CI runs `ci-gate`, `real-clock` and the shares of
-//! `simulations`, which together are `ci`, `ddil`, `client-python` and `link-local`; on
-//! every pull request also the shares of `ddil-netns`, `guard` and `mutants`.
+//! `simulations`, which together are `ci`, `ddil`, the shares of `ddil-netns`,
+//! `client-python`, `link-local`, `findings`, `guard` and `mutants`.
 
 mod arch;
 mod ddil;
@@ -78,18 +78,17 @@ Individual steps:
                    TARGET (R-022)
   findings --base REV
                    refuse a malformed Found-by or Finding trailer on the commits after REV
-                   (R-107; the CI job `findings`, on pull requests)
+                   (R-107; the CI job `findings`)
   findings --report [REV-RANGE]
                    count the adversarial review's findings fixed, by kind, from those trailers
   guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
-                   (R-101; the CI job `guard`, on pull requests)
+                   (R-101; the CI job `guard`)
   mutants --base REV
                    break the lines the commits since REV changed in messaging-proto and
                    coordination-proto, one mutant at a time, and name each that no test of its
                    crate fails on. Not tried: Debug text, and what the time does not reach,
                    which it counts. Fails only when it could not judge them, or when the tree
-                   has something uncommitted (Linux, cargo-mutants; the workflow `mutants`, on
-                   pull requests)
+                   has something uncommitted (Linux, cargo-mutants; the workflow `mutants`)
 
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)

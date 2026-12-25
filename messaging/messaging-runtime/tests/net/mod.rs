@@ -1,8 +1,8 @@
 //! The in-memory transport the runtimes of these tests run over, and the nodes of a
 //! test mesh on it. A link is a pair of channels; [`Net`] holds what a test reaches
 //! into: it cuts the links between two nodes, stalls, fails or holds the sends of the
-//! links a node dialed, puts two nodes out of range or has their dial refused as
-//! untrusted, and reads what each lane of a dialed link began to send.
+//! links a node dialed, puts two nodes out of range, has their dial refused as untrusted
+//! or closed by the acceptor, and reads what each lane of a dialed link began to send.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
-    LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LaneIndex, PeeringConfig,
@@ -137,17 +137,31 @@ pub struct Net {
     /// The pairs whose dial the link layer refuses as untrusted, as TLS refuses a key
     /// no member record holds.
     pub untrusted: BTreeSet<(usize, usize)>,
+    /// The dials, by dialer and address, that the acceptor closes once the dialer knows
+    /// who it is and before it has a link.
+    pub closed: BTreeSet<(usize, usize)>,
     /// How often each node dialed each address, failed dials included.
     pub attempts: BTreeMap<(usize, usize), u64>,
     /// How many times each node fails to accept, at once, before it accepts.
     pub accept_errors: BTreeMap<usize, usize>,
-    /// The attachment both ends of every new link are on, if any.
-    pub attachment: Option<u32>,
     /// What the transport of every link samples when asked, `None` while it measures
     /// nothing.
     pub sample: Arc<Mutex<Option<LinkSample>>>,
-    /// The preference both ends of every new link have.
-    pub preference: Preference,
+}
+
+/// Where a node is dialed: both ends of the link are on the attachment `over`.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    pub over: AttachmentId,
+    pub node: usize,
+}
+
+/// The nodes `nodes` as static addresses, which the runtime dials over each attachment.
+#[must_use]
+pub fn seeds(nodes: impl IntoIterator<Item = usize>) -> Vec<Place> {
+    let over = AttachmentId::from_raw(u32::MAX);
+    let seeds = nodes.into_iter().map(|node| Place { over, node });
+    seeds.collect()
 }
 
 #[derive(Debug)]
@@ -159,9 +173,16 @@ pub struct MemTransport {
 }
 
 impl Transport for MemTransport {
-    type Addr = usize;
+    type Addr = Place;
     type Sender = MemSender;
     type Receiver = MemReceiver;
+
+    fn over(&self, attachment: AttachmentId, addr: &Place) -> Place {
+        Place {
+            over: attachment,
+            ..*addr
+        }
+    }
 
     async fn accept(&self) -> Result<MemLink, LinkError> {
         if let Ok(mut net) = self.net.lock()
@@ -179,17 +200,21 @@ impl Transport for MemTransport {
             .ok_or(LinkError::new(LinkErrorKind::Closed))
     }
 
-    async fn connect_to(&self, addr: &usize, peer: &PeerKey) -> Result<MemLink, LinkError> {
-        if self.keys.get(*addr).is_some_and(|key| key != peer) {
+    async fn connect_to(&self, addr: &Place, peer: &PeerKey) -> Result<MemLink, LinkError> {
+        if self.keys.get(addr.node).is_some_and(|key| key != peer) {
             return Err(LinkError::new(LinkErrorKind::Untrusted));
         }
         self.connect(addr).await
     }
 
-    async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
+    async fn connect(&self, addr: &Place) -> Result<MemLink, LinkError> {
+        let Place {
+            over: attachment,
+            node: addr,
+        } = *addr;
         let peer = *self
             .keys
-            .get(*addr)
+            .get(addr)
             .ok_or(LinkError::new(LinkErrorKind::Transport))?;
         let me = *self
             .keys
@@ -205,20 +230,20 @@ impl Transport for MemTransport {
             .net
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        *net.attempts.entry((self.me, *addr)).or_default() += 1;
-        let pair = (self.me.min(*addr), self.me.max(*addr));
+        *net.attempts.entry((self.me, addr)).or_default() += 1;
+        let pair = (self.me.min(addr), self.me.max(addr));
         if net.apart.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Transport));
         }
         if net.untrusted.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Untrusted));
         }
-        let attachment = net.attachment.map(AttachmentId::from_raw);
-        let preference = net.preference;
+        if net.closed.contains(&(self.me, addr)) {
+            return Err(LinkError::new(LinkErrorKind::Transport).reaching(peer));
+        }
         let remote = Link {
             peer: me,
             attachment,
-            preference,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -234,7 +259,7 @@ impl Transport for MemTransport {
             },
         };
         net.inboxes
-            .get(addr)
+            .get(&addr)
             .ok_or(LinkError::new(LinkErrorKind::Transport))?
             .send(remote)
             .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
@@ -254,7 +279,6 @@ impl Transport for MemTransport {
         Ok(Link {
             peer,
             attachment,
-            preference,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),

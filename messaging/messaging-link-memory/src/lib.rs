@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use messaging_link::{
-    AttachmentId, Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver,
-    MAX_MESSAGE_LEN, Preference, RawTransport,
+    AttachmentId, Beacon, BeaconEvent, ExtraCost, LaneSender, LinkError, LinkErrorKind,
+    LinkReceiver, MAX_MESSAGE_LEN, RawTransport,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
-pub const RADIO: AttachmentId = AttachmentId::from_raw(1);
+pub const RADIO: AttachmentId = AttachmentId::ONLY;
 
 const DEFAULT_SEED: u64 = 0x6d65_7368_2d6e_6574;
 
@@ -506,7 +506,8 @@ impl Beacon for RadioBeacon {
                 drop(events.send(BeaconEvent::AttachmentUp {
                     attachment: RADIO,
                     addrs: vec![self.me.to_be_bytes().to_vec()],
-                    preference: Preference::default(),
+                    routable: Vec::new(),
+                    extra_cost: ExtraCost::default(),
                 }));
             }
         }

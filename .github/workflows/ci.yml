@@ -4,14 +4,16 @@ on:
   pull_request:
   push:
     branches: [main]
-  # release.yml runs every job here on the tagged commit before it publishes.
+  # release.yml runs every job here but `findings` on the tagged commit before it publishes.
   workflow_call:
 
 permissions:
   contents: read
 
+# A push to a pull request cancels the run before it. On main each push keeps its run: it is
+# the only check of that push, and `findings` reads the commits of that push alone.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -46,7 +48,7 @@ jobs:
       - name: cargo xtask real-clock
         run: cargo xtask real-clock
 
-  # The 100-node simulations of `cargo xtask ci`, in three shares that together are
+  # The 100-node simulations of `cargo xtask ci`, in four shares that together are
   # every one of them, dealt by how long each takes (xtask/src/shares.rs). In the gate
   # they passed its 30 minutes.
   simulations:
@@ -55,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3]
+        share: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The shares build the same thing, so they share one cache and one of them saves it.
@@ -63,8 +65,8 @@ jobs:
         with:
           save-if: ${{ matrix.share == 1 }}
           nextest: "true"
-      - name: cargo xtask simulations --partition ${{ matrix.share }}/3
-        run: cargo xtask simulations --partition ${{ matrix.share }}/3
+      - name: cargo xtask simulations --partition ${{ matrix.share }}/4
+        run: cargo xtask simulations --partition ${{ matrix.share }}/4
 
   # Every cell of `cargo xtask ddil` and the table of them, which fails where it
   # differs from harness/ddil-expectations.txt. The table is uploaded when a cell
@@ -90,7 +92,6 @@ jobs:
   # The netns run in four shares that together are every cell. Each
   # share judges its cells alone, so its exit code is the whole verdict on them.
   ddil-netns:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -158,10 +159,11 @@ jobs:
       - name: cargo xtask link-local
         run: cargo xtask link-local
 
-  # R-107: the Found-by and Finding trailers of the pull request's commits are well
-  # formed, so `cargo xtask findings --report` counts what adversarial reviews found.
+  # R-107: the Found-by and Finding trailers of the commits of the pull request, or of
+  # the push to main, are well formed, so `cargo xtask findings --report` counts what
+  # adversarial reviews found. A tag has no base to read them from.
   findings:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -171,7 +173,7 @@ jobs:
       - uses: ./.github/actions/setup
       - name: cargo xtask findings
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: cargo xtask findings --base "$BASE_SHA"
 
   # The Python client as a release builds it: the sdist, the wheel from that sdist,

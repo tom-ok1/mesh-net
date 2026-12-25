@@ -14,7 +14,7 @@ use messaging_proto::{
     Diagnostic, LATE_COPY_MS, LinkId, MAX_KEPT_REQUESTS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
     MessageError, RETRY_BURST, Time, Timeout, Unroutable,
 };
-use messaging_wire::{Class, Data, Event, Frame, Hello, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
+use messaging_wire::{Class, Data, Event, Frame, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
 fn stranger() -> messaging_wire::NodeId {
     messaging_wire::NodeId::from_raw(99)
@@ -370,10 +370,7 @@ fn a_copy_sent_through_a_peer_that_stopped_being_adjacent_is_sent_again_at_once(
     assert_eq!(copies(&h.drain()), vec![(first, 60_000)]);
 
     h.advance(200);
-    let unheard = Frame::Hello(Hello {
-        heard: false,
-        release: false,
-    });
+    let unheard = h.hello_of_peer(first.as_raw(), false);
     h.node.receive(h.now, first, &unheard.encode());
     let out = h.drain();
     // Link `n` goes to peer `n`, its only link.

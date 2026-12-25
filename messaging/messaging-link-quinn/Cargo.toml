@@ -13,14 +13,14 @@ messaging-identity.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["sync", "macros", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "net", "time"] }
 futures-util.workspace = true
-socket2.workspace = true
+socket2 = { workspace = true, features = ["all"] }
 nix.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "test-util"] }
 messaging-testkit.workspace = true
 
 [lints]

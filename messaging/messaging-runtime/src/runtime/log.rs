@@ -12,7 +12,7 @@ use crate::TARGET;
 pub(super) fn source(kind: LinkKind) -> &'static str {
     match kind {
         LinkKind::Accepted => "accepted",
-        LinkKind::Dialed(DialTarget::Static(_)) => "static",
+        LinkKind::Dialed(DialTarget::Static { .. }) => "static",
         LinkKind::Dialed(DialTarget::Peer(_)) => "discovered",
     }
 }
@@ -27,6 +27,8 @@ pub(super) enum Reason {
     NeighbourLimit,
     NoAddress,
     Replaced,
+    Detached,
+    OtherAttachment,
 }
 
 impl Reason {
@@ -35,6 +37,7 @@ impl Reason {
             CloseReason::Dead => Reason::Dead,
             CloseReason::FullQueue => Reason::FullQueue,
             CloseReason::Replaced => Reason::Replaced,
+            CloseReason::Detached => Reason::Detached,
         }
     }
 
@@ -52,6 +55,8 @@ impl Reason {
             Reason::NeighbourLimit => "neighbour-limit",
             Reason::NoAddress => "no-address",
             Reason::Replaced => "replaced",
+            Reason::Detached => "detached",
+            Reason::OtherAttachment => "other-attachment",
         }
     }
 }

@@ -4,8 +4,8 @@
 //! entities, joined with messaging-runtime by request id.
 //! The subscriber is model-testkit's capture, as in messaging-runtime's tests. The
 //! nodes run on messaging-link-memory under paused tokio time, A - B - C in a line
-//! or A and C alone, but for the tests of `link_local`, which run QUIC nodes over an
-//! interface with a link-local address to read the preference each link is given.
+//! or A and C alone, but for the tests of `attachments`, which start QUIC nodes on
+//! interfaces of the host to read the attachment each link is on.
 
 mod members;
 
@@ -28,7 +28,7 @@ use members::id as node_id;
 use messaging_link_memory::Air;
 use messaging_node::{Config, Raw, no_beacon};
 use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::Level;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -427,8 +427,20 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
         while !ma.messaging_status().await?.reachable.contains(&forger_id) {
             pass(PROBE).await;
         }
+        let author = ma.node_id();
+        loop {
+            let (tell, told) = oneshot::channel();
+            let ask: Order = Box::new(move |node| {
+                tell.send(node.status().reachable.contains(&author)).ok();
+            });
+            orders.send(ask).map_err(|_| "the forger stopped")?;
+            if told.await? {
+                break;
+            }
+            pass(PROBE).await;
+        }
 
-        let (author, unheld) = (ma.node_id(), TaskId::from_bytes([0x5a; 16]));
+        let unheld = TaskId::from_bytes([0x5a; 16]);
         let forged = |task: TaskId| {
             Request {
                 op: FEEDBACK,
@@ -569,6 +581,65 @@ async fn a_dropped_message_warns_with_its_reason_inside_the_span_of_a_task_held_
         ]
     );
     assert_eq!(node_in(seen, unopened.span, "node"), Some(author.as_str()));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entity_there_is_no_room_for_warns_and_is_counted() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let air = Air::new();
+    let a = start(&air, SA, &[SC], &[])?;
+    let c = mesh_node(&air, SC, &[SA], &[SA])?;
+    let (orders, ordered) = mpsc::unbounded_channel::<Order>();
+    let ma = a.handle.clone();
+    let runners = async { tokio::join!(a.runner.run(), forger(c, ordered)) };
+    beside(runners, async {
+        let (_, _subscription) = ma.subscribe("**".parse()?).await?;
+        while !ma
+            .messaging_status()
+            .await?
+            .reachable
+            .contains(&node_id(SC))
+        {
+            pass(PROBE).await;
+        }
+        pass(Duration::from_secs(5)).await;
+        let entity = Entity {
+            kind: PUMP,
+            version: 1,
+            live: true,
+            lifetime_ms: 3_600_000,
+            accepts: Vec::new(),
+            body: vec![0; 64_000],
+        }
+        .encode()?;
+        for i in 0..150 {
+            let (topic, entity) = (EntityId::new(format!("e{i}"))?, entity.clone());
+            let order: Order = Box::new(move |node| {
+                drop(node.publish(topic.topic().clone(), entity));
+            });
+            orders.send(order).map_err(|_| "the forger stopped")?;
+            pass(PROBE).await;
+        }
+        let (held, dropped) = (ma.entities_raw().await?.len(), ma.counters().await?);
+        assert!(dropped.entities_dropped > 0, "{held} are held");
+        assert_eq!(held + usize::try_from(dropped.entities_dropped)?, 150);
+        Ok(())
+    })
+    .await?;
+
+    let seen = capture.seen();
+    let warned: Vec<_> = seen.events_saying("entity dropped").collect();
+    let first = warned.first().ok_or("no entity was dropped")?;
+    assert_eq!(first.level, Level::WARN);
+    assert_eq!(
+        ["entity", "origin", "reason"].map(|field| first.field(field)),
+        [
+            Some("e131"),
+            Some(node_id(SC).to_string().as_str()),
+            Some("no-room")
+        ]
+    );
     Ok(())
 }
 
@@ -1114,18 +1185,16 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
     Ok(())
 }
 
-/// The preference each QUIC link is given, read from the link spans of QUIC nodes over
-/// an interface with `fe80::1` that carries multicast, named by
-/// `MESH_LINK_LOCAL_INTERFACE`: `cargo xtask link-local` runs these in a network
-/// namespace with such an interface, and on macOS `lo0` is one.
-mod link_local {
-    use std::collections::BTreeMap;
+/// The attachment of each QUIC link, read from the link spans of two nodes on interfaces
+/// of the host.
+mod attachments {
     use std::future::Future;
-    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
     use std::time::Duration;
 
-    use coordination_node::{Discovery, RuntimeError};
-    use messaging_node::{InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig};
+    use coordination_node::{
+        Discovery, Host, Interface, InterfaceRule, MeshConfig, QuicConfig, RuntimeError, ThisHost,
+    };
 
     use super::{TestResult, members, node_id, node_in, pass};
     use model_testkit::capture::{Capture, Seen};
@@ -1134,26 +1203,9 @@ mod link_local {
     const SL: [u8; 32] = [81; 32];
     const SH: [u8; 32] = [82; 32];
 
-    /// The name and index of the interface with `fe80::1`.
-    fn interface() -> TestResult<(String, u32)> {
-        let name = std::env::var("MESH_LINK_LOCAL_INTERFACE").map_err(
-            |_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local",
-        )?;
-        let index = nix::net::if_::if_nametoindex(name.as_str())?;
-        Ok((name, index))
-    }
-
-    fn ranking(interface: &str) -> BTreeMap<String, Preference> {
-        BTreeMap::from([(interface.to_owned(), Preference::from_raw(7))])
-    }
-
-    fn any_port() -> SocketAddr {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    }
-
     type LinkFields<'a> = (Option<&'a str>, Option<&'a str>, bool);
 
-    /// The source, preference and closing of each link span of node `of` toward
+    /// The source, attachment and closing of each link span of node `of` toward
     /// `peer`, in the order they opened.
     fn links(seen: &Seen, of: [u8; 32], peer: [u8; 32]) -> Vec<LinkFields<'_>> {
         let (of, peer) = (node_id(of).to_string(), node_id(peer).to_string());
@@ -1162,8 +1214,18 @@ mod link_local {
                 span.field("peer") == Some(peer.as_str())
                     && node_in(seen, Some(*at), "node") == Some(of.as_str())
             })
-            .map(|(_, span)| (span.field("source"), span.field("preference"), span.closed))
+            .map(|(_, span)| (span.field("source"), span.field("attachment"), span.closed))
             .collect()
+    }
+
+    /// The index of the interface of this host that `is_it` picks, as a span states it.
+    fn index_of(is_it: impl Fn(&Interface) -> bool) -> TestResult<String> {
+        let held = ThisHost.interfaces()?;
+        let it = held
+            .iter()
+            .find(|on| is_it(on))
+            .ok_or("no such interface")?;
+        Ok(it.index.to_string())
     }
 
     /// What was captured once `done` holds of it, within ten seconds.
@@ -1195,44 +1257,29 @@ mod link_local {
         }
     }
 
-    /// The table of `QuicConfig::interface_preference` reaches the QUIC transport
-    /// `coordination_node::start` builds: a link the node dials to `fe80::1` on the
-    /// interface gets what the table gives that interface, and the peer, whose
-    /// table is empty, gives its end of the link the default.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
-    async fn a_link_dialed_to_a_link_local_address_gets_the_preference_the_tuning_gives_its_interface()
-    -> TestResult {
-        let (interface, index) = interface()?;
+    async fn a_link_to_a_seed_names_the_attachment_it_is_on() -> TestResult {
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
-        let h_quic = QuicConfig::new(any_port());
-        let h = coordination_node::start(
-            &MeshConfig::new(SH, members::MESH, members::issuer(), records.clone()),
-            h_quic,
-            Vec::new(),
-            Discovery::Off,
-        )?;
-        let mut l_quic = QuicConfig::new(any_port());
-        l_quic.interface_preference = ranking(&interface);
-        let fe80_1 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-        let dial = vec![SocketAddr::V6(SocketAddrV6::new(
-            fe80_1,
-            h.local_addr.port(),
-            0,
-            index,
-        ))];
-        let l = coordination_node::start(
-            &MeshConfig::new(SL, members::MESH, members::issuer(), records),
-            l_quic,
-            dial,
-            Discovery::Off,
-        )?;
+        let start = |seed, listen, seeds| -> TestResult<_> {
+            let quic = QuicConfig::new(listen);
+            let config = MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
+            Ok(coordination_node::start(
+                &config,
+                quic,
+                seeds,
+                Discovery::None,
+            )?)
+        };
+        let port = UdpSocket::bind("[::]:0")?.local_addr()?.port();
+        let any = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        let h = start(SH, any(port), Vec::new())?;
+        let there = SocketAddr::from(([127, 0, 0, 1], port));
+        let l = start(SL, any(0), vec![there])?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
             h.and(l)
         };
-
         let seen = beside(
             runners,
             until(&capture, |seen| {
@@ -1240,77 +1287,56 @@ mod link_local {
             }),
         )
         .await?;
-        assert_eq!(links(&seen, SL, SH), [(Some("static"), Some("7"), false)]);
-        assert_eq!(links(&seen, SH, SL), [(Some("accepted"), Some("0"), false)]);
+        let loopback = index_of(|on| on.loopback)?;
+        let on = Some(loopback.as_str());
+        assert_eq!(links(&seen, SL, SH), [(Some("static"), on, false)]);
+        assert_eq!(links(&seen, SH, SL), [(Some("accepted"), on, false)]);
         Ok(())
     }
 
-    /// The table reaches the beacon `coordination_node::start` builds. Linked to a peer over
-    /// `::1`, which no table ranks, the node whose table ranks the link-local interface
-    /// higher dials the peer again over it once it hears the peer there, though its id is the higher
-    /// one, which dials no peer it has no link to, and keeps the first link. The
-    /// announcements come a minute apart, so the peer, started after the node's first
-    /// announcements, hears none before it is linked.
+    /// Two nodes that know no address of each other find each other by multicast, and link
+    /// on the interface that carries it.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "needs an interface with fe80::1 that carries multicast: cargo xtask link-local"]
-    async fn a_node_linked_over_localhost_dials_a_peer_again_over_a_link_local_interface_its_table_ranks_higher()
-    -> TestResult {
-        let (interface, _) = interface()?;
+    async fn nodes_that_know_no_address_find_each_other_by_multicast() -> TestResult {
+        let interface = std::env::var("MESH_LINK_LOCAL_INTERFACE").map_err(
+            |_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local",
+        )?;
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
-        let node = |seed, dial, interface_preference| -> TestResult<_> {
-            let mut config =
-                MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
-            config.neighbours = PeeringConfig {
-                announce_interval_ms: 60_000,
-                expiry_ms: 120_000,
-                ..PeeringConfig::default()
-            };
-            let mut quic = QuicConfig::new(any_port());
-            quic.interface_preference = interface_preference;
-            let discovery = Discovery::LinkLocal {
-                interfaces: InterfaceSelection::Named(vec![interface.clone()]),
-                port: BEACON_PORT,
-            };
-            Ok(coordination_node::start(&config, quic, dial, discovery)?)
+        let start = |seed| -> TestResult<_> {
+            let mut quic = QuicConfig::new(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)));
+            let mut others = InterfaceRule::new("*".parse()?);
+            others.used = false;
+            quic.interfaces = vec![InterfaceRule::new(interface.parse()?), others];
+            let config = MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
+            let discovery = Discovery::LinkLocal { port: BEACON_PORT };
+            Ok(coordination_node::start(
+                &config,
+                quic,
+                Vec::new(),
+                discovery,
+            )?)
         };
-        let h = node(SH, Vec::new(), ranking(&interface))?;
-        let h_port = h.local_addr.port();
-        let h_runner = h.runner.run();
-        tokio::pin!(h_runner);
-        beside(&mut h_runner, async {
-            pass(Duration::from_secs(1)).await;
-            Ok(())
-        })
-        .await?;
-        let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, h_port));
-        let l = node(SL, vec![loopback], BTreeMap::new())?;
+        let (h, l) = (start(SH)?, start(SL)?);
         let runners = async {
-            let (h, l) = tokio::join!(h_runner, l.runner.run());
+            let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
             h.and(l)
         };
-
         let seen = beside(
             runners,
             until(&capture, |seen| {
-                links(seen, SH, SL).len() == 2 && links(seen, SL, SH).len() == 2
+                !links(seen, SL, SH).is_empty() && !links(seen, SH, SL).is_empty()
             }),
         )
         .await?;
-        assert_eq!(
-            links(&seen, SH, SL),
-            [
-                (Some("accepted"), Some("0"), false),
-                (Some("discovered"), Some("7"), false)
-            ]
-        );
-        assert_eq!(
-            links(&seen, SL, SH),
-            [
-                (Some("static"), Some("0"), false),
-                (Some("accepted"), Some("0"), false)
-            ]
-        );
+        let mut ends = links(&seen, SL, SH);
+        ends.extend(links(&seen, SH, SL));
+        let there = index_of(|on| on.name == interface)?;
+        let on_it = |(_, attachment, _): &LinkFields<'_>| *attachment == Some(there.as_str());
+        assert!(ends.iter().all(on_it), "{ends:?}");
+        let found = |(source, ..): &LinkFields<'_>| *source == Some("discovered");
+        assert!(ends.iter().any(found), "{ends:?}");
         Ok(())
     }
 }

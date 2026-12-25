@@ -1,7 +1,7 @@
 //! Tests are not removed, ignored or switched off to get green (R-101). Compares the
 //! tests of the working tree with those of a base revision, test by test; CI runs it on
-//! every pull request. Harness files, the other way to weaken a check, are behind
-//! CODEOWNERS.
+//! every pull request and push to main. Harness files, the other way to weaken a check,
+//! have the owners CODEOWNERS names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -68,8 +68,8 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
             "guard (against {base}):\n{}\n\
              Never remove, ignore or switch off a test to get green: fix the code, or replace the \
              test with one that checks the same promise. A renamed test counts as gone. If it is \
-             meant, say why in the pull request, test by test; a human approves it with the label \
-             `{APPROVAL_LABEL}`.",
+             meant, open a pull request that says why, test by test; a human approves it with the \
+             label `{APPROVAL_LABEL}`.",
             problems.join("\n")
         )))
     }

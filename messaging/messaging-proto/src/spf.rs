@@ -1,64 +1,104 @@
-use messaging_wire::{LsaBody, MAX_NEIGHBORS, NodeId};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+use messaging_wire::{LsaBody, NodeId};
+use model::AttachmentId;
 
 #[cfg(test)]
 mod tests;
 
-const DEGRADED_COST: u32 = 5;
 const HOPS_PER_WORD: usize = 64;
-const WORDS: usize = MAX_NEIGHBORS.div_ceil(HOPS_PER_WORD);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Edge {
+    pub(crate) to: NodeId,
+    pub(crate) near: AttachmentId,
+    pub(crate) far: AttachmentId,
+    pub(crate) cost: u32,
+}
+
+pub(crate) fn edges<'a>(
+    lsdb: &impl Fn(&NodeId) -> Option<&'a LsaBody>,
+    from: NodeId,
+) -> impl Iterator<Item = Edge> {
+    let rows = lsdb(&from)
+        .into_iter()
+        .flat_map(|body| body.attachments.iter());
+    rows.flat_map(move |(near, on)| {
+        on.links().filter_map(move |link| {
+            let there = lsdb(&link.peer)?.attachments.get(link.peer_attachment)?;
+            let theirs = there.links.get(&(from, near))?;
+            Some(Edge {
+                to: link.peer,
+                near,
+                far: link.peer_attachment,
+                cost: u32::from(link.cost.max(*theirs).as_raw()),
+            })
+        })
+    })
+}
+
+pub(crate) fn distances<'a>(
+    lsdb: &impl Fn(&NodeId) -> Option<&'a LsaBody>,
+    from: NodeId,
+) -> BTreeMap<NodeId, u32> {
+    let mut best = BTreeMap::new();
+    let mut queue = BinaryHeap::from([Reverse((0_u32, from))]);
+    while let Some(Reverse((distance, node))) = queue.pop() {
+        if best.contains_key(&node) {
+            continue;
+        }
+        best.insert(node, distance);
+        for edge in edges(lsdb, node).filter(|edge| !best.contains_key(&edge.to)) {
+            queue.push(Reverse((distance + edge.cost, edge.to)));
+        }
+    }
+    best
+}
 
 pub(crate) fn first_hops<'a>(
     me: NodeId,
     lsdb: impl Fn(&NodeId) -> Option<&'a LsaBody>,
-    is_up: impl Fn(&NodeId) -> bool,
+    is_up: impl Fn(&Edge) -> bool,
     previous: Option<&BTreeMap<NodeId, NodeId>>,
 ) -> BTreeMap<NodeId, NodeId> {
-    let Some(local) = lsdb(&me) else {
-        return BTreeMap::new();
-    };
-    let peers = local.neighbors.as_slice();
-    let mut best = BTreeMap::from([(me, (0_u32, [0_u64; WORDS]))]);
+    let peers: BTreeSet<NodeId> = edges(&lsdb, me)
+        .filter(|edge| is_up(edge))
+        .map(|edge| edge.to)
+        .collect();
+    let peers: Vec<NodeId> = peers.into_iter().collect();
+    let none = vec![0_u64; peers.len().div_ceil(HOPS_PER_WORD)];
+    let mut best = BTreeMap::from([(me, (0_u32, none.clone()))]);
     let mut queue = BinaryHeap::from([Reverse((0_u32, me))]);
-    while let Some(Reverse((dist, u))) = queue.pop() {
-        let Some(&(_, hops)) = best.get(&u).filter(|(d, _)| *d == dist) else {
+    while let Some(Reverse((distance, from))) = queue.pop() {
+        let Some((_, hops)) = best.get(&from).filter(|(d, _)| *d == distance) else {
             continue;
         };
-        let Some(body) = lsdb(&u) else {
-            continue;
-        };
-        for (index, &v) in body.neighbors.as_slice().iter().enumerate() {
-            if v == me || (u == me && !is_up(&v)) {
+        let hops = hops.clone();
+        for edge in edges(&lsdb, from) {
+            let to = edge.to;
+            if to == me || (from == me && !is_up(&edge)) {
                 continue;
             }
-            let known = best.get(&v).map(|(d, _)| *d);
-            if known.is_some_and(|d| d <= dist) {
+            let candidate = distance + edge.cost;
+            let known = best.get_mut(&to);
+            if known.as_ref().is_some_and(|(d, _)| *d < candidate) {
                 continue;
             }
-            let Some(other) = lsdb(&v).filter(|r| r.neighbors.contains(&u)) else {
-                continue;
-            };
-            let cost = if body.neighbors.degraded(v) || other.neighbors.degraded(u) {
-                DEGRADED_COST
+            let via = if from == me {
+                only(&peers, to, &none)
             } else {
-                1
+                hops.clone()
             };
-            let candidate = dist + cost;
-            let mut via = hops;
-            if u == me
-                && let Some(word) = via.get_mut(index / HOPS_PER_WORD)
-            {
-                *word = 1 << (index % HOPS_PER_WORD);
-            }
-            if known.is_none_or(|d| candidate < d) {
-                best.insert(v, (candidate, via));
-                queue.push(Reverse((candidate, v)));
-            } else if known == Some(candidate)
-                && let Some((_, tied)) = best.get_mut(&v)
-            {
-                for (word, more) in tied.iter_mut().zip(via) {
-                    *word |= more;
+            match known {
+                Some((d, tied)) if *d == candidate => {
+                    for (word, more) in tied.iter_mut().zip(via) {
+                        *word |= more;
+                    }
+                }
+                _ => {
+                    best.insert(to, (candidate, via));
+                    queue.push(Reverse((candidate, to)));
                 }
             }
         }
@@ -67,9 +107,19 @@ pub(crate) fn first_hops<'a>(
     best.into_iter()
         .filter_map(|(dst, (_, hops))| {
             let old = previous.and_then(|routes| routes.get(&dst));
-            choose_first_hop(peers, &hops, old).map(|hop| (dst, hop))
+            choose_first_hop(&peers, &hops, old).map(|hop| (dst, hop))
         })
         .collect()
+}
+
+fn only(peers: &[NodeId], peer: NodeId, none: &[u64]) -> Vec<u64> {
+    let mut hops = none.to_vec();
+    if let Ok(i) = peers.binary_search(&peer)
+        && let Some(word) = hops.get_mut(i / HOPS_PER_WORD)
+    {
+        *word = 1 << (i % HOPS_PER_WORD);
+    }
+    hops
 }
 
 fn choose_first_hop(peers: &[NodeId], hops: &[u64], old: Option<&NodeId>) -> Option<NodeId> {
@@ -85,20 +135,4 @@ fn choose_first_hop(peers: &[NodeId], hops: &[u64], old: Option<&NodeId>) -> Opt
     peers
         .get(i * HOPS_PER_WORD + usize::try_from(bits.trailing_zeros()).ok()?)
         .copied()
-}
-
-pub(crate) fn two_way_neighbors<'a>(
-    lsdb: &impl Fn(&NodeId) -> Option<&'a LsaBody>,
-    u: NodeId,
-) -> Vec<NodeId> {
-    lsdb(&u)
-        .map(|body| {
-            body.neighbors
-                .as_slice()
-                .iter()
-                .copied()
-                .filter(|v| lsdb(v).is_some_and(|back| back.neighbors.contains(&u)))
-                .collect()
-        })
-        .unwrap_or_default()
 }

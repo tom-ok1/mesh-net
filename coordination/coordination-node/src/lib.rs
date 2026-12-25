@@ -20,17 +20,20 @@ pub use coordination_proto::{
     TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView, accepts, decode_body, encode_body,
 };
 use coordination_proto::{AgentSessionId, Engine, Output, Report};
+use messaging_node::discovered;
 pub use messaging_node::{
-    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, InterfaceSelection, Issuer,
-    MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
-    RecordTextError, RuntimeConfig, StartError, Topology, public_key,
+    Attached, Attachment, Closes, Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery,
+    HexError, Host, Interface, InterfacePattern, InterfacePatternError, InterfaceRule, Issuer,
+    MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, QuicConfig, RecordTextError,
+    RuntimeConfig, Sockets, StartError, ThisHost, Topology, UndialableSeed, Unheard, Unheld,
+    attach, public_key,
 };
-use messaging_node::{DEFAULT_BEACON_PORT, link_local, no_beacon};
 use model::IncomingEvent as MessagingEvent;
 pub use model::{
-    CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
-    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
-    Status as MessagingStatus,
+    AttachmentId, CandidateSource, CandidateState, CapacityError, Cost,
+    Counters as MessagingCounters, DialFailure, ExtraCost, LinkInfo, LinkOrigin, LinkSample,
+    LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError, StatedAttachment,
+    StatedLink, Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
@@ -98,6 +101,7 @@ pub fn generate_seed() -> Result<[u8; 32], SeedError> {
 pub struct Started {
     pub node_id: NodeId,
     pub local_addr: SocketAddr,
+    pub sockets: Sockets,
     pub handle: CoordinationHandle,
     pub notices: Notices,
     pub runner: Runner,
@@ -125,37 +129,13 @@ impl Runner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Discovery {
-    Off,
-    LinkLocal {
-        interfaces: InterfaceSelection,
-        port: u16,
-    },
-}
-
-impl Default for Discovery {
-    fn default() -> Self {
-        Self::LinkLocal {
-            interfaces: InterfaceSelection::All,
-            port: DEFAULT_BEACON_PORT,
-        }
-    }
-}
-
 pub fn start(
     mesh: &MeshConfig,
     quic: QuicConfig,
-    dial: Vec<SocketAddr>,
+    seeds: Vec<SocketAddr>,
     discovery: Discovery,
 ) -> Result<Started, StartError> {
-    let started = match discovery {
-        Discovery::Off => messaging_node::start(mesh, quic, dial, no_beacon),
-        Discovery::LinkLocal { interfaces, port } => {
-            messaging_node::start(mesh, quic, dial, link_local(interfaces, port))
-        }
-    }?;
+    let started = messaging_node::start(mesh, quic, seeds, discovered(discovery))?;
     let StartedOn {
         node_id,
         handle,
@@ -164,6 +144,7 @@ pub fn start(
     Ok(Started {
         node_id,
         local_addr: started.bound.local_addr,
+        sockets: started.bound.sockets,
         handle,
         notices: started.notices,
         runner,

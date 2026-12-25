@@ -39,7 +39,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             peer = %peer,
             link = id.as_raw(),
             source = source(kind),
-            preference = link.preference.as_raw(),
+            attachment = link.attachment.as_raw(),
             reason = Empty,
         );
         info!(target: TARGET, parent: &span, "link up");

@@ -121,9 +121,12 @@ async fn a_dial_whose_first_connection_loses_its_finished_links_within_15_s() ->
     let toward_a = UdpSocket::bind("127.0.0.1:0").await?;
     let toward_b = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_addr = toward_a.local_addr()?;
-    let acceptor_addr = acceptor.local_addr()?;
+    let acceptor_addr = acceptor.local_addr();
     let exchange = async {
-        let (outbound, inbound) = tokio::join!(dialer.connect(&relay_addr), acceptor.accept());
+        let (outbound, inbound) = tokio::join!(
+            async { dialer.connect(&relay_addr.into()).await },
+            acceptor.accept()
+        );
         let (mut at_dialer, mut at_acceptor) = (outbound?, inbound?);
         at_dialer
             .sender

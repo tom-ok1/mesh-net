@@ -633,6 +633,12 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
         assert_eq!(at_a.origin(), admin::LinkOrigin::Accepted, "{at_a:?}");
         assert_eq!(at_b.origin(), admin::LinkOrigin::DialedStatic, "{at_b:?}");
         for link in [at_a, at_b] {
+            assert_eq!((link.attachment, link.cost), (0, 10), "{link:?}");
+            assert_eq!(link.peer_attachment, Some(0), "{link:?}");
+            assert_eq!(
+                link.interface, None,
+                "no interface has the number 0: {link:?}"
+            );
             assert!(link.heard, "{link:?}");
             let heard_ago_ms = link.heard_ago_ms.ok_or("two-way but never heard")?;
             assert!(
@@ -667,6 +673,8 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
             candidates,
             [admin::PeerCandidate {
                 peer: Some(1),
+                attachment: 0,
+                interface: None,
                 source: Some(admin::peer_candidate::Source::StaticAddress(
                     admin::StaticAddress { index: 0 }
                 )),
@@ -764,11 +772,23 @@ async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves
 {
     with_two_nodes("lsdb", |mesh| async move {
         let (mut a, mut b) = (mesh.a_admin().await?, mesh.b_admin().await?);
-        let neighbours = |records: &[admin::LinkStateRecord], origin| {
-            record(records, origin).map(|r| r.neighbors.clone())
+        let attachments = |records: &[admin::LinkStateRecord], origin| {
+            record(records, origin).map(|r| r.attachments.clone())
+        };
+        let linked_to = |neighbour| {
+            vec![admin::StatedAttachment {
+                attachment: 0,
+                interface: None,
+                links: vec![admin::StatedLink {
+                    peer: neighbour,
+                    peer_attachment: 0,
+                    cost: 10,
+                }],
+            }]
         };
         let (at_a, at_b) = agreed(&mut a, &mut b, |records| {
-            neighbours(records, 1) == Some(vec![2]) && neighbours(records, 2) == Some(vec![1])
+            attachments(records, 1) == Some(linked_to(2))
+                && attachments(records, 2) == Some(linked_to(1))
         })
         .await?;
         assert_eq!(at_a.digest, at_b.digest, "same versions, same digest");
@@ -800,7 +820,7 @@ async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves
             after.sequence > before.sequence,
             "{before:?} then {after:?}"
         );
-        assert_eq!(after.neighbors, [1]);
+        assert_eq!(after.attachments, linked_to(1));
         Ok(())
     })
     .await

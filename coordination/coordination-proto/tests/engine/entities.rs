@@ -170,6 +170,84 @@ fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock()
 }
 
 #[test]
+fn an_update_moves_the_time_its_entity_expires_and_a_forgotten_one_has_none() -> TestResult {
+    let mut owner = engine(2);
+    let mut receiver = engine(1);
+    for (now, lifetime_ms, expires_at) in [(0, 1_000, 1_000), (500, 1_000, 1_500), (600, 300, 900)]
+    {
+        owner.publish_entity(at(now), new_entity("x", lifetime_ms, Vec::new())?)?;
+        for (t, p) in published(&mut owner) {
+            receiver.handle_published(at(now), node(2), &t, &p);
+        }
+        assert_eq!(receiver.poll_timeout(), Some(at(expires_at)));
+    }
+    receiver.unsubscribe(&pattern("**")?);
+    assert_eq!(receiver.poll_timeout(), None);
+    Ok(())
+}
+
+fn entity_events(e: &mut Engine) -> Vec<(&'static str, String, u16)> {
+    outputs(e)
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Event(Event::EntityExpired { id, owner }) => {
+                Some(("expired", id.to_string(), owner.as_raw()))
+            }
+            Output::Event(Event::EntityChanged(r)) => {
+                Some(("changed", r.id.to_string(), r.owner.as_raw()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_entity_that_arrives_over_an_expired_one_is_reported_after_its_end() -> TestResult {
+    let mut receiver = engine(1);
+    for (now, origin) in [(0, 2), (1_000, 3)] {
+        let mut owner = engine(origin);
+        owner.publish_entity(at(now), new_entity("x", 1_000, Vec::new())?)?;
+        for (t, p) in published(&mut owner) {
+            receiver.handle_published(at(now), node(origin), &t, &p);
+        }
+    }
+    assert_eq!(
+        entity_events(&mut receiver),
+        [("changed", 2), ("expired", 2), ("changed", 3)].map(|(what, owner)| (
+            what,
+            "x".to_owned(),
+            owner
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn entities_that_expire_together_are_reported_in_the_order_they_expire() -> TestResult {
+    let mut owner = engine(2);
+    let mut receiver = engine(1);
+    for (id, lifetime_ms) in [
+        ("b", 3_000),
+        ("e", 1_000),
+        ("a", 2_000),
+        ("d", 1_000),
+        ("f", 1_000),
+    ] {
+        owner.publish_entity(at(0), new_entity(id, lifetime_ms, Vec::new())?)?;
+    }
+    for (t, p) in published(&mut owner) {
+        receiver.handle_published(at(0), node(2), &t, &p);
+    }
+    outputs(&mut receiver);
+    receiver.handle_timeout(at(3_000));
+    assert_eq!(
+        entity_events(&mut receiver),
+        ["d", "e", "f", "a", "b"].map(|id| ("expired", id.to_owned(), 2))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     let mut e = owner().unwrap();
     let mut author = engine(1);

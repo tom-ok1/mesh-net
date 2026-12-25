@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{Discovery, MeshConfig, Notices};
+use coordination_node::{Discovery, Host as _, MeshConfig, Notices, ThisHost, Unheld, attach};
 use meshd::cli::{self, Command, Issue};
 use meshd::metrics::{Metrics, serve_metrics};
 use meshd::settings::{LogFormat, Run, SocketConfig};
@@ -67,19 +67,48 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
             run.seed_file.display()
         )?;
     }
+    if let Some(unheard) = run.unheard() {
+        writeln!(std::io::stderr().lock(), "warning: {unheard}")?;
+    }
     let metrics = match run.metrics {
         Some(address) => format!(", and /metrics on {address}"),
         None => String::new(),
     };
     writeln!(
         std::io::stdout().lock(),
-        "ok: node {} would listen on {}, serve applications on {} and its operator on {}{metrics}",
+        "ok: node {} would listen on {}, serve applications on {} and its operator on {}{metrics}{}",
         own.node,
         run.quic.listen,
         shown(&run.socket),
-        shown(&run.admin)
+        shown(&run.admin),
+        interfaces(run)?
     )?;
     Ok(())
+}
+
+fn interfaces(run: &Run) -> Result<String, Failure> {
+    let here = ThisHost
+        .interfaces()
+        .map_err(|e| failed("cannot list the interfaces of this machine", &e))?;
+    let used: Vec<String> = attach(&run.quic.interfaces, &here, run.quic.listen)
+        .into_values()
+        .map(|on| match on.extra_cost.as_raw() {
+            0 => on.interface.name,
+            extra => format!("{} (extra cost {extra})", on.interface.name),
+        })
+        .collect();
+    let on = match used.as_slice() {
+        _ if run.quic.interfaces.is_empty() => String::new(),
+        [] => ", on no interface this machine has now".to_owned(),
+        used => format!(", on the interfaces {}", used.join(", ")),
+    };
+    let refusal = match Unheld::on(run.quic.listen, used.len()) {
+        Some(unheld) => {
+            format!("; but on this machine, as it is now, run would refuse: {unheld}")
+        }
+        None => String::new(),
+    };
+    Ok(on + &refusal)
 }
 
 fn shown(socket: &SocketConfig) -> String {
@@ -210,8 +239,8 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     config.neighbours = run.neighbours;
     config.protocol = run.protocol;
     config.runtime = run.runtime;
-    let discover = run.discovery != Discovery::Off;
-    let node = coordination_node::start(&config, run.quic, run.dial, run.discovery)
+    let discover = run.discovery != Discovery::None;
+    let node = coordination_node::start(&config, run.quic, run.seeds, run.discovery)
         .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
         target: TARGET,
@@ -248,6 +277,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         Ok(reason) => tracing::info!(target: TARGET, reason, "meshd is stopping"),
         Err(failure) => tracing::error!(target: TARGET, %failure, "meshd is stopping"),
     }
+    node.sockets.close().await;
     stopped.map(drop)
 }
 

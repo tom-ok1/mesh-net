@@ -3,11 +3,12 @@ mod lanes;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
-    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, Preference, PublishDrop,
-    RequestError, RequestId, Run, Time, Timeout, Unroutable,
+    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, PublishDrop, RequestError,
+    RequestId, Run, Time, Timeout, Topology, Unroutable,
 };
+use messaging_testkit::linked_on;
 use messaging_wire::{
-    CapacityError, Frame, LsaBody, MeshId, NeighborList, NodeId, Pattern, Subscriptions, Topic,
+    CapacityError, Frame, LsaBody, MeshId, NodeId, Pattern, Subscriptions, Topic,
 };
 
 #[test]
@@ -71,6 +72,7 @@ fn a_config_with_fast_hellos_is_valid_and_one_refreshing_lsas_too_slowly_is_not(
 fn the_default_peering_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_is_not() {
     assert!(PeeringConfig::default().validate().is_ok());
     assert_eq!(PeeringConfig::default().max_neighbors, 10);
+    assert_eq!(PeeringConfig::default().topology, Topology::Adaptive);
     let broken = PeeringConfig {
         expiry_ms: 1,
         ..PeeringConfig::default()
@@ -95,7 +97,7 @@ fn a_delivery_tree_links_the_path_to_a_subscriber_of_the_topic_and_is_empty_with
             origin,
             seq: 1,
             run: 0,
-            neighbors: NeighborList::new(neighbors)?,
+            attachments: linked_on(AttachmentId::ONLY, neighbors)?,
             subscriptions: Subscriptions::new(subscriptions)?,
         })
     };
@@ -278,8 +280,7 @@ fn accept(node: &mut Core, seed: u8) -> Result<(LinkId, NodeId), Box<dyn std::er
     node.link_up(
         Time::ZERO,
         &public_key([seed; 32]),
-        None,
-        Preference::default(),
+        AttachmentId::ONLY,
         LinkKind::Accepted,
     )
     .map_err(|refused| format!("link refused: {refused:?}").into())

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messaging_link::{
-    AttachmentId, Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, Transport,
+    AttachmentId, Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, PeerKey,
+    Transport,
 };
 use messaging_proto::{
     Core, CoreOutput, Dial, DialFailure, DialTarget, LANES, LaneIndex, LinkId, LinkKind, Refused,
@@ -27,7 +28,7 @@ use self::link::Attached;
 use self::log::{Reason, source, timeout};
 use self::tasks::{
     AnnounceBatch, accept_loop, beacon_recv_loop, beacon_rescan_loop, beacon_send_loop, dial_span,
-    dial_target,
+    dial_target, knock_loop, say_dial_failed,
 };
 use crate::TARGET;
 use crate::sys::{Clock, Supervisor};
@@ -35,6 +36,7 @@ use crate::sys::{Clock, Supervisor};
 const EVENT_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
 const NOTICE_QUEUE: usize = 64;
+const MOST_REASONS_SAID: usize = 16;
 
 const fn link_lane(lane: LaneIndex) -> Option<Lane> {
     Lane::new(lane.index())
@@ -89,15 +91,25 @@ impl Notices {
     }
 }
 
+#[derive(Debug)]
+enum DialEnd {
+    Failed(DialFailure),
+    Closed(PeerKey),
+}
+
 enum Input<S, R> {
     Up {
         link: Link<S, R>,
         kind: LinkKind,
     },
-    DialFailed {
+    DialEnded {
         target: DialTarget,
-        why: DialFailure,
+        ended: DialEnd,
+        dial: Span,
+        reason: LinkErrorKind,
+        error: String,
     },
+    Knocked(AttachmentId),
     Beacon(BeaconEvent),
     Received {
         link: LinkId,
@@ -116,7 +128,15 @@ impl<S, R> Input<S, R> {
     fn kind(&self) -> &'static str {
         match self {
             Input::Up { .. } => "up",
-            Input::DialFailed { .. } => "dial-failed",
+            Input::DialEnded {
+                ended: DialEnd::Failed(_),
+                ..
+            } => "dial-failed",
+            Input::DialEnded {
+                ended: DialEnd::Closed(_),
+                ..
+            } => "dial-closed",
+            Input::Knocked(_) => "knocked",
             Input::Beacon(_) => "beacon",
             Input::Received { .. } => "received",
             Input::Sent { .. } => "sent",
@@ -132,11 +152,35 @@ enum Phase {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reported {
+    Announced,
+    Routable,
+    OfPeer(NodeId),
+}
+
+impl Reported {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Announced => "announced",
+            Self::Routable => "routable",
+            Self::OfPeer(_) => "of_peer",
+        }
+    }
+
+    fn peer(self) -> Option<NodeId> {
+        match self {
+            Self::Announced | Self::Routable => None,
+            Self::OfPeer(peer) => Some(peer),
+        }
+    }
+}
+
 pub struct LinkRuntime<T: Transport, B> {
     core: Core,
     transport: Arc<T>,
     beacon: Arc<B>,
-    dial: BTreeMap<StaticId, T::Addr>,
+    seeds: BTreeMap<StaticId, T::Addr>,
     phase: Phase,
     config: RuntimeConfig,
     clock: Clock,
@@ -151,7 +195,8 @@ pub struct LinkRuntime<T: Transport, B> {
     requests: BTreeMap<RequestId, Span>,
     timed_out: BTreeMap<RequestId, Timeout>,
     ending: BTreeMap<LinkId, Span>,
-    left_out_said: BTreeSet<(AttachmentId, Option<NodeId>)>,
+    left_out_said: BTreeSet<(AttachmentId, Reported)>,
+    dials_said: BTreeMap<DialTarget, BTreeSet<String>>,
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
@@ -406,7 +451,7 @@ impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkRuntime")
             .field("node", &self.core.node_id())
-            .field("dial", &self.dial)
+            .field("seeds", &self.seeds)
             .finish_non_exhaustive()
     }
 }
@@ -417,13 +462,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         mut core: Core,
         transport: T,
         beacon: B,
-        dial: Vec<T::Addr>,
+        seeds: Vec<T::Addr>,
         config: RuntimeConfig,
     ) -> (Self, Notices) {
         let (events, inbox) = mpsc::channel(EVENT_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
         let clock = Clock::start();
-        let dial = dial
+        let seeds = seeds
             .into_iter()
             .map(|addr| (core.add_static(clock.now()), addr))
             .collect();
@@ -437,7 +482,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             core,
             transport: Arc::new(transport),
             beacon: Arc::new(beacon),
-            dial,
+            seeds,
             phase: Phase::Idle,
             config,
             clock,
@@ -453,6 +498,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             timed_out: BTreeMap::new(),
             ending: BTreeMap::new(),
             left_out_said: BTreeSet::new(),
+            dials_said: BTreeMap::new(),
         };
         (runtime, Notices { inner: notices_rx })
     }
@@ -573,6 +619,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.events.clone(),
         ));
         self.tasks
+            .spawn(knock_loop(Arc::clone(&self.transport), self.events.clone()));
+        self.tasks
             .spawn(beacon_send_loop(Arc::clone(&self.beacon), announce_rx));
         self.tasks.spawn(beacon_recv_loop(
             Arc::clone(&self.beacon),
@@ -591,13 +639,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let now = self.clock.now();
         match event {
             Input::Up { link, kind } => {
-                match self.core.link_up(
-                    now,
-                    link.peer.as_bytes(),
-                    link.attachment,
-                    link.preference,
-                    kind,
-                ) {
+                if let LinkKind::Dialed(target) = kind {
+                    self.dials_said.remove(&target);
+                }
+                match self
+                    .core
+                    .link_up(now, link.peer.as_bytes(), link.attachment, kind)
+                {
                     Ok((id, peer)) => self.attach(id, peer, link, kind),
                     Err(Refused::Untrusted) => {
                         drop(link);
@@ -608,13 +656,42 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                             "link refused"
                         );
                     }
+                    Err(Refused::Itself) => {
+                        drop(link);
+                        debug!(target: TARGET, source = source(kind), "reached itself");
+                    }
+                    Err(Refused::OtherAttachment { peer }) => {
+                        warn!(
+                            target: TARGET,
+                            peer = %peer,
+                            attachment = link.attachment.as_raw(),
+                            source = source(kind),
+                            reason = Reason::OtherAttachment.as_str(),
+                            "link refused"
+                        );
+                        drop(link);
+                    }
                     Err(Refused::NeighbourLimit { peer }) => {
                         drop(link);
                         self.refused(peer, kind);
                     }
                 }
             }
-            Input::DialFailed { target, why } => self.core.dial_failed(now, target, why),
+            Input::DialEnded {
+                target,
+                ended,
+                dial,
+                reason,
+                error,
+            } => {
+                self.dial_failed(target, &dial, Reason::Link(reason), Some(&error));
+                drop(dial);
+                match ended {
+                    DialEnd::Failed(why) => self.core.dial_failed(now, target, why),
+                    DialEnd::Closed(by) => self.core.dial_closed(now, target, by.as_bytes()),
+                }
+            }
+            Input::Knocked(attachment) => self.core.knocked(now, attachment),
             Input::Beacon(event) => self.on_beacon(now, event),
             Input::Received { link, bytes } => {
                 if let Some(attached) = self.links.get(&link) {
@@ -659,7 +736,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             } => {
                 let (usable, left_out) = AddrList::first_usable(addrs);
                 if self.core.may_find(attachment, peer) {
-                    self.say_left_out(attachment, Some(peer), left_out);
+                    self.say_left_out(
+                        attachment,
+                        Reported::OfPeer(peer),
+                        usable.as_ref(),
+                        left_out,
+                    );
                 }
                 if let Some(addrs) = usable {
                     self.core.peer_found(now, attachment, peer, addrs);
@@ -668,28 +750,42 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             BeaconEvent::AttachmentUp {
                 attachment,
                 addrs,
-                preference,
+                routable,
+                extra_cost,
             } => {
-                let (usable, left_out) = AddrList::first_usable(addrs);
-                self.say_left_out(attachment, None, left_out);
-                if let Some(addrs) = usable {
-                    self.core.attachment_up(now, attachment, preference, addrs);
+                let (addrs, left_out) = AddrList::first_usable(addrs);
+                self.say_left_out(attachment, Reported::Announced, addrs.as_ref(), left_out);
+                let (routable, left_out) = AddrList::first_usable(routable);
+                self.say_left_out(attachment, Reported::Routable, routable.as_ref(), left_out);
+                if let (Some(addrs), Some(routable)) = (addrs, routable) {
+                    self.core
+                        .attachment_up(now, attachment, addrs, routable, extra_cost);
                 }
             }
             BeaconEvent::AttachmentDown { attachment } => {
                 self.left_out_said.retain(|(on, _)| *on != attachment);
+                self.dials_said
+                    .retain(|target, _| target.attachment() != attachment);
                 self.core.attachment_down(now, attachment);
             }
             _ => {}
         }
     }
 
-    fn say_left_out(&mut self, attachment: AttachmentId, peer: Option<NodeId>, left_out: usize) {
-        if left_out > 0 && self.left_out_said.insert((attachment, peer)) {
+    fn say_left_out(
+        &mut self,
+        attachment: AttachmentId,
+        reported: Reported,
+        kept: Option<&AddrList>,
+        left_out: usize,
+    ) {
+        if left_out > 0 && self.left_out_said.insert((attachment, reported)) {
             warn!(
                 target: TARGET,
                 attachment = attachment.as_raw(),
-                peer = peer.map(display),
+                peer = reported.peer().map(display),
+                reported = reported.as_str(),
+                kept = kept.map_or(0, |kept| kept.as_slice().len()),
                 left_out,
                 "beacon addresses left out"
             );
@@ -741,19 +837,19 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
     fn dial(&mut self, dial: Dial) {
         let target = dial.target();
+        self.dials_said.entry(target).or_default();
         let decoded = match dial {
-            Dial::Static(id) => self.dial.get(&id).cloned(),
+            Dial::Static { id, attachment } => self
+                .seeds
+                .get(&id)
+                .map(|addr| self.transport.over(attachment, addr)),
             Dial::Peer {
                 attachment, addr, ..
             } => self.beacon.decode_addr(attachment, &addr),
         };
         let Some(addr) = decoded else {
-            warn!(
-                target: TARGET,
-                parent: &dial_span(target),
-                reason = Reason::NoAddress.as_str(),
-                "dial failed"
-            );
+            let reason = Reason::NoAddress;
+            self.dial_failed(target, &dial_span(target), reason, None);
             self.core
                 .dial_failed(self.clock.now(), target, DialFailure::Unreachable);
             return;
@@ -765,6 +861,15 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.core.membership().clone(),
             self.events.clone(),
         ));
+    }
+
+    fn dial_failed(&mut self, target: DialTarget, dial: &Span, why: Reason, error: Option<&str>) {
+        let reason = error.unwrap_or(why.as_str());
+        let is_news = self
+            .dials_said
+            .get_mut(&target)
+            .is_none_or(|said| said.len() < MOST_REASONS_SAID && said.insert(reason.to_owned()));
+        say_dial_failed(dial, why, error, !is_news);
     }
 
     fn feed_links(&mut self) -> bool {

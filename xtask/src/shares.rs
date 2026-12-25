@@ -2,77 +2,122 @@
 //! holds simulations by how long they take, not by how many there are, so the shares
 //! end together.
 
+use crate::Failure;
 use crate::run::Partition;
 
 /// How long each simulation took on a GitHub runner (ubuntu-latest, four at once), in
-/// seconds: the longer of two runs. A simulation this table does not name still runs,
-/// in the share with the fewest seconds; name it here once a run shows how long it
-/// takes.
+/// seconds: the longer of two runs. A simulation this table does not name is dealt as
+/// one of mean length, and an entry whose simulation is gone counts for nothing, so a
+/// stale table costs balance and never a simulation. To write the entries again from
+/// two successful runs of the workflow ci, `A` and `B`, and then `cargo xtask fmt`:
+///
+/// ```text
+/// for run in A B; do gh run view $run --log; done | perl -ne '
+///   s/(\e|\^\[)\[[\d;]*m//g;
+///   next unless /PASS \[\s*([\d.]+)s\].* (messaging-sim\S*) (\S*(?:hundred_nodes|100_node)\S*)/;
+///   $s{qq("$2", "$3")} = $1 if $1 > ($s{qq("$2", "$3")} // 0);
+///   END { printf "(%s, %.0f),\n", $_, $s{$_} for sort { $s{$b} <=> $s{$a} || $a cmp $b } keys %s }'
+/// ```
 const SECONDS: &[(&str, &str, u32)] = &[
+    ("messaging-sim::field", "hundred_nodes_deploy", 416),
+    ("messaging-sim::field", "hundred_nodes_failure", 353),
+    ("messaging-sim::field", "hundred_nodes_waypoint", 344),
     (
-        "messaging-sim::neighbours",
-        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_1",
-        199,
+        "messaging-sim::field",
+        "hundred_nodes_groups_part_and_reunite_with_the_adaptive_topology",
+        342,
     ),
+    ("messaging-sim::field", "hundred_nodes_correlated", 236),
     (
-        "messaging-sim::publish",
-        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_1",
+        "messaging-sim::adaptive",
+        "hundred_nodes_converge_after_a_late_join_and_survive_any_one_relay_loss",
+        190,
+    ),
+    ("messaging-sim::field", "hundred_nodes_scan", 188),
+    (
+        "messaging-sim::field",
+        "hundred_nodes_correlated_with_the_adaptive_topology",
         181,
     ),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_00", 178),
     (
-        "messaging-sim::publish",
-        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_5",
+        "messaging-sim::neighbours",
+        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_2",
+        174,
+    ),
+    (
+        "messaging-sim::field",
+        "two_hundred_nodes_stabilize_after_sparse_roaming",
         171,
     ),
     (
         "messaging-sim::neighbours",
-        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_0",
-        165,
+        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_4",
+        170,
     ),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_19", 165),
     (
         "messaging-sim::neighbours",
-        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_4",
-        164,
+        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_1",
+        156,
+    ),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_06", 155),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_03", 154),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_07", 153),
+    (
+        "messaging-sim::publish",
+        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_1",
+        151,
+    ),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_02", 151),
+    (
+        "messaging-sim::publish",
+        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_3",
+        150,
     ),
     (
         "messaging-sim::publish",
         "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_0",
-        161,
+        149,
     ),
-    (
-        "messaging-sim::publish",
-        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_4",
-        146,
-    ),
-    (
-        "messaging-sim::publish",
-        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_8",
-        142,
-    ),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_05", 149),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_18", 148),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_08", 148),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_01", 148),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_11", 147),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_12", 146),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_10", 145),
     (
         "messaging-sim::publish",
         "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_9",
-        141,
-    ),
-    (
-        "messaging-sim::neighbours",
-        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_3",
-        136,
+        145,
     ),
     (
         "messaging-sim::publish",
         "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_7",
-        119,
+        144,
     ),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_17", 144),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_15", 143),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_16", 142),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_04", 142),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_09", 142),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_13", 140),
+    ("messaging-sim::mobility", "hundred_nodes_roam_seed_14", 139),
     (
-        "messaging-sim::publish",
-        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_3",
-        119,
+        "messaging-sim::field",
+        "hundred_nodes_and_smaller_or_larger_generated_fields",
+        134,
     ),
     (
         "messaging-sim::neighbours",
-        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_2",
-        112,
+        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_0",
+        131,
+    ),
+    (
+        "messaging-sim::neighbours",
+        "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_3",
+        128,
     ),
     (
         "messaging-sim::publish",
@@ -80,138 +125,241 @@ const SECONDS: &[(&str, &str, u32)] = &[
         111,
     ),
     (
-        "messaging-sim::scenarios",
-        "hundred_nodes_linking_at_once_converge_within_the_storm_budget",
-        110,
+        "messaging-sim::publish",
+        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_4",
+        106,
+    ),
+    (
+        "messaging-sim::publish",
+        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_8",
+        95,
     ),
     (
         "messaging-sim::publish",
         "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_6",
-        82,
+        94,
+    ),
+    (
+        "messaging-sim::publish",
+        "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_5",
+        94,
+    ),
+    (
+        "messaging-sim::scenarios",
+        "hundred_nodes_linking_at_once_converge_within_the_storm_budget",
+        46,
+    ),
+    (
+        "messaging-sim::requests",
+        "hundred_nodes_answer_requests_and_report_notices_0",
+        45,
+    ),
+    (
+        "messaging-sim::requests",
+        "hundred_nodes_answer_requests_and_report_notices_1",
+        36,
+    ),
+    (
+        "messaging-sim::adaptive",
+        "hundred_nodes_repeatedly_split_and_merge_on_a_moving_radio_network",
+        27,
     ),
 ];
 
 /// A simulation by its nextest binary id and its name.
-type Simulation = (&'static str, &'static str);
+type Simulation<'a> = (&'a str, &'a str);
 
-/// The simulations of [`SECONDS`] dealt into shares, and the share that also plays
-/// every simulation the table does not name.
-#[derive(Debug)]
-struct Deal {
-    named: Vec<Vec<Simulation>>,
-    unnamed: usize,
-}
-
-/// Deals the simulations of [`SECONDS`] into `n` shares, the longest first, each into
-/// the share with the fewest seconds so far. The share with the fewest seconds at the
-/// end takes the simulations the table does not name.
-fn deal(n: usize) -> Deal {
-    let mut longest_first = SECONDS.to_vec();
-    longest_first.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
-    let mut seconds = vec![0; n];
-    let mut named = vec![Vec::new(); n];
-    for (binary, name, secs) in longest_first {
-        let share = lightest(&seconds);
-        seconds[share] += secs;
-        named[share].push((binary, name));
-    }
-    Deal {
-        named,
-        unnamed: lightest(&seconds),
-    }
-}
-
-fn lightest(seconds: &[u32]) -> usize {
-    seconds
+/// How long `simulation` is reckoned to take: what [`SECONDS`] says, or the mean of it.
+fn seconds((binary, name): Simulation<'_>) -> u32 {
+    SECONDS
         .iter()
-        .enumerate()
-        .min_by_key(|&(share, secs)| (*secs, share))
-        .map_or(0, |(share, _)| share)
+        .find(|entry| (entry.0, entry.1) == (binary, name))
+        .map_or_else(mean, |entry| entry.2)
 }
 
-fn exactly((binary, name): Simulation) -> String {
+fn mean() -> u32 {
+    let entries = u32::try_from(SECONDS.len()).unwrap_or(u32::MAX).max(1);
+    SECONDS.iter().map(|entry| entry.2).sum::<u32>() / entries
+}
+
+/// Deals `simulations` into `n` shares, the longest first, each into the share with the
+/// fewest seconds so far. The order they are given in changes nothing.
+fn deal(mut simulations: Vec<Simulation<'_>>, n: usize) -> Vec<Vec<Simulation<'_>>> {
+    simulations.sort_by_key(|&simulation| (std::cmp::Reverse(seconds(simulation)), simulation));
+    let mut shares = vec![(0, Vec::new()); n];
+    for simulation in simulations {
+        if let Some((load, share)) = shares.iter_mut().min_by_key(|(load, _)| *load) {
+            *load += seconds(simulation);
+            share.push(simulation);
+        }
+    }
+    shares.into_iter().map(|(_, share)| share).collect()
+}
+
+fn exactly((binary, name): Simulation<'_>) -> String {
     format!("(binary_id(={binary}) & test(={name}))")
 }
 
-/// The nextest filter of share `part` of the simulations, to be joined with `&` to
-/// the filter that selects them all.
-pub(crate) fn filter(part: Partition) -> String {
-    let deal = deal(part.count());
-    let mut terms: Vec<String> = deal
-        .named
-        .get(part.index())
+/// The nextest filter of share `part` of the simulations `listed`, which is what
+/// `cargo nextest list --message-format oneline` prints of them.
+pub(crate) fn filter(listed: &str, part: Partition) -> Result<String, Failure> {
+    let simulations = listed
+        .lines()
+        .map(|line| {
+            line.split_once(' ')
+                .ok_or_else(|| Failure::Gate(format!("nextest listed no test in `{line}`")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if simulations.is_empty() {
+        return Err(Failure::Gate("nextest listed no simulation".into()));
+    }
+    let terms: Vec<String> = deal(simulations, part.count())
+        .into_iter()
+        .nth(part.index())
         .into_iter()
         .flatten()
-        .copied()
         .map(exactly)
         .collect();
-    if deal.unnamed == part.index() {
-        let every_named: Vec<String> = SECONDS
-            .iter()
-            .map(|&(binary, name, _)| exactly((binary, name)))
-            .collect();
-        terms.push(format!("not ({})", every_named.join(" | ")));
-    }
     if terms.is_empty() {
-        "none()".to_owned()
+        Ok("none()".to_owned())
     } else {
-        terms.join(" | ")
+        Ok(terms.join(" | "))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
 
-    use super::{SECONDS, Simulation, deal, filter};
+    use super::{SECONDS, Simulation, deal, exactly, filter, mean, seconds};
     use crate::run::parse_partition;
 
-    fn seconds() -> BTreeMap<Simulation, u32> {
+    const UNNAMED: [Simulation<'static>; 9] = [
+        ("messaging-sim::added", "hundred_nodes_added_0"),
+        ("messaging-sim::added", "hundred_nodes_added_1"),
+        ("messaging-sim::added", "hundred_nodes_added_10"),
+        ("messaging-sim::added", "hundred_nodes_added_2"),
+        ("messaging-sim::added", "hundred_nodes_added_3"),
+        ("messaging-sim::added", "hundred_nodes_added_4"),
+        ("messaging-sim::added", "hundred_nodes_added_5"),
+        ("messaging-sim::other", "hundred_nodes_added_0"),
+        ("messaging-sim::other", "tests::a_100_node_mesh"),
+    ];
+
+    fn named() -> Vec<Simulation<'static>> {
         SECONDS
             .iter()
-            .map(|&(binary, name, secs)| ((binary, name), secs))
+            .map(|&(binary, name, _)| (binary, name))
+            .collect()
+    }
+
+    /// Lists the table's simulations and [`UNNAMED`] as nextest does, and says for each
+    /// of `simulations` how many of `n` shares play it.
+    fn players(simulations: &[Simulation<'_>], n: usize) -> Vec<usize> {
+        let listed = [named(), UNNAMED.to_vec()]
+            .concat()
+            .iter()
+            .map(|(binary, name)| format!("{binary} {name}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let filters: Vec<String> = (1..=n)
+            .filter_map(|k| parse_partition(&format!("{k}/{n}")).ok())
+            .filter_map(|part| filter(&listed, part).ok())
+            .collect();
+        assert_eq!(filters.len(), n);
+        simulations
+            .iter()
+            .map(|&simulation| {
+                filters
+                    .iter()
+                    .flat_map(|filter| filter.split(" | "))
+                    .filter(|&term| term == exactly(simulation))
+                    .count()
+            })
             .collect()
     }
 
     #[test]
     fn every_simulation_the_table_names_is_in_exactly_one_share() {
-        let named: Vec<_> = seconds().into_keys().collect();
-        assert_eq!(named.len(), SECONDS.len(), "a simulation named twice");
+        let named = named();
+        let distinct: BTreeSet<_> = named.iter().collect();
+        assert_eq!(distinct.len(), SECONDS.len(), "a simulation named twice");
         for n in 1..=8 {
-            let shares = deal(n).named;
-            assert_eq!(shares.len(), n);
-            let mut dealt: Vec<_> = shares.into_iter().flatten().collect();
-            dealt.sort_unstable();
-            assert_eq!(dealt, named, "{n} shares");
+            assert_eq!(players(&named, n), vec![1; named.len()], "{n} shares");
         }
     }
 
     #[test]
     fn exactly_one_share_plays_the_simulations_the_table_does_not_name() {
         for n in 1..=8 {
-            let takers = (1..=n)
-                .filter_map(|k| parse_partition(&format!("{k}/{n}")).ok())
-                .filter(|&part| filter(part).contains("not ("))
-                .count();
-            assert_eq!(takers, 1, "{n} shares");
+            assert_eq!(players(&UNNAMED, n), [1; UNNAMED.len()], "{n} shares");
+        }
+    }
+
+    #[test]
+    fn simulations_the_table_does_not_name_are_dealt_over_all_the_shares() {
+        for n in 1..=8 {
+            let sizes: Vec<usize> = deal(UNNAMED.to_vec(), n).iter().map(Vec::len).collect();
+            assert!(
+                sizes.iter().all(|&size| size <= UNNAMED.len().div_ceil(n)),
+                "{n} shares: {sizes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_share_deals_alike_whatever_order_nextest_lists_in() {
+        let forward = [named(), UNNAMED.to_vec()].concat();
+        let backward = forward.iter().rev().copied().collect();
+        assert_eq!(deal(forward, 4), deal(backward, 4));
+    }
+
+    #[test]
+    fn a_share_names_its_simulations_in_full() {
+        let part = parse_partition("1/1").expect("a partition");
+        let listed = "messaging-sim::added hundred_nodes_added_1\n\
+                      messaging-sim::other tests::a_100_node_mesh\n";
+        assert_eq!(
+            filter(listed, part).expect("a filter"),
+            "(binary_id(=messaging-sim::added) & test(=hundred_nodes_added_1)) \
+             | (binary_id(=messaging-sim::other) & test(=tests::a_100_node_mesh))"
+        );
+    }
+
+    #[test]
+    fn a_list_without_simulations_is_refused() {
+        let part = parse_partition("1/1").expect("a partition");
+        for listed in ["", "messaging-sim::publish\n"] {
+            assert!(filter(listed, part).is_err(), "{listed:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_names_no_test_is_refused_beside_one_that_does() {
+        let part = parse_partition("1/1").expect("a partition");
+        let good = "messaging-sim::publish hundred_nodes_publish";
+        assert!(filter(good, part).is_ok());
+        for listed in [format!("{good}\nunreadable"), format!("unreadable\n{good}")] {
+            assert!(filter(&listed, part).is_err(), "{listed:?}");
         }
     }
 
     #[test]
     fn the_shares_differ_by_no_more_than_the_longest_simulation() {
-        let seconds = seconds();
-        let longest = seconds.values().copied().max().unwrap_or(0);
-        for n in 1..=8 {
-            let loads: Vec<u32> = deal(n)
-                .named
-                .iter()
-                .map(|share| share.iter().filter_map(|test| seconds.get(test)).sum())
-                .collect();
-            let spread = loads.iter().max().zip(loads.iter().min());
-            assert!(
-                spread.is_some_and(|(max, min)| max - min <= longest),
-                "{n} shares: {loads:?}"
-            );
+        let longest = SECONDS.iter().map(|entry| entry.2).max().unwrap_or(0);
+        assert!((1..=longest).contains(&mean()));
+        for simulations in [named(), [named(), UNNAMED.to_vec()].concat()] {
+            for n in 1..=8 {
+                let loads: Vec<u32> = deal(simulations.clone(), n)
+                    .into_iter()
+                    .map(|share| share.into_iter().map(seconds).sum())
+                    .collect();
+                let spread = loads.iter().max().zip(loads.iter().min());
+                assert!(
+                    spread.is_some_and(|(max, min)| max - min <= longest),
+                    "{n} shares: {loads:?}"
+                );
+            }
         }
     }
 }
