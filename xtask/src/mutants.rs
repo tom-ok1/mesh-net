@@ -117,17 +117,10 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
     let diff = diff.to_string_lossy();
     let of = list(root, &["--in-diff", &diff])?.len();
     let report = if of == 0 {
-        finds_mutants(&list(root, &[])?)?;
-        Report {
-            of,
-            judged: BTreeMap::new(),
-        }
+        Report::empty(&list(root, &[])?)?
     } else {
         let whole = test(root, &diff, &out.to_string_lossy())?;
-        let judged = judged(&out.join("mutants.out"))?;
-        let report = Report { of, judged };
-        report.usable(whole)?;
-        report
+        Report::new(of, judged(&out.join("mutants.out"))?, whole)?
     };
     println!("{}", report.render(base));
     Ok(())
@@ -324,6 +317,27 @@ fn verdict(summary: &str, log: &str) -> Option<Verdict> {
 }
 
 impl Report {
+    /// The report of a diff without a mutant, `all` being those found without a diff.
+    fn empty(all: &[Mutant]) -> Result<Self, Failure> {
+        finds_mutants(all)?;
+        Ok(Self {
+            of: 0,
+            judged: BTreeMap::new(),
+        })
+    }
+
+    /// The report of a run over `of` mutants that got through all of them (`whole`) or ran
+    /// out of time, if it is [`Self::usable`].
+    fn new(
+        of: usize,
+        judged: BTreeMap<Verdict, Vec<String>>,
+        whole: bool,
+    ) -> Result<Self, Failure> {
+        let report = Self { of, judged };
+        report.usable(whole)?;
+        Ok(report)
+    }
+
     fn names(&self, verdict: Verdict) -> &[String] {
         self.judged.get(&verdict).map_or(&[], Vec::as_slice)
     }
@@ -456,6 +470,7 @@ mod tests {
         assert!(text.contains("2 of the 2 mutants"), "{text}");
         assert!(text.contains("1 survived, 1 failed a test"), "{text}");
         assert!(!text.contains("`b`"), "{text}");
+        assert!(text.contains("one of another crate may"), "{text}");
         assert!(!text.contains("not run"), "{text}");
     }
 
@@ -623,5 +638,45 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn no_report_is_made_of_a_run_that_lost_mutants_or_of_a_tool_that_finds_none() {
+        let one = || report(3, &[("a", "CaughtMutant")], "").judged;
+        assert!(Report::new(3, one(), true).is_err());
+        assert!(Report::new(3, one(), false).is_ok());
+        assert!(Report::new(1, one(), true).is_ok());
+        assert!(Report::empty(&[]).is_err());
+    }
+
+    #[test]
+    fn what_the_base_gained_since_it_was_left_is_not_a_change() {
+        let root = scratch_repository("base");
+        git(&root, &["branch", "base"]);
+        commit(&root, "ours.rs");
+        git(&root, &["checkout", "--quiet", "base"]);
+        commit(&root, "theirs.rs");
+        git(&root, &["checkout", "--quiet", "-"]);
+        let diff = changes(&root, "base").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(diff.contains("b/ours.rs"), "{diff}");
+        assert!(!diff.contains("theirs.rs"), "{diff}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_test_process_gets_no_more_than_its_address_space() {
+        let config: toml::Table = toml::from_str(&limited_tests()).unwrap();
+        let runner: Vec<String> = config["target"]["cfg(all())"]["runner"]
+            .clone()
+            .try_into()
+            .unwrap();
+        let output = Command::new(&runner[0])
+            .args(&runner[1..])
+            .args(["sh", "-c", "ulimit -v"])
+            .output()
+            .unwrap();
+        let kibibytes = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(kibibytes.trim(), (TEST_BYTES / 1024).to_string());
     }
 }
