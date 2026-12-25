@@ -235,6 +235,13 @@ impl Known {
         peers
     }
 
+    pub(super) fn has_peers(&self) -> bool {
+        let mut stated = self.stated.keys();
+        !self.announced.is_empty()
+            || !self.beaconed.is_empty()
+            || stated.any(|peer| self.stated_on(*peer).next().is_some())
+    }
+
     pub(super) fn count_on(&self, attachment: AttachmentId) -> usize {
         let peers = self.peers().into_iter();
         peers.filter(|peer| peer.attachment == attachment).count()

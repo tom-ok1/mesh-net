@@ -636,6 +636,7 @@ impl Connections {
             .targets
             .iter()
             .filter(|(_, schedule)| schedule.next_attempt <= now)
+            .filter(|(target, _)| !self.is_passed_over(**target))
             .map(|(target, schedule)| {
                 let last_dialed = self.last_dialed.get(target).copied();
                 (last_dialed, schedule.next_attempt, *target)
@@ -683,7 +684,7 @@ impl Connections {
         let review = self
             .adaptive
             .as_ref()
-            .filter(|_| !known.peers().is_empty())
+            .filter(|_| known.has_peers())
             .map(Adaptive::due);
         self.targets
             .iter()
@@ -858,12 +859,15 @@ impl Connections {
             })
     }
 
-    fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
-        let passed_over = self.adaptive.as_ref().is_some_and(|adaptive| match target {
+    fn is_passed_over(&self, target: DialTarget) -> bool {
+        self.adaptive.as_ref().is_some_and(|adaptive| match target {
             DialTarget::Static { .. } => false,
             DialTarget::Peer(peer) => !adaptive.selects(peer),
-        });
-        !passed_over && self.held(target, known, links).is_none()
+        })
+    }
+
+    fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
+        !self.is_passed_over(target) && self.held(target, known, links).is_none()
     }
 
     fn held(&self, target: DialTarget, known: &Known, links: &Links) -> Option<CandidateState> {
