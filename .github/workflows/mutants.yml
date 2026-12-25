@@ -27,12 +27,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      # The dependencies are those the job `gate` of ci builds, so it restores the cache
-      # that job saves, and saves none.
       - uses: ./.github/actions/setup
         with:
-          shared-key: gate
-          save-if: "false"
           nextest: "true"
           mutants: "true"
       - name: cargo xtask mutants

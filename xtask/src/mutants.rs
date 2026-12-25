@@ -22,7 +22,7 @@ const CRATES: [&str; 2] = ["messaging-proto", "coordination-proto"];
 
 /// How long cargo-mutants may take, its build and its run of the tree unmutated included.
 /// The mutants it has not reached by then are counted as not run.
-const BUDGET_SECS: u32 = 420;
+const BUDGET_SECS: u32 = 480;
 
 /// How many mutants are built and tested at once, and how many tests of each.
 const JOBS: usize = 3;
@@ -117,7 +117,6 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
             judged: BTreeMap::new(),
         }
     } else {
-        build(root)?;
         let whole = test(root, &diff, &out.to_string_lossy())?;
         let judged = judged(&out.join("mutants.out"))?;
         let report = Report { of, judged };
@@ -189,25 +188,9 @@ fn test_args(diff: &str, out: &str) -> Vec<String> {
         format!("--cargo-arg=--config={}", limited_tests()),
         "--cargo-test-arg=--max-fail=1:immediate".to_owned(),
         format!("--cargo-test-arg=--test-threads={TEST_THREADS}"),
-        "--copy-target=true".to_owned(),
-        "--cap-lints=false".to_owned(),
         format!("--output={out}"),
     ]);
     args
-}
-
-/// Builds the tests in the tree, whose target directory each copy of it starts from: the
-/// dependencies are built once, or not at all where a cache holds them.
-fn build(root: &Path) -> Outcome {
-    let mut args = vec!["nextest", "run", "--no-run"];
-    args.extend(CRATES.iter().flat_map(|name| ["-p", name]));
-    run::exec(
-        run::cargo_command()
-            .args(&args)
-            .current_dir(root)
-            .env_remove("CARGO_TARGET_DIR"),
-        &format!("cargo {}", args.join(" ")),
-    )
 }
 
 /// Tests the mutants of `diff`, and says whether it got through all of them. It is
