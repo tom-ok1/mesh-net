@@ -176,6 +176,10 @@ pub trait Transport: Send + Sync + 'static {
         &self,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
 
+    fn knocked(&self) -> impl Future<Output = AttachmentId> + Send {
+        std::future::pending()
+    }
+
     fn connect(
         &self,
         addr: &Self::Addr,

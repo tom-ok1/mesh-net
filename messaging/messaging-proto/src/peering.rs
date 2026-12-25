@@ -277,6 +277,12 @@ impl Peering {
         self.announcements.remembered()
     }
 
+    pub(crate) fn knocked(&mut self, now: Time, attachment: AttachmentId) {
+        if self.announcements.known().is_attached(attachment) {
+            self.connections.knocked(now, attachment);
+        }
+    }
+
     pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId, links: &Links) {
         for link in links_on(links, attachment) {
             self.outputs.push_back(PeeringOutput::Close {

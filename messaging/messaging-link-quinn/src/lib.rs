@@ -42,7 +42,7 @@ use nix::errno::Errno;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use closing::leave_socket;
 use congestion::{Gate, QueueDelayFactory};
@@ -125,6 +125,35 @@ impl Default for QuinnConfig {
 pub struct QuinnTransport {
     endpoints: Arc<Endpoints>,
     accepting: tokio::sync::Mutex<Accepting>,
+    knocks: Arc<Knocks>,
+}
+
+#[derive(Default)]
+struct Knocks {
+    on: Mutex<BTreeSet<AttachmentId>>,
+    heard: Notify,
+}
+
+impl Knocks {
+    fn hear(&self, on: AttachmentId) {
+        let mut heard = self.on.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.insert(on);
+        drop(heard);
+        self.heard.notify_one();
+    }
+
+    async fn next(&self) -> AttachmentId {
+        loop {
+            let heard = self.on.lock().map_or_else(
+                |poisoned| poisoned.into_inner().pop_first(),
+                |mut on| on.pop_first(),
+            );
+            if let Some(on) = heard {
+                return on;
+            }
+            self.heard.notified().await;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -181,6 +210,7 @@ impl QuinnTransport {
         let transport = Self {
             endpoints,
             accepting: tokio::sync::Mutex::new(Accepting::default()),
+            knocks: Arc::default(),
         };
         Ok((transport, listening))
     }
@@ -191,16 +221,17 @@ impl QuinnTransport {
     }
 }
 
-fn dials(listener: Listener) -> BoxStream<'static, InboundDial> {
-    unfold(listener, |listener| async move {
+fn dials(listener: Listener, knocks: Arc<Knocks>) -> BoxStream<'static, InboundDial> {
+    unfold((listener, knocks), |(listener, knocks)| async move {
         let dial = listener.endpoint.accept().await?;
+        knocks.hear(listener.attachment);
         let place = Arc::clone(&listener.room).acquire_owned().await.ok()?;
         let inbound = InboundDial {
             dial,
             attachment: listener.attachment,
             place,
         };
-        Some((inbound, listener))
+        Some((inbound, (listener, knocks)))
     })
     .boxed()
 }
@@ -334,7 +365,9 @@ impl Transport for QuinnTransport {
         let mut accepting = self.accepting.lock().await;
         loop {
             for listener in self.endpoints.take_fresh() {
-                accepting.dials.push(dials(listener));
+                accepting
+                    .dials
+                    .push(dials(listener, Arc::clone(&self.knocks)));
             }
             for closed in self.endpoints.take_left() {
                 accepting.leaving.push(Box::pin(leave_socket(closed)));
@@ -359,6 +392,10 @@ impl Transport for QuinnTransport {
                 }
             }
         }
+    }
+
+    async fn knocked(&self) -> AttachmentId {
+        self.knocks.next().await
     }
 
     async fn connect(&self, addr: &QuicAddr) -> Result<QuinnLink, LinkError> {

@@ -676,3 +676,32 @@ fn a_line_on_slow_links_starts_with_one_link_for_each_pair() -> Result<(), Strin
     }
     Ok(())
 }
+
+/// Eight nodes hear only a ninth, which has the lowest id and dials one a second. Each hears
+/// no dial come in and makes its own, so all are linked soon.
+#[test]
+fn the_leaves_of_a_hub_do_not_wait_for_it_long() -> Result<(), String> {
+    for seed in 0..20 {
+        let mut sim = at(
+            seed,
+            Sim::with_peering(seed, 9, Config::default(), PeeringConfig::default()),
+        )?;
+        let hub = (0..9)
+            .min_by_key(|node| sim.id(*node))
+            .ok_or("no such node")?;
+        let air = sim.add_medium(MediumKind::Radio);
+        sim.set_path(air, at(seed, Path::new(5, 0, 0))?);
+        for node in 0..9 {
+            sim.attach(node, air);
+        }
+        for leaf in (0..9).filter(|node| *node != hub) {
+            sim.set_in_range(air, hub, leaf, true);
+            for other in (0..9).filter(|node| *node != hub && *node != leaf) {
+                sim.set_in_range(air, leaf, other, false);
+            }
+        }
+        at(seed, sim.run_for(3_500))?;
+        assert_eq!(sim.linked_peers(hub).len(), 8, "seed {seed}");
+    }
+    Ok(())
+}

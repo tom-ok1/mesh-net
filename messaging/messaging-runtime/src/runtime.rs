@@ -28,7 +28,7 @@ use self::link::Attached;
 use self::log::{Reason, source, timeout};
 use self::tasks::{
     AnnounceBatch, accept_loop, beacon_recv_loop, beacon_rescan_loop, beacon_send_loop, dial_span,
-    dial_target, say_dial_failed,
+    dial_target, knock_loop, say_dial_failed,
 };
 use crate::TARGET;
 use crate::sys::{Clock, Supervisor};
@@ -109,6 +109,7 @@ enum Input<S, R> {
         reason: LinkErrorKind,
         error: String,
     },
+    Knocked(AttachmentId),
     Beacon(BeaconEvent),
     Received {
         link: LinkId,
@@ -135,6 +136,7 @@ impl<S, R> Input<S, R> {
                 ended: DialEnd::Closed(_),
                 ..
             } => "dial-closed",
+            Input::Knocked(_) => "knocked",
             Input::Beacon(_) => "beacon",
             Input::Received { .. } => "received",
             Input::Sent { .. } => "sent",
@@ -617,6 +619,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.events.clone(),
         ));
         self.tasks
+            .spawn(knock_loop(Arc::clone(&self.transport), self.events.clone()));
+        self.tasks
             .spawn(beacon_send_loop(Arc::clone(&self.beacon), announce_rx));
         self.tasks.spawn(beacon_recv_loop(
             Arc::clone(&self.beacon),
@@ -687,6 +691,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     DialEnd::Closed(by) => self.core.dial_closed(now, target, by.as_bytes()),
                 }
             }
+            Input::Knocked(attachment) => self.core.knocked(now, attachment),
             Input::Beacon(event) => self.on_beacon(now, event),
             Input::Received { link, bytes } => {
                 if let Some(attached) = self.links.get(&link) {

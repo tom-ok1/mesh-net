@@ -1792,3 +1792,34 @@ async fn a_beacon_is_made_at_an_address_that_moved_between_interfaces() -> TestR
     }
     Ok(())
 }
+
+/// A dial is heard on its interface as it begins, before there is a link.
+#[tokio::test]
+async fn a_dial_that_begins_is_heard_on_its_interface_before_the_link() -> TestResult {
+    let host = FakeHost::default();
+    host.hold("wlan0", WLAN, "127.0.0.1", 32)?;
+    let named = || named(&["wlan0"]);
+    let (a, _a) = listening("127.0.0.1:0", 1, &host, named()?, Discovery::None)?;
+    let (b, _b) = listening("127.0.0.1:0", 2, &host, named()?, Discovery::None)?;
+    assert!(timeout(QUIET, b.knocked()).await.is_err(), "nobody dialed");
+    let heard = AtomicBool::new(false);
+    let to = over(WLAN, b.local_addr());
+    let (dialed, accepted, on) = tokio::join!(
+        timeout(PATIENCE, a.connect(&to)),
+        async {
+            let link = timeout(PATIENCE, b.accept()).await;
+            (link, heard.load(Ordering::Relaxed))
+        },
+        async {
+            let on = timeout(PATIENCE, b.knocked()).await;
+            heard.store(true, Ordering::Relaxed);
+            on
+        }
+    );
+    dialed??;
+    let (link, was_heard) = accepted;
+    link??;
+    assert_eq!((on?, was_heard), (WLAN, true));
+    assert!(timeout(QUIET, b.knocked()).await.is_err(), "heard twice");
+    Ok(())
+}

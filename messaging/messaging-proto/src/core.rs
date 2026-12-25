@@ -244,6 +244,10 @@ impl Core {
         self.settle(now);
     }
 
+    pub fn knocked(&mut self, now: Time, attachment: AttachmentId) {
+        self.peering.knocked(now, attachment);
+    }
+
     pub fn dial_failed(&mut self, now: Time, target: DialTarget, why: DialFailure) {
         self.peering
             .dial_failed(now, target, why, self.node.links());

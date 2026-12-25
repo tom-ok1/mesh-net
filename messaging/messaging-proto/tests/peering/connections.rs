@@ -1730,12 +1730,19 @@ fn an_asked_review_does_not_outlive_its_attachment() -> TestResult {
     Ok(())
 }
 
-/// Alone with a peer, the higher id leaves the first dial to the lower for an announce
-/// interval. Once it hears another node there it dials either, since the lower may be busy.
+/// Alone with a peer, the higher id leaves the first dial to the lower for two seconds, and
+/// where a dial has begun to come in, for an announce interval. Once it hears another node
+/// there it dials either, since the lower may be busy.
 #[test]
 fn the_higher_id_waits_for_the_lower_only_while_it_hears_no_other() -> TestResult {
     let at = Time::from_millis;
-    for (hears_another, first) in [(false, 6_000..6_200), (true, 1_000..2_800)] {
+    for (hears_another, knocked_at, first) in [
+        (false, None, 3_000..3_200),
+        (false, Some(2_500), 6_000..6_200),
+        (false, Some(900), 5_800..6_000),
+        (true, None, 1_000..2_800),
+        (true, Some(900), 1_000..2_800),
+    ] {
         let mut d = peering_side_with(2, &[1, 2, 3], as_a_node_runs())?;
         d.receive(at(100), ATTACHMENT, &announcement(1, 5, "a")?);
         if hears_another {
@@ -1743,11 +1750,125 @@ fn the_higher_id_waits_for_the_lower_only_while_it_hears_no_other() -> TestResul
         }
         let mut dialed = Vec::new();
         for ms in (700..8_000).step_by(10) {
+            if knocked_at == Some(ms) {
+                d.core.knocked(at(ms), ATTACHMENT);
+            }
             d.handle_timeout(at(ms));
             dialed.extend(dials(&drain(&mut d)).into_iter().map(|_| ms));
         }
         assert_eq!(dialed.len(), 1 + usize::from(hears_another), "{dialed:?}");
         assert!(dialed.iter().all(|ms| first.contains(ms)), "{dialed:?}");
+    }
+    Ok(())
+}
+
+/// Who makes a dial begin to come in on an attachment, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Knocks {
+    None,
+    /// Every 100 ms, without end.
+    On(AttachmentId),
+    /// Once, before the attachment came up.
+    Before,
+    /// Once, before the attachment went and came back.
+    BeforeItWent,
+}
+
+/// When node 2 first dials node 1, which it hears on [`ATTACHMENT`] at 100 ms and no other
+/// there. The two may be linked on [`ATTACHMENT2`].
+fn first_dial_of_one_heard(knocks: Knocks, linked: bool, rng: u64) -> TestResult<u64> {
+    let at = Time::from_millis;
+    let members = trusted(&[1, 2])?;
+    let mut d = PeeringSide::new(key(2)?, members, as_a_node_runs(), 1_000, rng, at(0))?;
+    if knocks == Knocks::Before {
+        d.core.knocked(at(0), ATTACHMENT);
+    }
+    d.attachment_up(at(0), ATTACHMENT, addrs("eth0")?);
+    d.attachment_up(at(0), ATTACHMENT2, addrs("wlan0")?);
+    if knocks == Knocks::BeforeItWent {
+        d.core.knocked(at(10), ATTACHMENT);
+        d.attachment_down(at(20), ATTACHMENT);
+        d.attachment_up(at(30), ATTACHMENT, addrs("eth0")?);
+    }
+    if linked {
+        assert!(d.link_up(at(50), link(1), id(1), ATTACHMENT2, LinkKind::Accepted));
+        d.link_adjacent(at(50), link(1));
+    }
+    drain(&mut d);
+    d.receive(at(100), ATTACHMENT, &announcement(1, 5, "a")?);
+    for ms in (100..10_000).step_by(10) {
+        if let Knocks::On(attachment) = knocks
+            && ms % 100 == 0
+        {
+            d.core.knocked(at(ms), attachment);
+        }
+        d.handle_timeout(at(ms));
+        if !dialed_at(&drain(&mut d), id(1)).is_empty() {
+            return Ok(ms);
+        }
+    }
+    Err("no dial".into())
+}
+
+/// Anybody can make a dial begin. That puts the first dial off to the announce interval and
+/// no longer, and only where nothing links the two yet and on the attachment it came in on.
+#[test]
+fn whoever_knocks_puts_a_dial_off_to_the_announce_interval_at_most() -> TestResult {
+    for rng in 0..50 {
+        for (knocks, linked, first) in [
+            (Knocks::None, false, 3_100..3_111),
+            (Knocks::On(ATTACHMENT), false, 6_100..6_111),
+            (Knocks::On(ATTACHMENT), true, 1_100..2_300),
+            (Knocks::On(ATTACHMENT2), false, 3_100..3_111),
+            (Knocks::Before, false, 3_100..3_111),
+            (Knocks::BeforeItWent, false, 3_100..3_111),
+        ] {
+            let ms = first_dial_of_one_heard(knocks, linked, rng)?;
+            assert!(
+                first.contains(&ms),
+                "{knocks:?}, linked {linked}, rng {rng}: {ms}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A dial that began to come in long before the peer was heard does not cut the two seconds
+/// short, and those are never more than the announce interval.
+#[test]
+fn the_quiet_time_is_neither_cut_by_an_old_knock_nor_longer_than_the_interval() -> TestResult {
+    let at = Time::from_millis;
+    for rng in 0..50 {
+        for (announce_interval_ms, knocked_at, first) in
+            [(5_000, Some(5_500), 13_000), (500, None, 11_500)]
+        {
+            let config = PeeringConfig {
+                announce_interval_ms,
+                ..as_a_node_runs()
+            };
+            let members = trusted(&[1, 2])?;
+            let mut d = PeeringSide::new(key(2)?, members, config, 1_000, rng, at(0))?;
+            d.attachment_up(at(0), ATTACHMENT, addrs("eth0")?);
+            let mut dialed = None;
+            for ms in (0..20_000).step_by(10) {
+                if knocked_at == Some(ms) {
+                    d.core.knocked(at(ms), ATTACHMENT);
+                }
+                if ms == 10_000 {
+                    d.receive(at(ms), ATTACHMENT, &announcement(1, 5, "a")?);
+                }
+                d.handle_timeout(at(ms));
+                if !dialed_at(&drain(&mut d), id(1)).is_empty() {
+                    dialed = Some(ms);
+                    break;
+                }
+            }
+            assert_eq!(
+                dialed,
+                Some(first),
+                "interval {announce_interval_ms}, rng {rng}"
+            );
+        }
     }
     Ok(())
 }
