@@ -1,10 +1,11 @@
 name: mutants
 
 # Breaks the lines a pull request changes in the pure state machines, messaging-proto and
-# coordination-proto, one mutant at a time, and names each that no test of its crate fails
-# on, in the job's summary and on the lines themselves. A surviving mutant fails nothing;
-# a run that could not judge the mutants does. A workflow of its own, so that it can be run
-# again without the whole of ci.
+# coordination-proto, one mutant at a time. The job's summary names each that no test of its
+# crate fails on; GitHub shows only the first 10 on the lines themselves. The mutants of Debug
+# text are not tried, nor those the time does not reach, which the summary counts. A surviving
+# mutant fails nothing; a run that could not judge the mutants does. A workflow of its own, so
+# that it can be run again without the whole of ci.
 on:
   pull_request:
 

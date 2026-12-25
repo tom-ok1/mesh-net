@@ -1,8 +1,8 @@
 //! `mutants --base REV`: breaks the lines the commits since REV changed in the pure state
 //! machines, one mutant at a time, and names each mutant that no test of its crate fails
-//! on. It reports; a surviving mutant fails nothing. A run that could not judge what it was
-//! asked to fails, so that it never reads as a clean one. cargo-mutants makes the mutants
-//! and plays the tests, in copies of the tree.
+//! on. The mutants of `Debug` text are not tried. It reports; a surviving mutant fails
+//! nothing. A run that could not judge what it was asked to fails, so that it never reads as
+//! a clean one. cargo-mutants makes the mutants and plays the tests, in copies of the tree.
 //!
 //! A mutant can spin and take all the memory, so each is bounded: its tests by a time in
 //! proportion to that of the tests of the tree unmutated, each test process by an address
@@ -20,8 +20,9 @@ use crate::{Failure, Outcome, run};
 
 const CRATES: [&str; 2] = ["messaging-proto", "coordination-proto"];
 
-/// The mutants left out: what a value prints as, which no test should hold.
-const TEXT: &str = "<impl .*(Debug|Display) for ";
+/// The mutants left out: what a value prints as for who debugs it. Those of `Display` stay:
+/// such a text can go to a peer, as that of an entity's id does.
+const TEXT: &str = r"<impl (\w+::)*Debug for ";
 
 /// How long cargo-mutants may take, its build and its run of the tree unmutated included.
 /// The mutants it has not reached by then are counted as not run.
@@ -361,7 +362,8 @@ impl Report {
         if self.of == 0 {
             let _ = write!(
                 text,
-                "The lines of {crates} changed since {base} have no mutant."
+                "No mutant was tried of the lines of {crates} changed since {base}: \
+                 none was found. The mutants of `Debug` text are not tried."
             );
             return text;
         }
@@ -369,7 +371,8 @@ impl Report {
         let _ = write!(
             text,
             "{} of the {} mutants of the lines of {crates} changed since {base} were judged: \
-             {} survived, {} failed a test, {} were ended by a limit, {} do not build.",
+             {} survived, {} failed a test, {} were ended by a limit, {} do not build. \
+             The mutants of `Debug` text are not tried.",
             self.total(),
             self.of,
             survived.len(),
@@ -542,6 +545,7 @@ mod tests {
             assert!(refused.contains(missing), "{refused}");
         }
     }
+
     fn git(root: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args([
@@ -585,6 +589,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(diff.contains("+++ b/é.rs\n"), "{diff}");
     }
+
     #[test]
     fn a_change_that_is_not_committed_is_refused() {
         let root = scratch_repository("uncommitted");
@@ -601,6 +606,22 @@ mod tests {
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains("commit"), "{refused}");
             assert!(refused.contains(file), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_report_says_that_debug_text_is_not_tried_and_never_that_there_is_no_mutant() {
+        let none = report(0, &[], "").render("main");
+        assert!(none.contains("No mutant was tried"), "{none}");
+        assert!(!none.contains("have no mutant"), "{none}");
+        for text in [
+            none,
+            report(1, &[(WEAK, "CaughtMutant")], "").render("main"),
+        ] {
+            assert!(
+                text.contains("mutants of `Debug` text are not tried"),
+                "{text}"
+            );
         }
     }
 }

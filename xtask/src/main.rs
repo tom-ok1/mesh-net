@@ -86,8 +86,10 @@ Individual steps:
   mutants --base REV
                    break the lines the commits since REV changed in messaging-proto and
                    coordination-proto, one mutant at a time, and name each that no test of its
-                   crate fails on; fails only when it could not judge them (Linux, cargo-mutants;
-                   the workflow `mutants`, on pull requests)
+                   crate fails on. Not tried: Debug text, and what the time does not reach,
+                   which it counts. Fails only when it could not judge them, or when the tree
+                   has something uncommitted (Linux, cargo-mutants; the workflow `mutants`, on
+                   pull requests)
 
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
