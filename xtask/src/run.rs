@@ -187,11 +187,15 @@ fn simulations(root: &Path, partition: Option<Partition>) -> Outcome {
                     "a share of the simulations needs cargo-nextest".into(),
                 ));
             }
-            let filter = format!(
-                "({}) & ({})",
-                nextest_filter(Tests::HundredNodesOnly),
-                shares::filter(part)
-            );
+            let all = nextest_filter(Tests::HundredNodesOnly);
+            let mut list = vec!["nextest", "list"];
+            list.extend(packages(Tests::HundredNodesOnly));
+            list.extend(["--message-format", "oneline", "-E", &all]);
+            let listed = captured(
+                cargo_command().args(&list).current_dir(root),
+                &format!("cargo {}", list.join(" ")),
+            )?;
+            let filter = shares::filter(&listed, part)?;
             cargo(root, &nextest_args(Tests::HundredNodesOnly, &filter))
         }
     }
