@@ -469,6 +469,16 @@ fn rules(interfaces: Vec<InterfaceSection>) -> Result<Vec<InterfaceRule>, String
         rule.extra_cost = extra_cost;
         rules.push(rule);
     }
+    let of_every_name =
+        |rule: &InterfaceRule| rule.pattern.to_string().trim_matches('*').is_empty();
+    let reached = rules.iter().take_while(|rule| !rule.used);
+    if let Some(every) = reached.into_iter().find(|rule| of_every_name(rule)) {
+        return Err(format!(
+            "the [[interface]] named {} leaves out every interface, and none before it is used: \
+             the node could link to no one",
+            every.pattern
+        ));
+    }
     Ok(rules)
 }
 
@@ -734,6 +744,28 @@ mod tests {
             for needle in needles {
                 assert!(reason.contains(needle), "{text}: {needle}: {reason}");
             }
+        }
+    }
+
+    #[test]
+    fn rules_that_leave_out_every_interface_are_refused() {
+        let of = |rules: &[(&str, bool)]| {
+            let rules = rules
+                .iter()
+                .map(|(name, used)| format!("[[interface]]\nname = \"{name}\"\nuse = {used}\n"));
+            format!("{NODE}{}", rules.collect::<String>())
+        };
+        for rules in [
+            &[("*", false)][..],
+            &[("**", false)],
+            &[("eth0", false), ("*", false), ("wlan0", true)],
+        ] {
+            let refused = resolved(Layer::default(), &of(rules)).unwrap_err();
+            let refused = refused.to_string();
+            assert!(refused.contains("leaves out every interface"), "{refused}");
+        }
+        for rules in [&[("eth0", true), ("*", false)][..], &[("eth*", false)]] {
+            assert!(resolved(Layer::default(), &of(rules)).is_ok(), "{rules:?}");
         }
     }
 

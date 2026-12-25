@@ -551,6 +551,7 @@ async fn a_faulty_discovery_on_one_interface_changes_nothing_on_another() -> Tes
 #[tokio::test]
 async fn a_seed_no_node_has_is_refused_with_the_reason() -> TestResult {
     const ONE_IPV6: &str = "listens on one IPv6 address alone";
+    const IS_GLOBAL: &str = "is no link-local address";
     let every_address = "[::]:7300";
     for (listen, at, needle) in [
         (every_address, "10.0.0.1:0", "has no port"),
@@ -590,12 +591,19 @@ async fn a_seed_no_node_has_is_refused_with_the_reason() -> TestResult {
         ("[::1]:7300", "10.0.0.2:7300", ONE_IPV6),
         ("[2001:db8::7]:7300", "10.0.0.2:7300", ONE_IPV6),
         ("[::1]:7300", "[::ffff:10.0.0.2]:7300", ONE_IPV6),
+        (
+            "[2001:db8::7]:7300",
+            "[fe80::2]:7300",
+            "is a link-local address",
+        ),
+        ("[fe80::1]:7300", "[2001:db8::2]:7300", IS_GLOBAL),
+        ("[fe80::1]:7300", "[::1]:7300", IS_GLOBAL),
     ] {
         let quic = QuicConfig::new(listen.parse()?);
-        let fine = if needle == ONE_IPV6 {
-            "[2001:db8::2]:7300"
-        } else {
-            "10.0.0.1:7300"
+        let fine = match listen {
+            "[::1]:7300" | "[2001:db8::7]:7300" => "[2001:db8::2]:7300",
+            "[fe80::1]:7300" => "[fe80::3]:7300",
+            _ => "10.0.0.1:7300",
         };
         let seeds = vec![fine.parse()?, at.parse()?];
         let said = quic.validate(&seeds).err().ok_or("valid")?.to_string();
@@ -620,6 +628,7 @@ async fn a_seed_no_node_has_is_refused_with_the_reason() -> TestResult {
         ("10.0.0.7:7300", &["10.0.0.1:7300", mapped]),
         ("[::ffff:0.0.0.0]:7300", &["10.0.0.1:7300", mapped]),
         ("[::1]:7300", &["[2001:db8::1]:7300"]),
+        ("[fe80::1]:7300", &["[fe80::2]:7300", "[fe80::2%3]:7300"]),
     ] {
         let seeds: Vec<SocketAddr> = seeds
             .iter()

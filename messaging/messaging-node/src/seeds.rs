@@ -25,9 +25,19 @@ fn undialable(seed: &SocketAddr, listen: SocketAddr) -> Option<&'static str> {
         Some("is an IPv6 address, and the node listens on IPv4 alone")
     } else if ip.is_ipv4() && listen.is_ipv6() && !listen.is_unspecified() {
         Some("is an IPv4 address, and the node listens on one IPv6 address alone")
+    } else if !listen.is_unspecified() && is_link_local(ip) != is_link_local(listen) {
+        Some(if is_link_local(ip) {
+            "is a link-local address, and the node listens on one address that is not"
+        } else {
+            "is no link-local address, and the node listens on one that is"
+        })
     } else {
         None
     }
+}
+
+fn is_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
