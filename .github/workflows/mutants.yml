@@ -1,0 +1,48 @@
+name: mutants
+
+# Breaks the lines a pull request changes in the pure state machines, messaging-proto and
+# coordination-proto, one mutant at a time, and names each that no test of its crate fails
+# on, in the job's summary and on the lines themselves. A surviving mutant fails nothing;
+# a run that could not judge the mutants does. A workflow of its own, so that it can be run
+# again without the whole of ci.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    # cargo-mutants stops itself before (BUDGET_SECS in xtask/src/mutants.rs).
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # The dependencies are those the job `gate` of ci builds, so it restores the cache
+      # that job saves, and saves none.
+      - uses: ./.github/actions/setup
+        with:
+          shared-key: gate
+          save-if: "false"
+          nextest: "true"
+          mutants: "true"
+      - name: cargo xtask mutants
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo xtask mutants --base "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants
+          path: target/mutants
+          if-no-files-found: warn

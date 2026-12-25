@@ -1,0 +1,504 @@
+//! `mutants --base REV`: breaks the lines the commits since REV changed in the pure state
+//! machines, one mutant at a time, and names each mutant that no test of its crate fails
+//! on. It reports; a surviving mutant fails nothing. A run that could not judge what it was
+//! asked to fails, so that it never reads as a clean one. cargo-mutants makes the mutants
+//! and plays the tests, in copies of the tree.
+//!
+//! A mutant can spin and take all the memory, so each is bounded: its tests by a time in
+//! proportion to that of the tests of the tree unmutated, each test process by an address
+//! space of its own, and all of them together by [`BUDGET_SECS`]. The bounds are those of
+//! `prlimit` and `timeout`, so it runs on Linux only.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+
+use crate::{Failure, Outcome, run};
+
+const CRATES: [&str; 2] = ["messaging-proto", "coordination-proto"];
+
+/// How long cargo-mutants may take, its build and its run of the tree unmutated included.
+/// The mutants it has not reached by then are counted as not run.
+const BUDGET_SECS: u32 = 420;
+
+/// How long it may take to stop once the budget is spent, before it is killed.
+const STOP_SECS: u32 = 30;
+
+/// How many mutants are built and tested at once, and how many tests of each.
+const JOBS: usize = 3;
+const TEST_THREADS: usize = 2;
+
+/// The tests of a mutant are ended when they take this many times what they take
+/// unmutated, or [`LEAST_TEST_SECS`] if that is longer.
+const TEST_TIME_FACTOR: u32 = 3;
+const LEAST_TEST_SECS: u32 = 30;
+
+/// The address space of one test process. All of them at once take [`JOBS`] times
+/// [`TEST_THREADS`] times this.
+const TEST_BYTES: u64 = 1 << 30;
+
+/// What the Rust runtime prints before it aborts a process that got no memory.
+const OUT_OF_MEMORY: &str = "memory allocation of ";
+
+/// The exit code of `timeout` when it ended the command.
+const TIMED_OUT: i32 = 124;
+
+/// A mutant as cargo-mutants writes it. Its name is its place, `file:line:column`, and
+/// the change.
+#[derive(Deserialize)]
+struct Mutant {
+    name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    Survived,
+    OutOfTime,
+    OutOfMemory,
+    Caught,
+    DoesNotBuild,
+}
+
+/// The mutants of a diff: those judged, by verdict, and how many of all there are.
+#[derive(Debug, PartialEq, Eq)]
+struct Report {
+    of: usize,
+    judged: BTreeMap<Verdict, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Outcomes {
+    outcomes: Vec<Judged>,
+}
+
+#[derive(Deserialize)]
+struct Judged {
+    scenario: Scenario,
+    summary: String,
+    log_path: String,
+}
+
+#[derive(Deserialize)]
+enum Scenario {
+    Baseline,
+    Mutant(Mutant),
+}
+
+pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
+    let ["--base", base] = args else {
+        return Err(Failure::Gate(
+            "usage: cargo xtask mutants --base REV".into(),
+        ));
+    };
+    if base.starts_with('-') {
+        return Err(Failure::Gate(format!("mutants: {base} is not a revision")));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(Failure::Gate(
+            "mutants: it runs on Linux only, where the memory of a mutant that spins is bounded"
+                .into(),
+        ));
+    }
+    let out = root.join("target/mutants");
+    if out.exists() {
+        std::fs::remove_dir_all(&out)
+            .map_err(|e| Failure::Gate(format!("cannot remove {}: {e}", out.display())))?;
+    }
+    std::fs::create_dir_all(&out)
+        .map_err(|e| Failure::Gate(format!("cannot make {}: {e}", out.display())))?;
+    let diff = out.join("changes.diff");
+    std::fs::write(&diff, changes(root, base)?)
+        .map_err(|e| Failure::Gate(format!("cannot write {}: {e}", diff.display())))?;
+    let diff = diff.to_string_lossy();
+    let of = count(root, &diff)?;
+    let report = if of == 0 {
+        Report {
+            of,
+            judged: BTreeMap::new(),
+        }
+    } else {
+        let whole = test(root, &diff, &out.to_string_lossy())?;
+        let judged = judged(&out.join("mutants.out"))?;
+        let report = Report { of, judged };
+        report.usable(whole)?;
+        report
+    };
+    println!("{}", report.render(base));
+    Ok(())
+}
+
+/// What the commits since `base` left `HEAD` changed the Rust files, as cargo-mutants
+/// reads it. It refuses a diff that is not of the files it finds, so a change that is not
+/// committed yet ends the run where it touches these lines.
+fn changes(root: &Path, base: &str) -> Result<String, Failure> {
+    run::captured(
+        Command::new("git")
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ])
+            .arg(format!("{base}...HEAD"))
+            .args(["--", "*.rs"])
+            .current_dir(root),
+        &format!("git diff {base}...HEAD"),
+    )
+}
+
+/// The arguments that pick the mutants of `diff`.
+fn selection(diff: &str) -> Vec<&str> {
+    let mut args = vec!["mutants", "--no-config", "--in-diff", diff];
+    args.extend(CRATES.iter().flat_map(|name| ["-p", name]));
+    args
+}
+
+/// How many mutants `diff` has. cargo-mutants prints no list when it has none.
+fn count(root: &Path, diff: &str) -> Result<usize, Failure> {
+    let listed = run::captured(
+        run::cargo_command()
+            .args(selection(diff))
+            .args(["--list", "--json"])
+            .current_dir(root),
+        "cargo mutants --list",
+    )?;
+    if listed.trim().is_empty() {
+        return Ok(0);
+    }
+    let mutants: Vec<Mutant> = serde_json::from_str(&listed)
+        .map_err(|e| Failure::Gate(format!("mutants: cannot read the list of mutants: {e}")))?;
+    Ok(mutants.len())
+}
+
+/// The `--config` value that gives each test process [`TEST_BYTES`] and no more.
+fn limited_tests() -> String {
+    format!("target.\"cfg(all())\".runner=[\"prlimit\",\"--as={TEST_BYTES}\"]")
+}
+
+fn test_args(diff: &str, out: &str) -> Vec<String> {
+    let mut args: Vec<String> = selection(diff).into_iter().map(str::to_owned).collect();
+    args.extend([
+        "--shuffle".to_owned(),
+        format!("--jobs={JOBS}"),
+        "--test-tool=nextest".to_owned(),
+        format!("--timeout-multiplier={TEST_TIME_FACTOR}"),
+        format!("--minimum-test-timeout={LEAST_TEST_SECS}"),
+        format!("--cargo-arg=--config={}", limited_tests()),
+        "--cargo-test-arg=--max-fail=1:immediate".to_owned(),
+        format!("--cargo-test-arg=--test-threads={TEST_THREADS}"),
+        "--copy-target=true".to_owned(),
+        format!("--output={out}"),
+    ]);
+    args
+}
+
+/// Tests the mutants of `diff`, and says whether it got through all of them. cargo-mutants
+/// ends what it started when it is interrupted, and not when it is killed.
+fn test(root: &Path, diff: &str, out: &str) -> Result<bool, Failure> {
+    let cargo = run::cargo_command();
+    let mut command = Command::new("timeout");
+    command
+        .args(["--signal=INT", &format!("--kill-after={STOP_SECS}")])
+        .arg(BUDGET_SECS.to_string())
+        .arg(cargo.get_program())
+        .args(test_args(diff, out))
+        .current_dir(root)
+        .env("CARGO_INCREMENTAL", "1")
+        .stdin(Stdio::null())
+        .stdout(std::io::stderr());
+    for (name, _) in cargo.get_envs().filter(|(_, value)| value.is_none()) {
+        command.env_remove(name);
+    }
+    for name in ["CARGO_TARGET_DIR", "NEXTEST_PROFILE"] {
+        command.env_remove(name);
+    }
+    let status = command
+        .status()
+        .map_err(|e| Failure::Gate(format!("could not start `timeout cargo mutants`: {e}")))?;
+    finished(status.code())
+}
+
+/// Whether cargo-mutants judged every mutant (0, or with survivors 2, or with tests that
+/// timed out 3), or was stopped by the budget.
+fn finished(code: Option<i32>) -> Result<bool, Failure> {
+    match code {
+        Some(0 | 2 | 3) => Ok(true),
+        Some(TIMED_OUT) => Ok(false),
+        Some(4) => Err(Failure::Gate(
+            "mutants: the tests fail or do not build without a mutant, so none was judged".into(),
+        )),
+        Some(5) => Err(Failure::Gate(
+            "mutants: the files differ from HEAD: commit the change, then run again".into(),
+        )),
+        code => Err(Failure::Gate(format!(
+            "mutants: `cargo mutants` did not run to its end (exit code {code:?})"
+        ))),
+    }
+}
+
+/// The verdicts of `out/outcomes.json`, which cargo-mutants writes again after each
+/// mutant; none if it judged nothing.
+fn judged(out: &Path) -> Result<BTreeMap<Verdict, Vec<String>>, Failure> {
+    let path = out.join("outcomes.json");
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    verdicts(&run::read(&path)?, |log| run::read(&out.join(log)))
+}
+
+fn verdicts(
+    outcomes: &str,
+    read: impl Fn(&str) -> Result<String, Failure>,
+) -> Result<BTreeMap<Verdict, Vec<String>>, Failure> {
+    let parsed: Outcomes = serde_json::from_str(outcomes)
+        .map_err(|e| Failure::Gate(format!("mutants: cannot read outcomes.json: {e}")))?;
+    let mut judged: BTreeMap<Verdict, Vec<String>> = BTreeMap::new();
+    for outcome in parsed.outcomes {
+        let Scenario::Mutant(mutant) = outcome.scenario else {
+            continue;
+        };
+        let verdict = verdict(&outcome.summary, &read(&outcome.log_path)?).ok_or_else(|| {
+            Failure::Gate(format!(
+                "mutants: no verdict on {}: `{}`",
+                mutant.name, outcome.summary
+            ))
+        })?;
+        judged.entry(verdict).or_default().push(mutant.name);
+    }
+    for names in judged.values_mut() {
+        names.sort();
+    }
+    Ok(judged)
+}
+
+fn verdict(summary: &str, log: &str) -> Option<Verdict> {
+    match summary {
+        "MissedMutant" => Some(Verdict::Survived),
+        "CaughtMutant" if log.contains(OUT_OF_MEMORY) => Some(Verdict::OutOfMemory),
+        "CaughtMutant" => Some(Verdict::Caught),
+        "Timeout" => Some(Verdict::OutOfTime),
+        "Unviable" => Some(Verdict::DoesNotBuild),
+        _ => None,
+    }
+}
+
+impl Report {
+    fn names(&self, verdict: Verdict) -> &[String] {
+        self.judged.get(&verdict).map_or(&[], Vec::as_slice)
+    }
+
+    fn total(&self) -> usize {
+        self.judged.values().map(Vec::len).sum()
+    }
+
+    /// Refuses a run that judged nothing, and one that left out mutants although it got
+    /// through all of them (`whole`).
+    fn usable(&self, whole: bool) -> Outcome {
+        let judged = self.total();
+        if judged == 0 {
+            Err(Failure::Gate(format!(
+                "mutants: none of the {} mutants was judged{}",
+                self.of,
+                if whole {
+                    ""
+                } else {
+                    " before the time ran out"
+                }
+            )))
+        } else if whole && judged != self.of {
+            Err(Failure::Gate(format!(
+                "mutants: {judged} of the {} mutants were judged, and the time had not run out",
+                self.of
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn render(&self, base: &str) -> String {
+        let crates = CRATES.join(" and ");
+        let mut text = "## Mutants\n\n".to_owned();
+        if self.of == 0 {
+            let _ = write!(
+                text,
+                "The lines of {crates} changed since {base} have no mutant."
+            );
+            return text;
+        }
+        let survived = self.names(Verdict::Survived);
+        let _ = write!(
+            text,
+            "{} of the {} mutants of the lines of {crates} changed since {base} were judged: \
+             {} survived, {} failed a test, {} were ended by a limit, {} do not build.",
+            self.total(),
+            self.of,
+            survived.len(),
+            self.names(Verdict::Caught).len(),
+            self.names(Verdict::OutOfTime).len() + self.names(Verdict::OutOfMemory).len(),
+            self.names(Verdict::DoesNotBuild).len(),
+        );
+        let missing = self.of - self.total();
+        if missing > 0 {
+            let _ = write!(
+                text,
+                "\n\n**{missing} were not run**: the time ran out ({BUDGET_SECS} s)."
+            );
+        }
+        for (verdict, title) in [
+            (
+                Verdict::Survived,
+                "No test of their crate fails on these. Write the test that does, or say in the \
+                 pull request why the change is the same to every user:",
+            ),
+            (
+                Verdict::OutOfTime,
+                "The tests of these did not end in time:",
+            ),
+            (
+                Verdict::OutOfMemory,
+                "The tests of these ran out of memory:",
+            ),
+        ] {
+            let names = self.names(verdict);
+            if !names.is_empty() {
+                let _ = write!(text, "\n\n{title}\n");
+                for name in names {
+                    let _ = write!(text, "\n- `{name}`");
+                }
+            }
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WEAK: &str = "messaging/messaging-proto/src/a.rs:4:9: replace && with || in f";
+    const SPINS: &str = "messaging/messaging-proto/src/a.rs:7:9: replace <= with < in due";
+
+    fn outcomes(mutants: &[(&str, &str)]) -> String {
+        let mut all = vec![serde_json::json!({
+            "scenario": "Baseline",
+            "summary": "Success",
+            "log_path": "log/baseline.log",
+            "phase_results": [],
+        })];
+        all.extend(mutants.iter().map(|(name, summary)| {
+            serde_json::json!({
+                "scenario": {"Mutant": {
+                    "name": name,
+                    "package": "messaging-proto",
+                    "genre": "BinaryOperator",
+                }},
+                "summary": summary,
+                "log_path": "log/one.log",
+                "phase_results": [],
+            })
+        }));
+        serde_json::json!({"outcomes": all, "end_time": null}).to_string()
+    }
+
+    fn report(of: usize, mutants: &[(&str, &str)], log: &str) -> Report {
+        let judged = verdicts(&outcomes(mutants), |_| Ok(log.to_owned())).unwrap();
+        Report { of, judged }
+    }
+
+    #[test]
+    fn a_mutant_no_test_fails_on_is_named_by_file_and_line() {
+        let report = report(2, &[(WEAK, "MissedMutant"), ("b", "CaughtMutant")], "");
+        let text = report.render("main");
+        assert!(text.contains(&format!("- `{WEAK}`")), "{text}");
+        assert!(text.contains("2 of the 2 mutants"), "{text}");
+        assert!(text.contains("1 survived, 1 failed a test"), "{text}");
+        assert!(!text.contains("`b`"), "{text}");
+        assert!(!text.contains("not run"), "{text}");
+    }
+
+    #[test]
+    fn a_mutant_ended_by_a_limit_is_named_as_such_and_not_as_caught() {
+        let slow = report(1, &[(SPINS, "Timeout")], "");
+        assert_eq!(slow.names(Verdict::OutOfTime), [SPINS]);
+        let log = "memory allocation of 268435456 bytes failed\n SIGABRT [ 1.2s] core";
+        let big = report(1, &[(SPINS, "CaughtMutant")], log);
+        assert_eq!(big.names(Verdict::OutOfMemory), [SPINS]);
+        for (text, title) in [
+            (slow.render("main"), "did not end in time"),
+            (big.render("main"), "ran out of memory"),
+        ] {
+            assert!(text.contains(title), "{text}");
+            assert!(text.contains(&format!("- `{SPINS}`")), "{text}");
+            assert!(
+                text.contains("0 failed a test, 1 were ended by a limit"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mutants_the_time_did_not_reach_are_counted() {
+        let report = report(41, &[("a", "CaughtMutant"), ("b", "Unviable")], "");
+        assert!(report.usable(false).is_ok());
+        let text = report.render("main");
+        assert!(text.contains("2 of the 41 mutants"), "{text}");
+        assert!(text.contains("**39 were not run**"), "{text}");
+    }
+
+    #[test]
+    fn a_run_that_judged_nothing_or_lost_mutants_is_refused() {
+        assert!(report(3, &[], "").usable(false).is_err());
+        assert!(report(3, &[], "").usable(true).is_err());
+        assert!(
+            report(3, &[("a", "CaughtMutant")], "")
+                .usable(true)
+                .is_err()
+        );
+        assert!(report(1, &[("a", "CaughtMutant")], "").usable(true).is_ok());
+    }
+
+    #[test]
+    fn a_result_without_a_verdict_is_refused() {
+        let failed = verdicts(&outcomes(&[(WEAK, "Failure")]), |_| Ok(String::new()));
+        assert!(failed.unwrap_err().to_string().contains(WEAK));
+        assert!(verdicts("{}", |_| Ok(String::new())).is_err());
+    }
+
+    #[test]
+    fn only_an_exit_code_of_a_run_that_judged_is_accepted() {
+        for code in [0, 2, 3] {
+            assert!(finished(Some(code)).unwrap(), "{code}");
+        }
+        assert!(!finished(Some(TIMED_OUT)).unwrap());
+        for code in [
+            Some(1),
+            Some(4),
+            Some(5),
+            Some(70),
+            Some(101),
+            Some(137),
+            None,
+        ] {
+            assert!(finished(code).is_err(), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn every_crate_to_mutate_is_one_of_the_workspace() {
+        let root = crate::workspace_root();
+        for name in CRATES {
+            let found = crate::LAYERS
+                .iter()
+                .any(|layer| root.join(layer).join(name).join("Cargo.toml").exists());
+            assert!(
+                found,
+                "cargo-mutants only warns of a package it does not find: {name}"
+            );
+        }
+    }
+}
