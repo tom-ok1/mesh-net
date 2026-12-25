@@ -1762,3 +1762,33 @@ async fn a_beacon_with_a_port_of_its_own_is_made_again_when_the_address_changes(
     assert_eq!(made.load(Ordering::Relaxed), 2);
     Ok(())
 }
+
+/// One interface takes the address that another had, which gets a new one: the beacon at the
+/// address of before is gone by then, whichever of the two is looked at first.
+#[tokio::test]
+async fn a_beacon_is_made_at_an_address_that_moved_between_interfaces() -> TestResult {
+    let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    for (here, there) in [("10.0.0.2", "10.0.0.3"), ("10.0.0.3", "10.0.0.1")] {
+        let by = Discovery::custom(move |on: &Attached| {
+            let last = on.addrs.iter().find_map(|addr| match addr.ip() {
+                IpAddr::V4(ip) => Some(ip.octets()[3]),
+                IpAddr::V6(_) => None,
+            });
+            let ip = Ipv4Addr::new(127, 0, 0, last.unwrap_or(1));
+            let socket = UdpSocket::bind((ip, port))?;
+            socket.set_nonblocking(true)?;
+            Ok::<_, io::Error>(OnOnePort(tokio::net::UdpSocket::from_std(socket)?))
+        });
+        let host = FakeHost::default();
+        host.hold("eth0", WLAN, "10.0.0.1", 24)?;
+        host.hold("eth1", WWAN, "10.0.0.2", 24)?;
+        let (_transport, attachments) = listening("0.0.0.0:0", 1, &host, Vec::new(), by)?;
+        next(&attachments).await?;
+        next(&attachments).await?;
+        quiet(&attachments).await?;
+        host.hold("eth0", WLAN, here, 24)?;
+        host.hold("eth1", WWAN, there, 24)?;
+        attachments.rescan().await?;
+    }
+    Ok(())
+}

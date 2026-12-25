@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    at_seed, dialed_at, dials, drain, elsewhere, id, key, link, on, peering_side,
+    ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, QUIET_NODE, TestResult, addrs,
+    announcement, at_seed, dialed_at, dials, drain, elsewhere, id, key, link, on, peering_side,
     peering_side_with, run, seeds_ascending, trusted, two_seeds_low_first,
 };
 use messaging_identity::public_key;
@@ -903,7 +903,7 @@ fn a_run_with_a_clock_set_back_is_dialed_soon() -> TestResult {
 }
 
 /// The statements of one old run, each with another address, are played again in their
-/// order. Only the first of them, as that of a run never heard, brings a dial forward.
+/// order. Only the first few of them bring a dial forward.
 #[test]
 fn one_old_run_played_again_does_not_hurry_the_dials() -> TestResult {
     let dials = |plays: bool| -> TestResult<usize> {
@@ -921,7 +921,40 @@ fn one_old_run_played_again_does_not_hurry_the_dials() -> TestResult {
         Ok(d.rounds().len())
     };
     let (quiet, played) = (dials(false)?, dials(true)?);
-    assert!(played <= quiet + 12, "{quiet} rounds, {played} when played");
+    assert!(played <= quiet + 20, "{quiet} rounds, {played} when played");
+    Ok(())
+}
+
+/// The clock of 3 was set back, and the address it can be dialed at comes with the second
+/// statement of its run: the first had none, or another. It is dialed there soon all the same.
+#[test]
+fn a_run_with_a_clock_set_back_is_dialed_soon_where_it_states_later() -> TestResult {
+    for first in [None, Some("first")] {
+        for gap in [2_000, 30_000, 120_000] {
+            let mut d = Listener::new()?;
+            d.hears((1, 1_000, "old"), 1)?;
+            d.dials()?;
+            if let Some(addr) = first {
+                d.hears((2, 1, addr), 1)?;
+            } else {
+                d.wait(10)?;
+                let row = table(&[(ATTACHMENT2, &[], &[])])?;
+                d.side
+                    .states_in_run(2, at(d.now), link(1), (3, 1, 1), row)?;
+            }
+            d.wait(gap)?;
+            d.dialed.clear();
+            let said = d.now;
+            d.hears((2, 2, "new"), 1)?;
+            d.wait(3 * LONGEST_MS)?;
+            let after = d.dialed.iter().find(|(_, addr)| addr == "new");
+            let after = after.map(|(ms, _)| ms - said).ok_or("never dialed")?;
+            assert!(
+                after <= 2_000,
+                "{after} ms, first {first:?}, {gap} ms before"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1036,6 +1069,21 @@ fn a_link_the_neighbour_states_no_more_gives_way_to_one_it_states() -> TestResul
         let on = on.map(|link| link.attachment).next();
         assert_eq!(on, Some(expected), "{seq}");
     }
+    Ok(())
+}
+
+/// An interface was away for a second. Ten minutes later, when another comes up, what was
+/// heard on it still counts, so an older announcement played again there is not taken.
+#[test]
+fn an_attachment_that_came_back_keeps_what_was_announced_on_it() -> TestResult {
+    let mut d = peering_side(1, &[1, 2])?;
+    d.receive(at(500), ATTACHMENT, &announcement(2, 10, "new")?);
+    d.attachment_down(at(1_000), ATTACHMENT);
+    d.attachment_up(at(2_000), ATTACHMENT, addrs("me")?);
+    run(&mut d, at(2_000), at(700_000), 100);
+    d.attachment_up(at(700_000), ATTACHMENT2, addrs("other")?);
+    d.receive(at(700_100), ATTACHMENT, &announcement(2, 5, "old")?);
+    assert!(!d.known().any(|peer| *peer == id(2)));
     Ok(())
 }
 
@@ -1618,6 +1666,47 @@ fn a_seed_that_was_the_node_itself_is_dialed_again_after_ten_minutes() -> TestRe
         let now = 3 * ten_minutes;
         let kind = LinkKind::Dialed(at_seed(seed));
         assert!(d.link_up(at(now), link(1), id(2), ATTACHMENT, kind));
+    }
+    Ok(())
+}
+
+/// So it is whatever moves the routes meanwhile, as the node's own statements do on the
+/// default timers.
+#[test]
+fn a_seed_that_was_the_node_itself_is_dialed_again_though_routes_are_computed() -> TestResult {
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        for (event, protocol) in [
+            ("nothing", QUIET_NODE),
+            ("subscribe", QUIET_NODE),
+            ("link", QUIET_NODE),
+            ("nothing", Config::default()),
+        ] {
+            let config = PeeringConfig { topology, ..CONFIG };
+            let members = trusted(&[1, 2])?;
+            let mut d = PeeringSide::with(protocol, key(1)?, members, config, 1_000, 1, at(0))?;
+            d.attachment_up(at(0), ATTACHMENT, addrs("me")?);
+            drain(&mut d);
+            let seed = d.add_static(at(0));
+            assert_eq!(static_dials(&drain(&mut d)), [at_seed(seed)]);
+            reach_itself(&mut d, 0, at_seed(seed));
+            if event == "subscribe" {
+                d.core.subscribe(at(5_000), "a".parse()?)?;
+            } else if event == "link" {
+                assert!(d.link_up(at(5_000), link(1), id(2), ATTACHMENT, LinkKind::Accepted));
+                d.link_adjacent(at(5_000), link(1));
+                d.link_down(at(65_000), link(1));
+            }
+            let mut dials = 0;
+            for ms in (65_000..=3_600_000).step_by(100) {
+                d.handle_timeout(at(ms));
+                for target in static_dials(&drain(&mut d)) {
+                    dials += 1;
+                    reach_itself(&mut d, ms, target);
+                }
+            }
+            let case = format!("{topology:?}, {event}, refresh {}", protocol.lsa_refresh_ms);
+            assert!((5..=6).contains(&dials), "{dials} dials: {case}");
+        }
     }
     Ok(())
 }

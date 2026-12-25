@@ -122,8 +122,10 @@ impl Connections {
 
     pub(super) fn rerouted(&mut self, surroundings: &Surroundings<'_>) {
         let mut planes = BTreeMap::new();
+        let me = self.me;
         for ((_, attachment), seed) in &mut self.seeds {
-            seed.has_path = seed.reached.is_some_and(|reached| {
+            let another = seed.reached.filter(|reached| *reached != me);
+            seed.has_path = another.is_some_and(|reached| {
                 planes
                     .entry(*attachment)
                     .or_insert_with(|| nodes_in_plane(surroundings, *attachment))

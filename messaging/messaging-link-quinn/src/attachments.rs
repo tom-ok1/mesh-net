@@ -153,6 +153,9 @@ impl Attachments {
         for id in left {
             state.down(id);
         }
+        if matches!(self.discovery, Discovery::Custom(_)) {
+            state.end_beacons_of_before(&present);
+        }
         for (id, here) in present {
             state.up(
                 id,
@@ -227,6 +230,17 @@ impl State {
         }
         let beacon = kept.or_else(|| self.discover(discovery, closing, &attached, problems));
         self.up.insert(id, Up { attached, beacon });
+    }
+
+    fn end_beacons_of_before(&mut self, present: &BTreeMap<AttachmentId, Followed>) {
+        for (id, Followed { on, addrs }) in present {
+            let changed = |up: &&mut Up| {
+                up.attached.interface != on.interface.name || up.attached.addrs != *addrs
+            };
+            if let Some(up) = self.up.get_mut(id).filter(changed) {
+                up.beacon = None;
+            }
+        }
     }
 
     fn down(&mut self, id: AttachmentId) {

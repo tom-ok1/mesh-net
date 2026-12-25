@@ -15,6 +15,7 @@ use crate::time::Time;
 
 const STATED_EXPIRY_MS: u64 = 24 * 60 * 60 * 1_000;
 const REMEMBERED_RUNS: usize = 4;
+const MOST_HURRIES_OF_A_RUN: u8 = 4;
 
 #[derive(Debug, Clone)]
 struct Heard {
@@ -357,6 +358,7 @@ struct HeardRun {
     run: u64,
     seq: u64,
     at: Time,
+    hurries: u8,
 }
 
 #[derive(Debug, Default)]
@@ -376,16 +378,24 @@ impl HeardRuns {
             .map(|held| held.run)
     }
 
-    fn hear(&mut self, now: Time, run: u64, seq: u64) -> Option<Newer> {
+    fn hear(&mut self, now: Time, run: u64, seq: u64, is_news: bool) -> Option<Newer> {
         let stale = |held: &HeardRun| held.run == run && held.seq >= seq;
         if self.0.iter().any(stale) {
             return None;
         }
-        let is_new_run = self.0.iter().all(|held| held.run != run);
+        let before = self.0.iter().find(|held| held.run == run);
+        let hurries = before.map_or(0, |held| held.hurries);
         self.0.retain(|held| held.run != run);
-        self.0.push_back(HeardRun { run, seq, at: now });
+        let has_room = self.0.len() + 1 < REMEMBERED_RUNS;
+        let may_hurry = is_news && has_room && hurries < MOST_HURRIES_OF_A_RUN;
+        self.0.push_back(HeardRun {
+            run,
+            seq,
+            at: now,
+            hurries: hurries + u8::from(may_hurry),
+        });
         let highest = self.highest();
-        let hurried = highest == Some(run) || (is_new_run && self.0.len() < REMEMBERED_RUNS);
+        let hurried = highest == Some(run) || may_hurry;
         let full = self.0.len() > REMEMBERED_RUNS;
         let outnumbered = |held: &HeardRun| full && Some(held.run) != highest;
         let forgotten = self.0.iter().position(outnumbered);
@@ -615,12 +625,14 @@ impl Announcements {
             seq,
             addrs,
         } = statement;
+        let addrs: Vec<Vec<u8>> = addrs.into_iter().collect();
+        let held = self.known.stated.get(&peer).and_then(|runs| runs.get(&run));
+        let is_news = !addrs.is_empty() && held.is_none_or(|held| held.heard.addrs != addrs);
         let runs = self.known.runs.entry(peer).or_default();
-        let Some(newer) = runs.hear(now, run, seq) else {
+        let Some(newer) = runs.hear(now, run, seq, is_news) else {
             return Stated::default();
         };
         let before: BTreeSet<PeerOn> = self.known.stated_on(peer).collect();
-        let addrs: Vec<Vec<u8>> = addrs.into_iter().collect();
         let of_peer = self.known.stated.entry(peer).or_default();
         let forgotten = newer.forgotten_run.and_then(|run| of_peer.remove(&run));
         let mut forgot = forgotten.is_some();
