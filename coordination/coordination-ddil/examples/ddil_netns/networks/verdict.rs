@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use coordination_ddil::transcript::Millis;
 
-use super::layout::{Act, Delivery, Due, End, Phase, Run, Toward, rounds_in, timeline};
+use super::layout::{Act, Delivery, Due, EVERY, End, Phase, Run, Toward, rounds_in, timeline};
 use super::observe::{Link, Round, Seen, Stated};
 
 pub(crate) const DELIVERED_WITHIN: Millis = 10_000;
@@ -195,6 +195,19 @@ struct Asked<'a> {
     seen: &'a Round,
 }
 
+fn faults_of_late(round: &Asked<'_>, end: Millis) -> Vec<String> {
+    let silent = round.seen.iter().filter_map(|(node, seen)| {
+        let why = seen.as_ref().err()?;
+        Some(format!("n{node} did not answer: {why}"))
+    });
+    let mut faults: Vec<String> = silent.collect();
+    if end - round.at > EVERY {
+        let took = round.answered - round.at;
+        faults.push(format!("the nodes answered after {took} ms"));
+    }
+    faults
+}
+
 fn way(round: &Round, from: usize, to: usize) -> Option<(u32, u64)> {
     let id = round.get(&to)?.as_ref().ok()?.id;
     let seen = round.get(&from)?.as_ref().ok()?;
@@ -267,8 +280,14 @@ fn judge_phase(
     let (from, end) = (start + phase.within, start + phase.length());
     let in_phase: Vec<(&Asked<'_>, Vec<String>)> = rounds
         .iter()
-        .filter(|round| round.at >= start && round.answered <= end)
-        .map(|round| (round, faults(phase, started, round.seen)))
+        .filter(|round| (start..end).contains(&round.at))
+        .filter_map(|round| {
+            if round.answered <= end {
+                return Some((round, faults(phase, started, round.seen)));
+            }
+            let faults = faults_of_late(round, end);
+            (!faults.is_empty()).then_some((round, faults))
+        })
         .collect();
     let last_fault = in_phase.iter().rposition(|(_, faults)| !faults.is_empty());
     let settled = in_phase.get(last_fault.map_or(0, |n| n + 1));
@@ -595,6 +614,41 @@ mod tests {
                 assert!(failures.iter().any(|why| why.contains(&of)), "{of}");
             }
         }
+    }
+
+    #[test]
+    fn a_node_that_stops_answering_near_the_end_of_a_phase_fails() {
+        for (name, node) in [("E4", 2), ("E1", 1)] {
+            let run = run(name);
+            let mut silent = promised(&run);
+            let last = run.duration() - 1_000;
+            for event in silent.iter_mut().filter(|event| event.at >= last) {
+                if let What::Round { answered, seen } = &mut event.what {
+                    seen.insert(node, Err("no end within 10s".into()));
+                    *answered = event.at + 10_000;
+                }
+            }
+            let needle = format!("n{node} did not answer: no end within 10s");
+            fails(&run, &silent, &needle);
+        }
+    }
+
+    #[test]
+    fn answers_that_come_after_the_phase_fail_but_those_of_its_last_round() {
+        let run = run("E4");
+        let late = |since: Millis, by: Millis| {
+            let mut events = promised(&run);
+            for event in events.iter_mut().filter(|event| event.at >= since) {
+                if let What::Round { answered, .. } = &mut event.what {
+                    *answered = event.at + by;
+                }
+            }
+            events
+        };
+        let end = run.duration();
+        fails(&run, &late(end - 3_000, 7_000), "answered after 7000 ms");
+        let judged = judge(&run, &late(end - 1_000, 700));
+        assert_eq!(judged.failures, Vec::<String>::new());
     }
 
     #[test]

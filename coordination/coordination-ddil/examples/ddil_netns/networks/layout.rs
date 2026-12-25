@@ -100,7 +100,7 @@ impl Run {
     }
 }
 
-const EVERY: Millis = 1_000;
+pub(crate) const EVERY: Millis = 1_000;
 const AFTER_AN_ACT: Millis = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
