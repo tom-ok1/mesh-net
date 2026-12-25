@@ -3,7 +3,8 @@
 //! loopback interface with a link-local address that carries multicast. It runs the
 //! ignored tests of [`TARGETS`] with each test binary in a network namespace of its
 //! own, made by `unshare --net` and gone when the binary exits: one end of a veth pair,
-//! `v0`, gets `fe80::1`, and `lo` gets `fe80::1` and multicast. Linux only, under
+//! `v0`, gets `fe80::1`, and `lo` gets `fe80::1`, multicast and the route for it, which Linux gives
+//! every interface but `lo`. Linux only, under
 //! `sudo -E` when not root. On macOS `lo0` is both: `MESH_LINK_LOCAL_INTERFACE=lo0 cargo test -p
 //! <package> --test <target> -- --ignored` runs them there.
 
@@ -24,6 +25,7 @@ const TARGETS: [(&str, &[&str]); 3] = [
 /// follow it.
 const SETUP: &str = "ip link set lo up multicast on \
     && ip -6 addr add fe80::1/64 dev lo \
+    && ip -6 route add local ff00::/8 dev lo table local \
     && ip link add v0 type veth peer name v1 \
     && ip link set v0 addrgenmode none \
     && ip link set v1 addrgenmode none \
