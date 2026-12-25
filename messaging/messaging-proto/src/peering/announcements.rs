@@ -384,15 +384,15 @@ impl HeardRuns {
             return None;
         }
         let before = self.0.iter().find(|held| held.run == run);
-        let hurries = before.map_or(0, |held| held.hurries);
+        let spent = before.map_or(0, |held| held.hurries);
         self.0.retain(|held| held.run != run);
         let has_room = self.0.len() + 1 < REMEMBERED_RUNS;
-        let may_hurry = is_news && has_room && hurries < MOST_HURRIES_OF_A_RUN;
+        let may_hurry = is_news && has_room && spent < MOST_HURRIES_OF_A_RUN;
         self.0.push_back(HeardRun {
             run,
             seq,
             at: now,
-            hurries: hurries + u8::from(may_hurry),
+            hurries: spent + u8::from(may_hurry),
         });
         let highest = self.highest();
         let hurried = highest == Some(run) || may_hurry;
