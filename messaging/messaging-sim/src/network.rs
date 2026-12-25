@@ -868,7 +868,10 @@ impl Sim {
             return;
         }
         match flight.leg {
-            Leg::Initial => self.send(Packet::Flight(flight.then(Leg::Reply))),
+            Leg::Initial => {
+                self.knock(flight.callee);
+                self.send(Packet::Flight(flight.then(Leg::Reply)));
+            }
             Leg::Reply if !self.is_dialing(&flight.dialing) => {}
             Leg::Reply if !self.trusts(&flight.dialing, flight.callee) => {
                 self.fail(&flight.dialing, DialFailure::Untrusted);
@@ -883,6 +886,13 @@ impl Sim {
                 }
             }
             Leg::OwnAnswer => self.own_answer(&flight.dialing),
+        }
+    }
+
+    fn knock(&mut self, callee: Port) {
+        let now = self.clock(callee.node);
+        if let Some(core) = self.core_mut(callee.node) {
+            core.knocked(now, callee.attachment());
         }
     }
 

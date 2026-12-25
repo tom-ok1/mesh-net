@@ -49,6 +49,18 @@ pub(super) async fn accept_loop<T: Transport>(
     }
 }
 
+pub(super) async fn knock_loop<T: Transport>(
+    transport: Arc<T>,
+    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
+) {
+    loop {
+        let on = transport.knocked().await;
+        if events.send(Input::Knocked(on)).await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(super) fn dial_span(target: DialTarget) -> Span {
     let kind = LinkKind::Dialed(target);
     match target {

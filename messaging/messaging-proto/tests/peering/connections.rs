@@ -1730,12 +1730,19 @@ fn an_asked_review_does_not_outlive_its_attachment() -> TestResult {
     Ok(())
 }
 
-/// Alone with a peer, the higher id leaves the first dial to the lower for an announce
-/// interval. Once it hears another node there it dials either, since the lower may be busy.
+/// Alone with a peer, the higher id leaves the first dial to the lower for two seconds, and
+/// where a dial has begun to come in, for an announce interval. Once it hears another node
+/// there it dials either, since the lower may be busy.
 #[test]
 fn the_higher_id_waits_for_the_lower_only_while_it_hears_no_other() -> TestResult {
     let at = Time::from_millis;
-    for (hears_another, first) in [(false, 6_000..6_200), (true, 1_000..2_800)] {
+    for (hears_another, knocked_at, first) in [
+        (false, None, 3_000..3_200),
+        (false, Some(2_500), 6_000..7_200),
+        (false, Some(900), 5_800..7_200),
+        (true, None, 1_000..2_800),
+        (true, Some(900), 1_000..2_800),
+    ] {
         let mut d = peering_side_with(2, &[1, 2, 3], as_a_node_runs())?;
         d.receive(at(100), ATTACHMENT, &announcement(1, 5, "a")?);
         if hears_another {
@@ -1743,6 +1750,9 @@ fn the_higher_id_waits_for_the_lower_only_while_it_hears_no_other() -> TestResul
         }
         let mut dialed = Vec::new();
         for ms in (700..8_000).step_by(10) {
+            if knocked_at == Some(ms) {
+                d.core.knocked(at(ms), ATTACHMENT);
+            }
             d.handle_timeout(at(ms));
             dialed.extend(dials(&drain(&mut d)).into_iter().map(|_| ms));
         }

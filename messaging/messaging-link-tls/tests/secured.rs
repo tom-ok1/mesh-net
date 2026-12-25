@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use messaging_identity::public_key;
 use messaging_link::{
-    Lane, LaneSender, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
-    RawTransport, Transport,
+    AttachmentId, Lane, LaneSender, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, PeerKey, RawTransport, Transport,
 };
 use messaging_link_tls::{Secured, TlsConfigs, tls_configs};
 use messaging_testkit::members;
@@ -417,5 +418,29 @@ async fn a_piece_that_runs_past_the_end_of_its_message_ends_the_link() -> TestRe
     forger.write(&piece(4, &two)?).await?;
     let error = within(b.receiver.recv()).await?.unwrap_err();
     assert_eq!(error.kind(), LinkErrorKind::Transport);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dial_that_begins_is_heard_before_the_link() -> TestResult {
+    let net = Arc::new(Net::default());
+    let a = node(&net, 1, &[1, 2]).ok_or("no node 1")?;
+    let b = node(&net, 2, &[1, 2]).ok_or("no node 2")?;
+    let heard = AtomicBool::new(false);
+    let (dialed, (accepted, was_heard), on) = tokio::join!(
+        a.connect(&2),
+        async {
+            let link = b.accept().await;
+            (link, heard.load(Ordering::Relaxed))
+        },
+        async {
+            let on = b.knocked().await;
+            heard.store(true, Ordering::Relaxed);
+            on
+        }
+    );
+    dialed?;
+    accepted?;
+    assert_eq!((on, was_heard), (AttachmentId::ONLY, true));
     Ok(())
 }

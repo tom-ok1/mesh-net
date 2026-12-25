@@ -1,17 +1,22 @@
 //! How often the node says that a dial failed. A target is dialed again for as long as it
 //! does not answer, so each reason warns once and is said at DEBUG after that, until a link
-//! to the target comes up or the interface goes.
+//! to the target comes up or the interface goes. And that a dial that comes in puts off the
+//! node's own.
 
 pub mod members;
 pub mod net;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use messaging_identity::NodeKey;
 use messaging_link::{
     AttachmentId, Beacon, BeaconEvent, ExtraCost, LinkError, LinkErrorKind, PeerKey, Transport,
 };
+use messaging_proto::PeeringConfig;
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
+use messaging_wire::AddrList;
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
 use net::{FAST_PEERING, MESH_PROTO, MemLink, MemReceiver, MemSender, Nodes, TestResult};
@@ -24,8 +29,8 @@ struct Told(tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>);
 
 impl Beacon for Told {
     type Addr = u8;
-    fn decode_addr(&self, _: AttachmentId, _: &[u8]) -> Option<u8> {
-        None
+    fn decode_addr(&self, _: AttachmentId, bytes: &[u8]) -> Option<u8> {
+        bytes.first().copied()
     }
     async fn send(&self, _: AttachmentId, _: Vec<u8>) -> Result<(), LinkError> {
         Ok(())
@@ -171,5 +176,74 @@ async fn a_dial_under_way_as_its_interface_went_hides_no_later_failure() -> Test
     let_go.add_permits(1);
     running.advance(1).await?;
     assert_eq!(warned(&capture), (2, 2), "the interface went and came back");
+    Ok(())
+}
+
+/// Hears a dial begin to come in when the test says so, and counts the dials it makes.
+struct Knocked {
+    knocks: Arc<Semaphore>,
+    dials: Arc<AtomicUsize>,
+}
+
+impl Transport for Knocked {
+    type Addr = u8;
+    type Sender = MemSender;
+    type Receiver = MemReceiver;
+    async fn accept(&self) -> Result<MemLink, LinkError> {
+        std::future::pending().await
+    }
+    async fn knocked(&self) -> AttachmentId {
+        if let Ok(knock) = self.knocks.acquire().await {
+            knock.forget();
+        }
+        WLAN
+    }
+    async fn connect(&self, _: &u8) -> Result<MemLink, LinkError> {
+        self.dials.fetch_add(1, Ordering::Relaxed);
+        std::future::pending().await
+    }
+    async fn connect_to(&self, addr: &u8, _: &PeerKey) -> Result<MemLink, LinkError> {
+        self.connect(addr).await
+    }
+}
+
+/// The core leaves its dial to the other end while one comes in from there.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_comes_in_puts_off_the_one_that_would_cross_it() -> TestResult {
+    for (knocks, dialed) in [(0, 1), (1, 0)] {
+        let nodes = Nodes::new(2)?;
+        let (me, other) = if nodes.ids[0] > nodes.ids[1] {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let (tell, told) = mpsc::unbounded_channel();
+        let (heard, dials) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+        let transport = Knocked {
+            knocks: Arc::clone(&heard),
+            dials: Arc::clone(&dials),
+        };
+        let (node, _) = LinkRuntime::new(
+            nodes.core(me, 1, 1, MESH_PROTO, PeeringConfig::default())?,
+            transport,
+            Told(tokio::sync::Mutex::new(told)),
+            Vec::new(),
+            RuntimeConfig::default(),
+        );
+        let mut running = Running::default();
+        running.start(Box::new(node));
+        tell.send(up())?;
+        running.advance(100).await?;
+        let key = NodeKey::new(nodes.seeds[other], &nodes.trusted)?;
+        let announced = key.sign_announce(1, AddrList::new([vec![7]])?);
+        tell.send(BeaconEvent::Datagram {
+            attachment: WLAN,
+            bytes: announced.as_announce().encode(),
+        })?;
+        running.advance(1_500).await?;
+        heard.add_permits(knocks);
+        running.advance(3_000).await?;
+        assert_eq!(dials.load(Ordering::Relaxed), dialed, "{knocks} knocks");
+    }
     Ok(())
 }

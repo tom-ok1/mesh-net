@@ -17,6 +17,7 @@ use crate::time::Time;
 
 const UNPROVEN_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
 pub(super) const DETACHED_MS: u64 = 10 * 60 * 1_000;
+const QUIET_BEFORE_DIAL_MS: u64 = 2_000;
 const ITSELF_AGAIN_MS: u64 = 10 * 60 * 1_000;
 const MAX_LINKS_TO_A_PEER: usize = 2 * messaging_wire::MAX_ATTACHMENTS;
 
@@ -27,7 +28,7 @@ struct Schedule {
     backoff_ms: u64,
     failed: Option<DialFailure>,
     has_linked: bool,
-    lower_first_until: Time,
+    held_until: Option<Time>,
 }
 
 impl Schedule {
@@ -57,6 +58,7 @@ pub(super) struct Connections {
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, VecDeque<Address>>,
     outdated: BTreeSet<DialTarget>,
+    knocked: BTreeMap<AttachmentId, Time>,
     last_dialed: BTreeMap<DialTarget, Time>,
     tried: BTreeSet<(AttachmentId, FindingId)>,
     rng: SplitMix64,
@@ -78,6 +80,7 @@ impl Connections {
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             outdated: BTreeSet::new(),
+            knocked: BTreeMap::new(),
             last_dialed: BTreeMap::new(),
             tried: BTreeSet::new(),
             rng,
@@ -260,10 +263,26 @@ impl Connections {
         known: &Known,
         links: &Links,
     ) -> bool {
-        self.me > on.peer
-            && now < schedule.lower_first_until
-            && known.count_on(on.attachment) == 1
-            && !links.iter().any(|(_, link)| link.peer == on.peer)
+        let patience_ms = self.config.announce_interval_ms;
+        let Some(held_until) = schedule.held_until else {
+            return false;
+        };
+        let waited_ms = now.millis_since(held_until);
+        if self.me < on.peer || waited_ms >= patience_ms || known.count_on(on.attachment) != 1 {
+            return false;
+        }
+        let knocked = self.knocked.get(&on.attachment);
+        let is_dialed = knocked.is_some_and(|at| now.millis_since(*at) < patience_ms);
+        let is_linked_elsewhere = || links.iter().any(|(_, link)| link.peer == on.peer);
+        is_dialed || (waited_ms < self.quiet_before_dial_ms() && !is_linked_elsewhere())
+    }
+
+    fn quiet_before_dial_ms(&self) -> u64 {
+        QUIET_BEFORE_DIAL_MS.min(self.config.announce_interval_ms)
+    }
+
+    pub(super) fn knocked(&mut self, now: Time, attachment: AttachmentId) {
+        self.knocked.insert(attachment, now);
     }
 
     fn is_left_to_a_seed(&self, peer: PeerOn) -> bool {
@@ -480,6 +499,7 @@ impl Connections {
     ) {
         self.place_seeds(now, known);
         self.forget_dials(now, known);
+        self.knocked.retain(|on, _| known.is_attached(*on));
         let under_way = self.in_flight.keys().copied();
         self.outdated
             .extend(under_way.filter(|target| matches!(target, DialTarget::Static { .. })));
@@ -541,7 +561,8 @@ impl Connections {
                 self.reselect(now, known);
                 let held_until = now.plus_millis(self.config.select_hold_ms);
                 let mut fresh = self.fresh(held_until);
-                fresh.lower_first_until = held_until.plus_millis(self.config.announce_interval_ms);
+                fresh.held_until = Some(held_until);
+                let quiet_until = held_until.plus_millis(self.quiet_before_dial_ms());
                 if self.dials_what_it_hears(peer, known)
                     && known.announced_an_address(peer)
                     && let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
@@ -552,7 +573,7 @@ impl Connections {
                         let may_dial_at = if self.me < peer.peer {
                             held_until
                         } else {
-                            fresh.lower_first_until
+                            quiet_until
                         };
                         adaptive.review_at(peer.attachment, is_alone.then_some(may_dial_at));
                     }
@@ -704,7 +725,7 @@ impl Connections {
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
             has_linked: false,
-            lower_first_until: Time::ZERO,
+            held_until: None,
         }
     }
 
