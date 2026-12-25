@@ -134,7 +134,22 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
 
 /// What the commits since `base` left `HEAD` changed the Rust files, as cargo-mutants
 /// reads it: it cannot read a name that git quotes for a letter such as `é`.
+/// It refuses a tree with anything that is not committed: the mutants would be those of the
+/// commits, in copies of a tree that is not theirs, and a change only there would read as
+/// none.
 fn changes(root: &Path, base: &str) -> Result<String, Failure> {
+    let uncommitted = run::captured(
+        Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=normal"])
+            .current_dir(root),
+        "git status",
+    )?;
+    if !uncommitted.is_empty() {
+        return Err(Failure::Gate(format!(
+            "mutants: it judges what is committed, and this is not. Commit it, or remove it, \
+             then run again:\n{uncommitted}"
+        )));
+    }
     run::captured(
         Command::new("git")
             .args([
@@ -569,5 +584,23 @@ mod tests {
         let diff = changes(&root, "HEAD~1").unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert!(diff.contains("+++ b/é.rs\n"), "{diff}");
+    }
+    #[test]
+    fn a_change_that_is_not_committed_is_refused() {
+        let root = scratch_repository("uncommitted");
+        commit(&root, "second.rs");
+        let clean = changes(&root, "HEAD~1");
+        std::fs::write(root.join("new.rs"), "").unwrap();
+        let untracked = changes(&root, "HEAD~1");
+        std::fs::remove_file(root.join("new.rs")).unwrap();
+        std::fs::write(root.join("first.rs"), "").unwrap();
+        let changed = changes(&root, "HEAD~1");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(clean.is_ok(), "{clean:?}");
+        for (refused, file) in [(untracked, "new.rs"), (changed, "first.rs")] {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("commit"), "{refused}");
+            assert!(refused.contains(file), "{refused}");
+        }
     }
 }
