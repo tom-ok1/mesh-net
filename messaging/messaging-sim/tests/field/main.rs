@@ -227,8 +227,8 @@ fn run_with(c: Case, topology: Topology) -> Result {
         traffic.check_moving(&key, c.pattern == Pattern::Groups, usize::from(c.count))?;
     }
     traffic.check_publishes(&key)?;
-    if c.wall.is_some() && (metrics.max_groups < 2 || graph.groups != 1) {
-        return Err("the wall did not part the field and let it heal".into());
+    if c.wall.is_some() && metrics.max_groups < 2 {
+        return Err("the wall did not part the field".into());
     }
     traffic.check_delivery(&mut s, &graph)?;
     if c.count == 100

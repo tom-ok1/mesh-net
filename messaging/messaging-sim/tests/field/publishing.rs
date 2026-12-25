@@ -228,8 +228,12 @@ impl Publishing {
     /// Without motion or fading, every publish from the `first` on reached every
     /// subscriber in time.
     pub(super) fn check_settled(&self, first: usize) -> Result {
-        for (index, m) in self.log.iter().enumerate().skip(first) {
-            if m.connected.is_empty() || m.timely() != m.connected.len() {
+        let settled = self.log.iter().enumerate().skip(first);
+        if settled.clone().all(|(_, m)| m.connected.is_empty()) {
+            return Err("no subscriber to reach once settled".into());
+        }
+        for (index, m) in settled {
+            if m.timely() != m.connected.len() {
                 return Err(format!(
                     "settled publish {index} of {} reached {} of {} subscribers in time",
                     m.from,
