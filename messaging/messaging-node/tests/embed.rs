@@ -181,3 +181,35 @@ async fn a_record_another_issuer_signed_is_refused_and_named() {
     let err = messaging_node::start(&config, quic, Vec::new(), no_beacon).unwrap_err();
     assert!(err.to_string().contains("node 2 revision 1"), "{err}");
 }
+
+#[test]
+fn a_configuration_shows_all_but_its_seed() {
+    let seed: [u8; 32] = std::array::from_fn(|i| 0xa1 + u8::try_from(i).unwrap());
+    let members = records(&[(NodeId::from_raw(1), seed)]);
+    let config = MeshConfig::new(seed, MESH, issuer(), members);
+
+    let decimal = seed.map(|byte| byte.to_string()).concat();
+    let hex = seed.map(|byte| format!("{byte:02x}")).concat();
+    for shown in [
+        format!("{config:?}"),
+        format!("{config:#?}"),
+        format!("{config:02x?}"),
+        format!("{config:02X?}"),
+    ] {
+        let run_together = shown.replace([',', ' ', '\n'], "").to_lowercase();
+        assert!(!run_together.contains(&decimal), "{shown}");
+        assert!(!run_together.contains(&hex), "{shown}");
+    }
+
+    let shown = format!("{config:?}");
+    for field in [
+        format!("mesh: {:?}", config.mesh),
+        format!("issuer: {:?}", config.issuer),
+        format!("members: {:?}", config.members),
+        format!("neighbours: {:?}", config.neighbours),
+        format!("protocol: {:?}", config.protocol),
+        format!("runtime: {:?}", config.runtime),
+    ] {
+        assert!(shown.contains(&field), "no {field} in {shown}");
+    }
+}
