@@ -85,8 +85,10 @@ see which count moves.
 nodes. Equal digests mean equal link state versions. Where they differ,
 `meshd lsdb --json` on both: the record whose `sequence` or `run` differs is the
 one that has not arrived, and `age_ms` says how long each node has held its
-version. A record's `neighbors` are what that node advertised, which is what
-routes are computed from.
+version. A record's `attachments` are what that node advertised: for each of its
+interfaces the `links` there, each with `peer`, `peer_attachment` and `cost`, which
+is what routes are computed from. Of the costs the two ends state for a link the
+larger counts.
 
 **A subscription gets nothing.** `meshd lsdb --json`: the subscriber's record must
 list the pattern under `subscriptions` on the publisher's node. Then
