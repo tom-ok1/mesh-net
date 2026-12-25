@@ -7,6 +7,7 @@
 mod medium;
 mod metrics;
 mod motion;
+mod publishing;
 #[path = "../support/trace.rs"]
 mod trace;
 mod workload;
@@ -16,6 +17,7 @@ use messaging_proto::Topology;
 use messaging_sim::{Config, PeeringConfig, Sim, SplitMix64};
 use motion::{Mover, Point};
 use proptest::prelude::*;
+use publishing::Load;
 use std::io::Write;
 use std::num::NonZeroU64;
 use workload::Workload;
@@ -43,9 +45,17 @@ struct Case {
     loss: u16,
     rate: u64,
     steps: u32,
+    publish: Option<Load>,
+    /// From one tick to another, no radio hears across the middle of the field.
+    wall: Option<(u32, u32)>,
 }
 
 impl Case {
+    fn walled(self, tick: u32, p: Point, q: Point) -> bool {
+        let west = |at: Point| at.x < self.side * 0.5;
+        self.wall
+            .is_some_and(|(from, to)| (from..to).contains(&tick) && west(p) != west(q))
+    }
     fn station(self) -> Point {
         Point {
             x: self.side * 0.5,
@@ -64,6 +74,8 @@ impl Case {
             loss: 0,
             rate: 6_750_000,
             steps: 1200,
+            publish: None,
+            wall: None,
         }
     }
     fn movers(self) -> Vec<Mover> {
@@ -145,15 +157,15 @@ fn run_with(c: Case, topology: Topology) -> Result {
     if c.pattern == Pattern::Failure {
         s.crash(join);
     }
+    let mut traffic = Workload::start(&mut s, c)?;
     graph.update(&mut s, air, c, &nodes, 0, true)?;
     s.run_for(45000)?;
-    let mut traffic = Workload::new(c.seed ^ 0x84e2);
     let mut metrics = metrics::Metrics::default();
     let start = s.traffic(air).ok_or("radio")?;
     for tick in 0..c.steps {
         if c.pattern == Pattern::Failure {
             if tick == arrival {
-                s.revive(join)?;
+                traffic.revive(&mut s, join)?;
             }
             if tick == crash {
                 if let Some(relay) = (0..n - 1)
@@ -170,10 +182,10 @@ fn run_with(c: Case, topology: Topology) -> Result {
                 s.crash(leave);
             }
             if tick == restart {
-                s.revive(failed)?;
+                traffic.revive(&mut s, failed)?;
             }
             if tick == return_at {
-                s.revive(leave)?;
+                traffic.revive(&mut s, leave)?;
             }
         }
         for m in &mut nodes {
@@ -210,9 +222,13 @@ fn run_with(c: Case, topology: Topology) -> Result {
     graph.update(&mut s, air, c, &nodes, c.steps, true)?;
     let settled = settle(&mut s, &graph, &mut traffic)?;
     metrics.report(&key, start, end, settled, graph.groups)?;
-    traffic.report(&key)?;
-    if c.count == 100 && c.steps == 1200 {
+    traffic.report(&key, start, end)?;
+    if c.count == 100 && (c.steps == 1200 || c.publish.is_some()) {
         traffic.check_moving(&key, c.pattern == Pattern::Groups, usize::from(c.count))?;
+    }
+    traffic.check_publishes(&key)?;
+    if c.wall.is_some() && (metrics.max_groups < 2 || graph.groups != 1) {
+        return Err("the wall did not part the field and let it heal".into());
     }
     traffic.check_delivery(&mut s, &graph)?;
     if c.count == 100
@@ -247,6 +263,41 @@ fn hundred_nodes_groups_part_and_reunite_with_the_adaptive_topology() -> Result 
 #[test]
 fn hundred_nodes_correlated_with_the_adaptive_topology() -> Result {
     run_with(Case::field(Pattern::Correlated, 87), Topology::Adaptive)
+}
+
+fn entities(seed: u64) -> Case {
+    Case {
+        steps: 240,
+        publish: Some(Load {
+            bytes: 200,
+            every_ticks: 10,
+            subscribers_percent: 100,
+        }),
+        ..Case::field(Pattern::Failure, seed)
+    }
+}
+
+fn entities_across_a_wall(seed: u64) -> Case {
+    Case {
+        steps: 300,
+        wall: Some((60, 160)),
+        publish: Some(Load {
+            bytes: 200,
+            every_ticks: 10,
+            subscribers_percent: 50,
+        }),
+        ..Case::field(Pattern::Waypoint, seed)
+    }
+}
+
+#[test]
+fn hundred_nodes_spread_entities_while_they_move_fade_and_fail() -> Result {
+    run(entities(87))
+}
+
+#[test]
+fn hundred_nodes_spread_entities_again_after_a_partition_heals() -> Result {
+    run(entities_across_a_wall(87))
 }
 
 #[test]
@@ -319,6 +370,8 @@ fn scenario() -> impl Strategy<Value = Case> {
                 loss,
                 rate,
                 steps: 150,
+                publish: None,
+                wall: None,
             },
         )
 }
