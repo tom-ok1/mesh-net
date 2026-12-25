@@ -182,3 +182,20 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn the_least_of_30_s_holds_while_the_round_trip_rises() {
+    for every in [50, 100, 1_000] {
+        let mut link = RoundTrip::default();
+        let mut samples = Vec::new();
+        for turn in 0..70_000 / every {
+            let (sent, rtt) = (1_000 + every * turn, 10 + turn);
+            measures(&mut link, sent, rtt);
+            let now = sent + rtt;
+            samples.push((now, rtt));
+            let held = samples.iter().filter(|(at, _)| now - at < 30_000);
+            let least = held.map(|(_, rtt)| *rtt).min();
+            assert_eq!(link.smallest_ms(), least, "{now} ms, one every {every}");
+        }
+    }
+}

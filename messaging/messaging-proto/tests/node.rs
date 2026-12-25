@@ -9,9 +9,10 @@ use std::collections::BTreeSet;
 use common::{Harness, Output, RUN, TestResult};
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
-use messaging_testkit::{linked_on, peers};
+use messaging_testkit::{linked_on, peers, stating};
 use messaging_wire::{
-    AttachmentId, Class, Cost, Data, Event, Frame, NodeId, Payload, Subscriptions,
+    AttachmentId, Class, Cost, Data, Event, Frame, Hello, NodeId, Origin, Payload, StatedLink,
+    Subscriptions,
 };
 
 /// The node under test of [`Harness::new`], on the default timers.
@@ -551,5 +552,99 @@ fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_n
     );
     assert_eq!(h.node.next_hop(&peer), Some(LinkId::from_raw(1)));
     assert_eq!(h.node.next_hop(&stranger), None);
+    Ok(())
+}
+
+/// What a hold-down lets out at once, it lets out in each.
+#[test]
+fn each_hold_down_states_its_first_loss_at_once() -> TestResult {
+    let mut h = just_stated(false)?;
+    let holddown = Config::default().lsa_holddown_ms;
+    for (turn, lost) in [(0, 3), (1, 2)] {
+        h.advance(100);
+        let seq = h.own_seq().ok_or("no statement")?;
+        h.link_down(lost);
+        assert_eq!(h.own_seq(), Some(seq + 1), "hold-down {turn}");
+        for _ in 0..12 {
+            h.advance(holddown / 10);
+            h.hello(1, true);
+        }
+        h.node.subscribe(h.now, format!("again{turn}").parse()?)?;
+        h.drain();
+    }
+    Ok(())
+}
+
+/// Node 0 has a cheap link to 1, a dear one, and a way by 2. The cheap link is lost when no
+/// statement may say so yet. What it cost counts no more, so 1 is reached by 2.
+#[test]
+fn a_lost_link_no_longer_makes_a_neighbour_cheap() -> TestResult {
+    let mut h = just_stated(false)?;
+    let (me, one, two) = (h.me(), h.id(1), h.id(2));
+    let (only, second) = (AttachmentId::ONLY, node_side::SECOND);
+    h.node.costs(h.now, second, 500)?;
+    h.adjacent(11, 1);
+    let to = |peer, peer_attachment| StatedLink {
+        peer,
+        peer_attachment,
+        cost: Cost::DEFAULT,
+    };
+    let of_one = stating([
+        (only, to(me, only)),
+        (second, to(me, second)),
+        (only, to(two, only)),
+    ])?;
+    let of_two = stating([(only, to(me, only)), (only, to(one, only))])?;
+    for (peer, table) in [(1, of_one), (2, of_two)] {
+        let none = Subscriptions::default();
+        let lsa = h.key(peer)?.sign_lsa(1 << 20, 500, table, none, 100_000);
+        h.receive(u64::try_from(peer)?, &Frame::Lsa(lsa.into_lsa()));
+    }
+    for _ in 0..12 {
+        h.advance(100);
+        for link in [1, 2, 3, 11] {
+            h.hello(link, true);
+        }
+    }
+    h.node.subscribe(h.now, "again".parse()?)?;
+    h.drain();
+    assert_eq!(h.node.next_hop(&one), Some(LinkId::from_raw(1)));
+    h.link_down(3);
+    h.link_down(1);
+    assert_eq!(h.node.next_hop(&one), Some(LinkId::from_raw(2)));
+    Ok(())
+}
+
+/// A peer lost its power and came back. A Hello of the run before, late on its link, ends
+/// nothing; the first on the new link that says it hears this node ends the old link.
+#[test]
+fn a_link_of_the_dead_run_heard_late_does_not_end_the_new_one() -> TestResult {
+    let mut h = harness(2)?;
+    let peer = h.id(1);
+    let hello = |h: &Harness, link: u64, heard, run| match h.hello_of_peer(link, heard) {
+        Frame::Hello(hello) => Frame::Hello(Hello {
+            origin: hello.origin.map(|origin| Origin { run, ..origin }),
+            ..hello
+        }),
+        other => other,
+    };
+    let closed = |h: &mut Harness| -> Vec<_> {
+        let outputs = h.drain().into_iter();
+        outputs
+            .filter(|output| matches!(output, Output::Close { .. }))
+            .collect()
+    };
+    for (link, run) in [(1, 1), (2, 2)] {
+        h.node.link_up(h.now, LinkId::from_raw(link), peer);
+        let said = hello(&h, link, false, run);
+        h.receive(link, &said);
+    }
+    let late = hello(&h, 1, true, 1);
+    h.receive(1, &late);
+    assert_eq!(closed(&mut h), []);
+    let now = hello(&h, 2, true, 2);
+    h.receive(2, &now);
+    let old = LinkId::from_raw(1);
+    assert_eq!(closed(&mut h), [Output::Close { link: old }]);
     Ok(())
 }
