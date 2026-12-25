@@ -37,26 +37,19 @@ impl Records {
     }
 
     pub(super) fn admits(&self, origin: NodeId, id: &EntityId, entity: &Entity) -> bool {
-        let replaced = self
+        let (owner, freed) = self
             .get(id)
-            .map(|record| (record.owner, bytes(&record.entity)));
-        let freed = |owner: NodeId| {
-            replaced
-                .filter(|(replaced, _)| *replaced == owner)
-                .map_or(0, |(_, bytes)| bytes)
-        };
-        let taken_from_me = replaced.is_some_and(|(owner, _)| owner == self.me);
+            .map_or((origin, 0), |record| (record.owner, bytes(&record.entity)));
         let more = bytes(entity);
-        if taken_from_me || more <= freed(origin) {
+        if owner == self.me || more <= freed {
             return true;
         }
-        let held = self.bytes_by_owner.get(&origin).copied().unwrap_or(0) - freed(origin);
-        let total: usize = self
-            .bytes_by_owner
-            .iter()
-            .filter(|(owner, _)| **owner != self.me)
-            .map(|(owner, held)| held - freed(*owner))
-            .sum();
+        let mut held = self.bytes_by_owner.get(&origin).copied().unwrap_or(0);
+        if owner == origin {
+            held -= freed;
+        }
+        let others = self.bytes_by_owner.iter().filter(|(o, _)| **o != self.me);
+        let total = others.map(|(_, bytes)| bytes).sum::<usize>() - freed;
         held + more <= MAX_BYTES.saturating_sub(total)
     }
 

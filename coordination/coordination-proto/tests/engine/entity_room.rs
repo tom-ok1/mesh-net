@@ -153,7 +153,69 @@ fn a_lower_id_takes_over_an_entity_at_the_limit_in_the_room_it_leaves() -> TestR
     }
     assert!(!arrive(&mut e, 2, "new", 1, 0)?);
     assert!(arrive(&mut e, 2, "3/0", 1, 0)?);
-    assert!(!arrive(&mut e, 2, "3/1", 1, 0)?);
+    assert!(arrive(&mut e, 2, "3/1", 1, 1_024)?);
+    assert!(!arrive(&mut e, 2, "3/2", 1, 1_025)?);
+    let kept = e.entity(at(0), &eid("3/2")?).ok_or("lost")?;
+    assert_eq!(kept.owner, node(3));
+    assert!(!arrive(&mut e, 2, "new", 1, 0)?);
+    Ok(())
+}
+
+#[test]
+fn a_lower_id_that_holds_nothing_takes_over_an_entity_with_a_larger_one_while_there_is_room()
+-> TestResult {
+    let mut e = engine(1);
+    fill(&mut e, 3, "x", 0)?;
+    assert!(arrive(&mut e, 2, "x0", 1, LARGE)?);
+    Ok(())
+}
+
+#[test]
+fn a_larger_takeover_has_the_free_room_and_that_of_the_entity_it_replaces() -> TestResult {
+    let mut e = engine(1);
+    for origin in 3..=20 {
+        fill(&mut e, origin, &format!("{origin}/"), 0)?;
+    }
+    assert_eq!(held(&e, 20), (0, 0), "there is room");
+    e.publish_entity(at(0), new_entity("4/0", LONG, Vec::new())?)?;
+
+    assert!(!arrive(&mut e, 2, "3/0", 1, 2_049)?);
+    let kept = e.entity(at(0), &eid("3/0")?).ok_or("lost")?;
+    assert_eq!(kept.owner, node(3));
+    assert!(arrive(&mut e, 2, "3/0", 1, 2_048)?);
+    Ok(())
+}
+
+#[test]
+fn a_full_node_and_an_empty_one_agree_on_the_owner_after_a_takeover_that_does_not_grow()
+-> TestResult {
+    let (mut two, mut three) = (bare(2), bare(3));
+    let (mut full, mut empty) = (engine(1), engine(1));
+    two.publish_entity(at(0), new_entity("other", LONG, Vec::new())?)?;
+    three.publish_entity(at(0), new_entity("e", 1_000, vec![KIND])?)?;
+    for (origin, owner) in [(2, &mut two), (3, &mut three)] {
+        for (t, p) in published(owner) {
+            full.handle_published(at(0), node(origin), &t, &p);
+            empty.handle_published(at(0), node(origin), &t, &p);
+        }
+    }
+    for origin in 4..=20 {
+        fill(&mut full, origin, &format!("{origin}/"), 0)?;
+    }
+    assert_eq!(held(&full, 20), (0, 0), "there is room");
+
+    for now in [500, 1_000, 1_500] {
+        for (origin, owner) in [(3, &mut three), (2, &mut two)] {
+            owner.publish_entity(at(now), new_entity("e", 1_000, vec![KIND])?)?;
+            for (t, p) in published(owner) {
+                full.handle_published(at(now), node(origin), &t, &p);
+                empty.handle_published(at(now), node(origin), &t, &p);
+            }
+        }
+        let e = eid("e")?;
+        let resolved = [&full, &empty].map(|node| node.resolve_task(at(now), &e, KIND));
+        assert_eq!(resolved, [Ok(node(2)), Ok(node(2))], "at {now} ms");
+    }
     Ok(())
 }
 
