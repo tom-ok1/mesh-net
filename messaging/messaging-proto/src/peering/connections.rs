@@ -17,7 +17,6 @@ use crate::time::Time;
 
 const UNPROVEN_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
 pub(super) const DETACHED_MS: u64 = 10 * 60 * 1_000;
-const LOWER_FIRST_MS: u64 = 1_000;
 const ITSELF_AGAIN_MS: u64 = 10 * 60 * 1_000;
 const MAX_LINKS_TO_A_PEER: usize = 2 * messaging_wire::MAX_ATTACHMENTS;
 
@@ -542,7 +541,7 @@ impl Connections {
                 self.reselect(now, known);
                 let held_until = now.plus_millis(self.config.select_hold_ms);
                 let mut fresh = self.fresh(held_until);
-                fresh.lower_first_until = held_until.plus_millis(LOWER_FIRST_MS);
+                fresh.lower_first_until = held_until.plus_millis(self.config.announce_interval_ms);
                 if self.dials_what_it_hears(peer, known)
                     && known.announced_an_address(peer)
                     && let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
@@ -550,7 +549,12 @@ impl Connections {
                     schedule.start_over(fresh);
                     if let Some(adaptive) = &mut self.adaptive {
                         let is_alone = known.count_on(peer.attachment) == 1;
-                        adaptive.review_at(peer.attachment, is_alone.then_some(held_until));
+                        let may_dial_at = if self.me < peer.peer {
+                            held_until
+                        } else {
+                            fresh.lower_first_until
+                        };
+                        adaptive.review_at(peer.attachment, is_alone.then_some(may_dial_at));
                     }
                 }
             }
