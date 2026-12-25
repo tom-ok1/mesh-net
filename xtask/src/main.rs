@@ -1,8 +1,8 @@
 //! Single entry point for every gate. The same commands run locally, in agent
 //! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
 //! request and push to main CI runs `ci-gate`, `real-clock` and the shares of
-//! `simulations`, which together are `ci`, `ddil`, `client-python` and `link-local`; on
-//! every pull request also the shares of `ddil-netns`, and `guard`.
+//! `simulations`, which together are `ci`, `ddil`, the shares of `ddil-netns`,
+//! `client-python`, `link-local`, `findings` and `guard`.
 
 mod arch;
 mod ddil;
@@ -77,11 +77,11 @@ Individual steps:
                    TARGET (R-022)
   findings --base REV
                    refuse a malformed Found-by or Finding trailer on the commits after REV
-                   (R-107; the CI job `findings`, on pull requests)
+                   (R-107; the CI job `findings`)
   findings --report [REV-RANGE]
                    count the adversarial review's findings fixed, by kind, from those trailers
   guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
-                   (R-101; the CI job `guard`, on pull requests)
+                   (R-101; the CI job `guard`)
 
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)

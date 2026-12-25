@@ -20,7 +20,7 @@ env:
   CI: "true"
 
 jobs:
-  # ci.yml on the tagged commit, with the jobs a push to main runs: nothing is
+  # ci.yml on the tagged commit, with the jobs a push to main runs but `findings`: nothing is
   # released from a commit that does not pass them. A run by hand releases nothing,
   # so it skips this.
   ci:
