@@ -6,6 +6,7 @@ mod author;
 mod cancel;
 mod common;
 mod entities;
+mod entity_room;
 mod lifecycle;
 mod owner;
 mod prop;

@@ -585,6 +585,65 @@ async fn a_dropped_message_warns_with_its_reason_inside_the_span_of_a_task_held_
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_entity_there_is_no_room_for_warns_and_is_counted() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let air = Air::new();
+    let a = start(&air, SA, &[SC], &[])?;
+    let c = mesh_node(&air, SC, &[SA], &[SA])?;
+    let (orders, ordered) = mpsc::unbounded_channel::<Order>();
+    let ma = a.handle.clone();
+    let runners = async { tokio::join!(a.runner.run(), forger(c, ordered)) };
+    beside(runners, async {
+        let (_, _subscription) = ma.subscribe("**".parse()?).await?;
+        while !ma
+            .messaging_status()
+            .await?
+            .reachable
+            .contains(&node_id(SC))
+        {
+            pass(PROBE).await;
+        }
+        pass(Duration::from_secs(5)).await;
+        let entity = Entity {
+            kind: PUMP,
+            version: 1,
+            live: true,
+            lifetime_ms: 3_600_000,
+            accepts: Vec::new(),
+            body: vec![0; 64_000],
+        }
+        .encode()?;
+        for i in 0..150 {
+            let (topic, entity) = (EntityId::new(format!("e{i}"))?, entity.clone());
+            let order: Order = Box::new(move |node| {
+                drop(node.publish(topic.topic().clone(), entity));
+            });
+            orders.send(order).map_err(|_| "the forger stopped")?;
+            pass(PROBE).await;
+        }
+        let (held, dropped) = (ma.entities_raw().await?.len(), ma.counters().await?);
+        assert!(dropped.entities_dropped > 0, "{held} are held");
+        assert_eq!(held + usize::try_from(dropped.entities_dropped)?, 150);
+        Ok(())
+    })
+    .await?;
+
+    let seen = capture.seen();
+    let warned: Vec<_> = seen.events_saying("entity dropped").collect();
+    let first = warned.first().ok_or("no entity was dropped")?;
+    assert_eq!(first.level, Level::WARN);
+    assert_eq!(
+        ["entity", "origin", "reason"].map(|field| first.field(field)),
+        [
+            Some("e131"),
+            Some(node_id(SC).to_string().as_str()),
+            Some("no-room")
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner() -> TestResult {
     let (capture, _guard) = Capture::install();
     let body = pump();

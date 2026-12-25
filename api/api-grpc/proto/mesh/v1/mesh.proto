@@ -27,6 +27,13 @@
 //   waits for the next one. A publisher that wants to be found publishes again at
 //   an interval, well inside the lifetime.
 //
+//   A node bounds what it holds of the entities of others. For want of room it may
+//   refuse a new entity, or a record larger than the one it replaces, be it an
+//   update or the takeover of the entity by a node with a lower id. The older record
+//   then stays as long as its owner goes on renewing it with records the node takes,
+//   otherwise until it expires. The publisher is not told; the node that refused
+//   counts it in `entities_dropped` (GetStatus of mesh.admin.v1.Admin).
+//
 // Types are names in, kinds and names out
 //
 //   A type is the protobuf full name of a message, "<package>.<Message>" such as
@@ -89,8 +96,10 @@ service Mesh {
   rpc ListEntities(ListEntitiesRequest) returns (ListEntitiesResponse);
 
   // Subscribes to the entities whose ids a pattern matches: first the records of
-  // them this node holds, then `synced`, then each change and expiry, for as long
-  // as the stream is open. The subscription is released when the stream ends.
+  // them this node holds, then `synced`, then each change it takes and each expiry,
+  // for as long as the stream is open. A record that this node refuses for want of
+  // room is not sent (see Entities and tasks above). The subscription is released
+  // when the stream ends.
   rpc Subscribe(SubscribeRequest) returns (stream EntityEvent);
 
   // Wait for DONE. Closing either call does not cancel application work.
@@ -123,7 +132,8 @@ message PublishEntityRequest {
   string id = 1;
   // The full name of the body's protobuf message, such as "acme.Drone".
   string type = 2;
-  // How long the nodes that receive the record keep it, in milliseconds.
+  // How long the nodes that take the record keep it, in milliseconds. A node may
+  // refuse it for want of room (see Entities and tasks above).
   uint64 lifetime_ms = 3;
   // The body: one encoded message of `type`.
   bytes body = 4;
@@ -147,7 +157,7 @@ message EntityRecord {
   uint64 version = 5;
   // False for a deletion.
   bool live = 6;
-  // How long a node that receives it keeps it, in milliseconds.
+  // How long a node that takes it keeps it, in milliseconds.
   uint64 lifetime_ms = 7;
   // The task types the owner takes for it. Empty: it takes none.
   repeated TaskType accepts = 8;
@@ -356,8 +366,9 @@ message Open {
 message Publish {
   // Chosen by the client and returned in the answer.
   uint64 request_id = 1;
-  // How long the nodes that receive the record keep it, in milliseconds. Publish
-  // again before it runs out to keep the entity alive.
+  // How long the nodes that take the record keep it, in milliseconds. Publish
+  // again before it runs out to keep the entity alive. A node may refuse it for want
+  // of room (see Entities and tasks above).
   uint64 lifetime_ms = 2;
   // The body: one encoded message of the stream's entity type.
   bytes body = 3;

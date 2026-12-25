@@ -135,6 +135,13 @@ impl Traces {
                 reason = "unsubscribed",
                 "entity dropped"
             ),
+            Diagnostic::NoRoom { entity, origin } => warn!(
+                target: TARGET,
+                entity = %entity,
+                origin = %origin,
+                reason = "no-room",
+                "entity dropped"
+            ),
             Diagnostic::Undecodable {
                 delivery: Delivery::Publish,
                 src,
