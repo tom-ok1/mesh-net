@@ -20,6 +20,9 @@ use crate::{Failure, Outcome, run};
 
 const CRATES: [&str; 2] = ["messaging-proto", "coordination-proto"];
 
+/// The mutants left out: what a value prints as, which no test should hold.
+const TEXT: &str = "<impl .*(Debug|Display) for ";
+
 /// How long cargo-mutants may take, its build and its run of the tree unmutated included.
 /// The mutants it has not reached by then are counted as not run.
 const BUDGET_SECS: u32 = 480;
@@ -151,6 +154,7 @@ fn changes(root: &Path, base: &str) -> Result<String, Failure> {
 /// The arguments that pick the mutants of `diff`.
 fn selection(diff: &str) -> Vec<&str> {
     let mut args = vec!["mutants", "--no-config", "--in-diff", diff];
+    args.extend(["--exclude-re", TEXT]);
     args.extend(CRATES.iter().flat_map(|name| ["-p", name]));
     args
 }
