@@ -6,7 +6,8 @@ use std::num::NonZeroU64;
 
 use messaging_sim::{ChannelId, Config, Event, LinkId, Sim};
 use messaging_wire::{
-    Class, Data, Frame, Hello, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, Payload, Topic,
+    Class, Data, Echo, Frame, Hello, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, Payload,
+    Topic,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -43,12 +44,18 @@ fn notification_len() -> TestResult<u64> {
     Ok(u64::try_from(frame.encode().len())?)
 }
 
-/// The bytes a Hello takes on the link.
+/// The bytes a Hello between two ends that heard each other takes on the link.
 fn hello_len() -> TestResult<u64> {
     Ok(u64::try_from(
         Frame::Hello(Hello {
             heard: true,
-            release: false,
+            sent: 0,
+            echo: Some(Echo {
+                sent: 0,
+                held_ms: 0,
+            }),
+            origin: None,
+            release: None,
         })
         .encode()
         .len(),

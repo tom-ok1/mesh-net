@@ -2,7 +2,9 @@
 
 P2P mesh network in Rust: the daemon meshd (`api/`) over coordination (`coordination/`)
 over messaging (`messaging/`), which share `model/`. harness/arch.toml says what each
-crate may depend on.
+crate may depend on. docs/DESIGN.md holds the principles: a thin driver over a pure state
+machine, coordination as an application on messaging, and what each layer of tests is for.
+Read it before you add logic to a driver, a call between layers or a test.
 
 Rules are enforced by tooling, not by this file. docs/rules.md maps each rule to its
 enforcer. When a check fails, its message names the rule and the fix. Follow it.

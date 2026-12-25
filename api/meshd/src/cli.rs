@@ -35,8 +35,9 @@ usage:
               --key <public key> --ledger <path> [--revision <n>] [--rotate]
 
   --config            a TOML file that says what the flags say, and what tunes the
-                      node; a flag wins over the file, and --member, --members-file
-                      and --dial add to its lists; a command that asks a running
+                      node and says which interfaces it may use; a flag wins over
+                      the file, and --member, --members-file and --dial add to its
+                      lists; a command that asks a running
                       meshd takes the socket under [admin] in it
   --seed-file         a file holding a 32-byte key seed as 64 hex digits
   --listen            the QUIC listen address, such as [::]:7300
@@ -61,9 +62,13 @@ usage:
   --member           a member record in hex (`meshd issue`), this node's own or
                       another's; the record of the highest revision of a node counts
   --members-file      a file of member records, one a line
-  --dial              an address to keep a link to regardless of discovery
-  --no-discover       link only to --dial and to whoever dials this node
-  --discover          find neighbours on every interface, whatever the file says
+  --dial              a seed: the address of a node to start from, as seeds under
+                      [discovery] in the file, dialed from every interface; the
+                      other nodes are learnt from it
+  --no-discover       find no one by multicast, whatever the file says: start from
+                      the seeds and from whoever dials this node
+  --discover          find the nodes near each interface by multicast, even when the
+                      file says enabled = false under [discovery]
   --log-filter        what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
                       without it RUST_LOG, then the file, and without those info
   --log-format        text (the default) or json, one object a line
@@ -91,20 +96,26 @@ other fails with UNIMPLEMENTED. run refuses a socket others than its user and
 its group may write to, and a group it cannot give a socket to: meshd may give
 a socket only to a group its user is a member of, unless it runs as root.
 `meshd check-config` reads what `meshd run` would, starts nothing, and says
-whether run would take it, but for whether meshd's user may give a socket to
-its group, which only run finds out, before the node starts.
+whether run would take it, but for two things that only run finds out, before the
+node starts: whether meshd's user may give a socket to its group, and whether an
+interface the node uses holds the listen address. The file may be for another
+machine, so check-config takes such an address, and says so when run would refuse
+it here as things are now. When the file has an [[interface]], it also says which
+interfaces of this machine run would use.
 `meshd keygen` writes a fresh seed in a file only its owner can read, and prints
 its public key, which `meshd issue --key` takes.
 `meshd status`, `links`, `routes`, `lsdb` and `peers` ask a running meshd what it
 holds: its nodes, its counts of what it dropped and the digest of its link
-state; its links, each with what its transport measures; the first hop toward
-each node it reaches; the link state it holds; and the peers it may link to,
-each with what holds its dial back. Each prints text for a person, whose shape
-may change; with --json it prints instead the answer of its call in admin.proto
-(GetStatus, ListLinks, ListRoutes, GetLinkState, ListPeerCandidates) as one JSON
-value on one line, for a program. `meshd dump` prints the five answers, asked
-one after another, in one JSON object under the names of their commands,
-indented, to paste into a report.
+state; its links, each with its interface, its cost and what its transport
+measures; the first hop toward each node it reaches; the link state it holds; and
+the peers it may link to, each with what holds its dial back. Each prints text for
+a person, whose shape may change: there peers has one line for a seed, however many
+interfaces it is dialed from, with its best state and the interfaces in it. With
+--json each prints instead the answer of its call in admin.proto (GetStatus,
+ListLinks, ListRoutes, GetLinkState, ListPeerCandidates) as one JSON value on one
+line, for a program. `meshd dump` prints the five answers, asked one after another,
+in one JSON object under the names of their commands, indented, to paste into a
+report.
 In that JSON every field of an answer is there, under its name in admin.proto;
 an enum is the name of its value; a uint64 is a plain number, exact as written
 (a reader that keeps numbers as doubles, as JavaScript and jq before 1.7 do,
@@ -263,7 +274,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
                 .members
                 .push(record(&value()?).map_err(|e| usage(&e.to_string()))?),
             "--members-file" => flags.layer.members_files.push(PathBuf::from(value()?)),
-            "--dial" => flags.layer.dial.push(address(&value()?)?),
+            "--dial" => flags.layer.seeds.push(address(&value()?)?),
             "--discover" => flags.layer.discover = Some(true),
             "--no-discover" => flags.layer.discover = Some(false),
             "--log-filter" => {
@@ -602,6 +613,20 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_that_is_no_address_is_refused_with_what_is_wrong() {
+        for (seed, needle) in [
+            ("nowhere", "\"nowhere\" is not a socket address"),
+            ("10.0.0.1", "\"10.0.0.1\" is not a socket address"),
+        ] {
+            let line = format!("run --dial {seed}");
+            let refused = parse(line.split_whitespace().map(String::from))
+                .expect_err(seed)
+                .to_string();
+            assert!(refused.contains(needle), "{seed}: {refused}");
+        }
+    }
+
+    #[test]
     fn run_takes_every_flag_and_repeats_members_and_dial() {
         let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
         let issuer = hex(&messaging_testkit::issuer().public_key());
@@ -621,9 +646,9 @@ mod tests {
                     issuer: Some(messaging_testkit::issuer().public_key()),
                     members: vec![a, b],
                     members_files: vec!["/members".into()],
-                    dial: vec![
+                    seeds: vec![
                         "10.0.0.1:7300".parse().unwrap(),
-                        "[::1]:7301".parse().unwrap()
+                        "[::1]:7301".parse().unwrap(),
                     ],
                     discover: Some(false),
                     ..Layer::default()
@@ -1159,7 +1184,7 @@ mod tests {
         let Ok(Command::Run(taken)) = parse(args(&repeated)) else {
             panic!("{repeated}");
         };
-        assert_eq!(taken.flags.dial.len(), 2);
+        assert_eq!(taken.flags.seeds.len(), 2);
         assert_eq!(taken.flags.members_files.len(), 2);
         assert_eq!(taken.flags.discover, Some(true));
     }

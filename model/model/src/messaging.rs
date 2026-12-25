@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::{ChannelId, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, Topic};
+use crate::{ChannelId, Cost, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, Topic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -41,6 +41,8 @@ pub struct LinkSample {
 pub struct AttachmentId(u32);
 
 impl AttachmentId {
+    pub const ONLY: Self = Self(0);
+
     #[must_use]
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
@@ -52,27 +54,15 @@ impl AttachmentId {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Preference(i32);
-
-impl Preference {
-    #[must_use]
-    pub const fn from_raw(raw: i32) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
-    pub const fn as_raw(self) -> i32 {
-        self.0
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkInfo {
     pub link: u64,
     pub peer: NodeId,
     pub origin: LinkOrigin,
-    pub attachment: Option<u32>,
+    pub attachment: AttachmentId,
+    pub peer_attachment: Option<AttachmentId>,
+    pub cost: Cost,
+    pub rtt: Option<Duration>,
     pub heard: bool,
     pub two_way: bool,
     pub up_for: Duration,
@@ -94,14 +84,28 @@ pub struct LinkStateRecord {
     pub origin: NodeId,
     pub seq: u64,
     pub run: u64,
-    pub neighbors: Vec<NodeId>,
+    pub attachments: Vec<StatedAttachment>,
     pub subscriptions: Vec<Pattern>,
     pub age: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedAttachment {
+    pub attachment: AttachmentId,
+    pub links: Vec<StatedLink>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedLink {
+    pub peer: NodeId,
+    pub peer_attachment: AttachmentId,
+    pub cost: Cost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCandidate {
     pub peer: Option<NodeId>,
+    pub attachment: AttachmentId,
     pub source: CandidateSource,
     pub state: CandidateState,
     pub last_failure: Option<DialFailure>,
@@ -110,7 +114,7 @@ pub struct PeerCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateSource {
     Static { index: u32 },
-    Discovered { attachment: Option<u32> },
+    Discovered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

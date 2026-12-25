@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
-use messaging_sim::{Event, Preference, Sim, SplitMix64, Violation};
-use messaging_wire::{Frame, NeighborList, NodeId, Pattern, Subscriptions};
+use messaging_sim::{Event, Path, PeeringConfig, Sim, SplitMix64, Violation};
+use messaging_wire::{AttachmentTable, Frame, NodeId, Pattern, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -336,8 +336,8 @@ fn settled_mesh_does_not_reoriginate_between_refreshes() -> Result<(), String> {
     Ok(())
 }
 
-/// Of two links of one preference from node 0, the one its route to `dst` goes over,
-/// the one of the two that became two-way first, and the other.
+/// Of the links `first` and `second` of node 0, the one its route to `dst` goes over, and
+/// the other.
 fn carrying_and_other(
     sim: &Sim,
     seed: u64,
@@ -384,10 +384,12 @@ const NO_REFRESH: Config = Config {
     ..FAST
 };
 
-/// L13: of two links to one peer, when the one that carries the traffic
-/// ends, the other takes over and neither end originates an LSA.
+/// L13: of two links to one peer, each between attachments of its own, when the one that
+/// carries the traffic ends, the other takes over at once and each end states the loss once,
+/// since a statement says on which attachments its origin reaches the peer.
 #[test]
-fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(), String> {
+fn losing_the_parallel_link_that_carries_traffic_is_stated_once_by_each_end() -> Result<(), String>
+{
     for seed in SEEDS {
         let mut sim = at(seed, Sim::new(seed, 3, NO_REFRESH))?;
         let first = sim.connect(0, 1);
@@ -400,12 +402,13 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
         let before = originated(&sim);
 
         sim.disconnect(carrying);
+        assert_eq!(sim.next_hop(0, &id2), Some(other), "seed {seed}");
         at(seed, sim.run_for(5 * NO_REFRESH.lsa_holddown_ms))?;
         assert_eq!(sim.next_hop(0, &id2), Some(other), "seed {seed}");
         assert_eq!(
             originated(&sim),
-            before,
-            "seed {seed}: an end of the lost link originated an LSA"
+            before.map(|count| count + 1),
+            "seed {seed}: LSAs of the ends of the lost link"
         );
     }
     Ok(())
@@ -782,10 +785,10 @@ fn messages_across_parallel_links_are_handed_over_once() -> Result<(), String> {
 }
 
 /// N3: while one adjacency of a triangle goes down and up every 100 ms
-/// for 20 s, each of its ends originates at most one LSA per hold-down, plus its
-/// refreshes.
+/// for 20 s, each of its ends originates at most two LSAs per hold-down, one when it
+/// begins and one for the first loss within it, plus its refreshes.
 #[test]
-fn a_flapping_adjacency_originates_at_most_one_lsa_per_holddown() -> Result<(), String> {
+fn a_flapping_adjacency_originates_at_most_two_lsas_per_holddown() -> Result<(), String> {
     let config = Config::default();
     let flap_ms = 100;
     let flaps = 200;
@@ -808,7 +811,7 @@ fn a_flapping_adjacency_originates_at_most_one_lsa_per_holddown() -> Result<(), 
         }
         at(seed, sim.run_for(config.lsa_holddown_ms))?;
         let window = sim.now().millis_since(start);
-        let bound = window / config.lsa_holddown_ms + 1 + window / config.lsa_refresh_ms;
+        let bound = 2 * (window / config.lsa_holddown_ms + 1) + window / config.lsa_refresh_ms;
         let after = originated(&sim);
         for end in 0..2 {
             let made = after[end] - before[end];
@@ -873,6 +876,7 @@ fn ttl_equal_to_hop_count_delivers_and_one_less_drops() -> Result<(), String> {
 fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
     for seed in SEEDS {
         let mut sim = at(seed, Sim::new(seed, 4, FAST))?;
+        sim.add_cable(at(seed, Path::new(3, 0, 0))?);
         let via1 = sim.connect(0, 1);
         let via2 = sim.connect(0, 2);
         sim.connect(1, 3);
@@ -888,16 +892,25 @@ fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
     Ok(())
 }
 
-/// Of two links between the same two nodes, the one of the higher preference carries
+/// Two nodes and two cables, the first of 12 ms one way and the second, which is given, of
+/// 1 ms: their links cost 16 and 10.
+fn beside_a_faster_cable(seed: u64) -> TestResult<(Sim, usize)> {
+    let mut sim = Sim::with_peering(seed, 2, FAST, PeeringConfig::default())?;
+    sim.add_cable(Path::new(12, 0, 0)?);
+    let faster = sim.add_cable(Path::new(1, 0, 0)?);
+    Ok((sim, faster))
+}
+
+/// Of two links between the same two nodes, the one on the faster cable carries
 /// what each node sends the other, though it was connected second; when it is cut,
 /// the other carries it at once.
 #[test]
-fn of_two_links_between_two_nodes_the_one_of_the_higher_preference_is_their_next_hop()
+fn of_two_links_between_two_nodes_the_one_on_the_cheaper_network_is_their_next_hop()
 -> Result<(), String> {
     for seed in SEEDS {
-        let mut sim = at(seed, Sim::new(seed, 2, FAST))?;
+        let (mut sim, faster) = at(seed, beside_a_faster_cable(seed))?;
         let plain = sim.connect(0, 1);
-        let preferred = sim.connect_with_preference(0, 1, Preference::from_raw(1));
+        let preferred = sim.connect_on(0, 1, faster);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let zero = sim.id(0).ok_or("no node 0")?;
         let one = sim.id(1).ok_or("no node 1")?;
@@ -917,15 +930,14 @@ fn of_two_links_between_two_nodes_the_one_of_the_higher_preference_is_their_next
 }
 
 /// A node revived while both its links to its peer stay up, as one that restarts in
-/// place, takes each back at the preference it had: the preferred link carries what it
-/// sends, though it takes the other first.
+/// place, dials each again: the link on the faster cable carries what it sends,
+/// though it dials the other first.
 #[test]
-fn a_node_revived_while_its_links_are_up_takes_them_back_at_their_preferences() -> Result<(), String>
-{
+fn a_node_revived_while_its_links_are_up_takes_them_back_at_their_costs() -> Result<(), String> {
     for seed in SEEDS {
-        let mut sim = at(seed, Sim::new(seed, 2, FAST))?;
+        let (mut sim, faster) = at(seed, beside_a_faster_cable(seed))?;
         sim.connect(0, 1);
-        let preferred = sim.connect_with_preference(0, 1, Preference::from_raw(1));
+        let preferred = sim.connect_on(0, 1, faster);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         at(seed, sim.revive(1))?;
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
@@ -985,7 +997,7 @@ fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
         let poisoned = key.sign_lsa(
             u64::MAX,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             FAST.lsa_lifetime_ms,
         );
@@ -1013,6 +1025,9 @@ fn link_disconnected_while_silent_stays_down_after_unsilence() {
     );
 }
 
+/// Longer than the 3 s after which a dial into silence sends its first packet again.
+const DIAL_REPEATED_WITHIN_MS: u64 = 3_500;
+
 #[test]
 fn link_closed_while_silent_is_redialed_after_unsilence() {
     let mut sim = Sim::new(0, 2, FAST).unwrap();
@@ -1022,7 +1037,7 @@ fn link_closed_while_silent_is_redialed_after_unsilence() {
     sim.run_for(1_000).unwrap();
     assert!(sim.node(0).unwrap().adjacent_peers().is_empty());
     sim.unsilence(link);
-    sim.run_for(1_000).unwrap();
+    sim.run_for(DIAL_REPEATED_WITHIN_MS).unwrap();
     assert!(
         sim.node(0)
             .unwrap()

@@ -1,7 +1,7 @@
 use messaging_identity::{
     Issuer, Membership, MembershipError, NodeKey, VerifyErrorKind, public_key,
 };
-use messaging_wire::{AddrList, MeshId, NeighborList, NodeId, Payload, Subscriptions, Topic};
+use messaging_wire::{AddrList, AttachmentTable, MeshId, NodeId, Payload, Subscriptions, Topic};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -24,7 +24,7 @@ fn an_lsa_signed_by_a_member_verifies_with_its_origin() -> TestResult {
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             60_000,
         )
@@ -79,7 +79,7 @@ fn a_signed_lsa_has_this_node_as_origin_and_the_given_seq_and_run() -> TestResul
     let lsa = key.sign_lsa(
         3,
         42,
-        NeighborList::default(),
+        AttachmentTable::default(),
         Subscriptions::default(),
         1_000,
     );
@@ -173,7 +173,7 @@ fn clones_remembering_valid_signatures_accept_a_valid_lsa_and_reject_a_forged_on
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -195,7 +195,7 @@ fn an_lsa_altered_after_signing_fails_verification_with_a_bad_signature() -> Tes
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -236,7 +236,7 @@ fn a_verified_lsa_given_a_shorter_lifetime_reports_it() -> TestResult {
     let lsa = NodeKey::new([1; 32], &members)?.sign_lsa(
         1,
         0,
-        NeighborList::default(),
+        AttachmentTable::default(),
         Subscriptions::default(),
         1_000,
     );

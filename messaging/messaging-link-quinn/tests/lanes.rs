@@ -241,12 +241,12 @@ async fn small_while_large_crosses_at_9k6(lanes: (Lane, Lane)) -> TestResult<Pla
     let toward_a = UdpSocket::bind("127.0.0.1:0").await?;
     let toward_b = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_addr = toward_a.local_addr()?;
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let clock = Clock::default();
     let forward = RefCell::new(Direction::default());
     let played = async {
         let (dialed, accepted) = timeout(PATIENCE, async {
-            tokio::join!(a.connect(&relay_addr), b.accept())
+            tokio::join!(async { a.connect(&relay_addr.into()).await }, b.accept())
         })
         .await?;
         let (at_a, mut at_b) = (dialed?, accepted?);
@@ -378,8 +378,8 @@ async fn messages_of_mixed_size_on_several_lanes_both_ways_arrive_whole_in_each_
 -> TestResult {
     let a = transport(1)?;
     let b = transport(2)?;
-    let b_addr = b.local_addr()?;
-    let (dialed, accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let b_addr = b.local_addr();
+    let (dialed, accepted) = tokio::join!(async { a.connect(&b_addr.into()).await }, b.accept());
     let (mut at_a, mut at_b) = (dialed?, accepted?);
     timeout(PATIENCE, async {
         tokio::try_join!(
@@ -421,7 +421,10 @@ async fn a_receive_dropped_in_the_middle_of_a_message_loses_none_of_it() -> Test
         handshake.write_all(&[PREAMBLE]).await?;
         Ok::<_, Box<dyn Error>>((connection, handshake, from_dialer))
     };
-    let (linked, accepted) = tokio::join!(timeout(PATIENCE, dialer.connect(&to)), accepting);
+    let (linked, accepted) = tokio::join!(
+        timeout(PATIENCE, async { dialer.connect(&to.into()).await }),
+        accepting
+    );
     let mut link = linked??;
     let (connection, mut handshake, _from_dialer) = accepted?;
     let mut lane_2 = connection.open_uni().await?;

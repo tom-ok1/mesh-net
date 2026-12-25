@@ -4,10 +4,10 @@ use std::time::Duration;
 use api_grpc::mesh::admin::v1 as admin;
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    CandidateSource, CandidateState, Cause, Counters, DialFailure, EntityId, EntityKind,
-    EntityRecord, Error, Fault, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord, MessagingStatus,
-    NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError, TaskId, TaskKind,
-    TaskState, TaskView,
+    AttachmentId, CandidateSource, CandidateState, Cause, Counters, DialFailure, EntityId,
+    EntityKind, EntityRecord, Error, Fault, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
+    MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route,
+    StatedAttachment, StatedLink, SubscribeError, TaskId, TaskKind, TaskState, TaskView,
 };
 use tonic::{Code, Status};
 
@@ -83,7 +83,10 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
     }
 }
 
-pub(crate) fn link(info: LinkInfo) -> admin::Link {
+pub(crate) type Interfaces = BTreeMap<u32, String>;
+
+pub(crate) fn link(info: LinkInfo, here: &Interfaces) -> admin::Link {
+    let attachment = info.attachment.as_raw();
     let origin = match info.origin {
         LinkOrigin::Accepted => admin::LinkOrigin::Accepted,
         LinkOrigin::DialedStatic => admin::LinkOrigin::DialedStatic,
@@ -93,7 +96,11 @@ pub(crate) fn link(info: LinkInfo) -> admin::Link {
         id: info.link,
         peer: node(info.peer),
         origin: origin.into(),
-        attachment: info.attachment,
+        attachment,
+        interface: here.get(&attachment).cloned(),
+        peer_attachment: info.peer_attachment.map(AttachmentId::as_raw),
+        cost: info.cost.as_raw().into(),
+        rtt_us: info.rtt.map(us),
         heard: info.heard,
         two_way: info.two_way,
         up_for_ms: ms(info.up_for),
@@ -122,12 +129,19 @@ pub(crate) fn route(route: Route) -> admin::Route {
     }
 }
 
-pub(crate) fn link_state_record(record: LinkStateRecord) -> admin::LinkStateRecord {
+pub(crate) fn link_state_record(
+    record: LinkStateRecord,
+    here: Option<&Interfaces>,
+) -> admin::LinkStateRecord {
     admin::LinkStateRecord {
         origin: node(record.origin),
         sequence: record.seq,
         run: record.run,
-        neighbors: nodes(record.neighbors),
+        attachments: record
+            .attachments
+            .into_iter()
+            .map(|on| stated_attachment(on, here))
+            .collect(),
         subscriptions: record
             .subscriptions
             .iter()
@@ -137,13 +151,31 @@ pub(crate) fn link_state_record(record: LinkStateRecord) -> admin::LinkStateReco
     }
 }
 
-pub(crate) fn peer_candidate(candidate: PeerCandidate) -> admin::PeerCandidate {
+fn stated_attachment(on: StatedAttachment, here: Option<&Interfaces>) -> admin::StatedAttachment {
+    let attachment = on.attachment.as_raw();
+    admin::StatedAttachment {
+        attachment,
+        interface: here.and_then(|here| here.get(&attachment).cloned()),
+        links: on.links.into_iter().map(stated_link).collect(),
+    }
+}
+
+fn stated_link(link: StatedLink) -> admin::StatedLink {
+    admin::StatedLink {
+        peer: node(link.peer),
+        peer_attachment: link.peer_attachment.as_raw(),
+        cost: link.cost.as_raw().into(),
+    }
+}
+
+pub(crate) fn peer_candidate(candidate: PeerCandidate, here: &Interfaces) -> admin::PeerCandidate {
+    let attachment = candidate.attachment.as_raw();
     let source = match candidate.source {
         CandidateSource::Static { index } => {
             admin::peer_candidate::Source::StaticAddress(admin::StaticAddress { index })
         }
-        CandidateSource::Discovered { attachment } => {
-            admin::peer_candidate::Source::Discovered(admin::DiscoveredPeer { attachment })
+        CandidateSource::Discovered => {
+            admin::peer_candidate::Source::Discovered(admin::DiscoveredPeer {})
         }
     };
     let (state, retry_in_ms) = match candidate.state {
@@ -162,6 +194,8 @@ pub(crate) fn peer_candidate(candidate: PeerCandidate) -> admin::PeerCandidate {
     });
     admin::PeerCandidate {
         peer: candidate.peer.map(node),
+        attachment,
+        interface: here.get(&attachment).cloned(),
         source: Some(source),
         state: state.into(),
         retry_in_ms,
@@ -381,6 +415,8 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 
 #[cfg(test)]
 mod tests {
+    use coordination_node::Cost;
+
     use super::*;
 
     fn messaging_status() -> MessagingStatus {
@@ -511,13 +547,24 @@ mod tests {
         NodeId::from_raw(raw)
     }
 
+    fn on(raw: u32) -> AttachmentId {
+        AttachmentId::from_raw(raw)
+    }
+
+    fn here() -> Interfaces {
+        [(3, "wwan0".to_owned()), (14, "en0".to_owned())].into()
+    }
+
     #[test]
     fn a_link_carries_its_times_in_the_units_its_names_say() {
         let info = LinkInfo {
             link: 9,
             peer: id(4),
             origin: LinkOrigin::DialedStatic,
-            attachment: Some(3),
+            attachment: on(3),
+            peer_attachment: Some(on(14)),
+            cost: Cost::new(74).unwrap(),
+            rtt: Some(Duration::from_micros(31_250)),
             heard: true,
             two_way: true,
             up_for: Duration::from_millis(12_345),
@@ -533,12 +580,16 @@ mod tests {
             }),
         };
         assert_eq!(
-            link(info),
+            link(info, &here()),
             admin::Link {
                 id: 9,
                 peer: 4,
                 origin: admin::LinkOrigin::DialedStatic.into(),
-                attachment: Some(3),
+                attachment: 3,
+                interface: Some("wwan0".to_owned()),
+                peer_attachment: Some(14),
+                cost: 74,
+                rtt_us: Some(31_250),
                 heard: true,
                 two_way: true,
                 up_for_ms: 12_345,
@@ -562,7 +613,10 @@ mod tests {
             link: 0,
             peer: id(0),
             origin: LinkOrigin::Accepted,
-            attachment: None,
+            attachment: on(4),
+            peer_attachment: None,
+            cost: Cost::DEFAULT,
+            rtt: None,
             heard: false,
             two_way: false,
             up_for: Duration::MAX,
@@ -571,15 +625,17 @@ mod tests {
             queued_bytes: 0,
             transport: None,
         };
-        let answered = link(info);
+        let answered = link(info, &here());
         assert_eq!(answered.origin(), admin::LinkOrigin::Accepted);
         assert_eq!(
             (
-                answered.attachment,
+                answered.interface,
+                answered.peer_attachment,
+                answered.rtt_us,
                 answered.heard_ago_ms,
                 answered.transport
             ),
-            (None, None, None)
+            (None, None, None, None, None)
         );
         assert_eq!(
             answered.up_for_ms,
@@ -591,7 +647,7 @@ mod tests {
             ..info
         };
         assert_eq!(
-            link(discovered).origin(),
+            link(discovered, &here()).origin(),
             admin::LinkOrigin::DialedDiscovered
         );
     }
@@ -621,17 +677,48 @@ mod tests {
             origin: id(2),
             seq: 17,
             run: 1_700_000,
-            neighbors: vec![id(1), id(3)],
+            attachments: vec![StatedAttachment {
+                attachment: on(3),
+                links: vec![
+                    StatedLink {
+                        peer: id(1),
+                        peer_attachment: on(14),
+                        cost: Cost::new(50).map_err(|e| format!("{e}"))?,
+                    },
+                    StatedLink {
+                        peer: id(3),
+                        peer_attachment: on(2),
+                        cost: Cost::new(250).map_err(|e| format!("{e}"))?,
+                    },
+                ],
+            }],
             subscriptions: vec![exact, prefix],
             age: Duration::from_millis(4_500),
         };
+        let of_another = link_state_record(record.clone(), None);
+        assert_eq!(of_another.attachments[0].interface, None);
         assert_eq!(
-            link_state_record(record),
+            link_state_record(record, Some(&here())),
             admin::LinkStateRecord {
                 origin: 2,
                 sequence: 17,
                 run: 1_700_000,
-                neighbors: vec![1, 3],
+                attachments: vec![admin::StatedAttachment {
+                    attachment: 3,
+                    interface: Some("wwan0".to_owned()),
+                    links: vec![
+                        admin::StatedLink {
+                            peer: 1,
+                            peer_attachment: 14,
+                            cost: 50,
+                        },
+                        admin::StatedLink {
+                            peer: 3,
+                            peer_attachment: 2,
+                            cost: 250,
+                        },
+                    ],
+                }],
                 subscriptions: vec!["drone/7".into(), "drone/**".into()],
                 age_ms: 4_500,
             }
@@ -677,11 +764,12 @@ mod tests {
         for (state, wanted, retry_in_ms) in cases {
             let candidate = PeerCandidate {
                 peer: Some(id(8)),
-                source: CandidateSource::Discovered { attachment: None },
+                attachment: on(3),
+                source: CandidateSource::Discovered,
                 state,
                 last_failure: None,
             };
-            let answered = peer_candidate(candidate);
+            let answered = peer_candidate(candidate, &here());
             assert_eq!(
                 (answered.state(), answered.retry_in_ms),
                 (wanted, retry_in_ms),
@@ -694,6 +782,7 @@ mod tests {
     fn a_candidate_says_where_it_came_from_whom_it_reached_and_why_its_dial_failed() {
         let unreached = PeerCandidate {
             peer: None,
+            attachment: on(14),
             source: CandidateSource::Static { index: 2 },
             state: CandidateState::Waiting {
                 retry_in: Duration::from_millis(1_250),
@@ -701,9 +790,11 @@ mod tests {
             last_failure: Some(DialFailure::Unreachable),
         };
         assert_eq!(
-            peer_candidate(unreached),
+            peer_candidate(unreached, &here()),
             admin::PeerCandidate {
                 peer: None,
+                attachment: 14,
+                interface: Some("en0".to_owned()),
                 source: Some(admin::peer_candidate::Source::StaticAddress(
                     admin::StaticAddress { index: 2 }
                 )),
@@ -714,20 +805,19 @@ mod tests {
         );
         let distrusted = PeerCandidate {
             peer: Some(id(0)),
-            source: CandidateSource::Discovered {
-                attachment: Some(0),
-            },
+            attachment: on(0),
+            source: CandidateSource::Discovered,
             state: CandidateState::Dialing,
             last_failure: Some(DialFailure::Untrusted),
         };
         assert_eq!(
-            peer_candidate(distrusted),
+            peer_candidate(distrusted, &here()),
             admin::PeerCandidate {
                 peer: Some(0),
+                attachment: 0,
+                interface: None,
                 source: Some(admin::peer_candidate::Source::Discovered(
-                    admin::DiscoveredPeer {
-                        attachment: Some(0)
-                    }
+                    admin::DiscoveredPeer {}
                 )),
                 state: admin::CandidateState::Dialing.into(),
                 retry_in_ms: None,
@@ -739,7 +829,7 @@ mod tests {
             state: CandidateState::Linked,
             ..distrusted
         };
-        assert_eq!(peer_candidate(linked).last_failure, None);
+        assert_eq!(peer_candidate(linked, &here()).last_failure, None);
     }
 
     #[test]

@@ -417,7 +417,7 @@ fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
         config.send_window = NonZeroU64::try_from(bytes)?;
     }
     Ok(QuinnTransport::bind_with(
-        addr, [seed; 32], &trusted, config,
+        addr, [seed; 32], &trusted, &config,
     )?)
 }
 
@@ -490,7 +490,7 @@ async fn play_on(
     let toward_a = UdpSocket::bind("127.0.0.1:0").await?;
     let toward_b = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_addr = toward_a.local_addr()?;
-    let b_addr = b.local_addr()?;
+    let b_addr = b.local_addr();
     let forward = RefCell::new(Direction::new(shape, 0x9e37_79b9_7f4a_7c15));
     let back = RefCell::new(Direction::new(shape, 0xd1b5_4a32_d192_ed03));
     let clock = Clock::default();
@@ -498,7 +498,7 @@ async fn play_on(
     let declared_lost = Cell::new(0);
     let link = async {
         let (dialed, accepted) = tokio::time::timeout(PATIENCE, async {
-            tokio::join!(a.connect(&relay_addr), b.accept())
+            tokio::join!(async { a.connect(&relay_addr.into()).await }, b.accept())
         })
         .await?;
         let (at_a, mut at_b) = (dialed?, accepted?);

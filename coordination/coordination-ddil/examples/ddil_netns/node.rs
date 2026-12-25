@@ -106,12 +106,13 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
     let me = args.members.get(args.index).map(|record| record.node);
     let config = MeshConfig::new(seed, MESH, issuer(), args.members.clone());
     let quic = QuicConfig::new(args.listen);
+    let dial = args.dial.clone();
     let discovery = if args.discover {
         Discovery::default()
     } else {
-        Discovery::Off
+        Discovery::None
     };
-    let started = coordination_node::start(&config, quic, args.dial.clone(), discovery)
+    let started = coordination_node::start(&config, quic, dial, discovery)
         .map_err(|e| format!("did not start: {e}"))?;
     if me != Some(started.node_id) {
         return Err(format!(

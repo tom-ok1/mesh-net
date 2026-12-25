@@ -3,11 +3,19 @@
 //! that went backwards, as seeded simulations.
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.
 
-use messaging_proto::{Config, PeeringConfig};
+use messaging_proto::{Config, PeeringConfig, Topology};
 use messaging_sim::{Sim, Violation};
 
 const SEEDS: std::ops::Range<u64> = 0..20;
 const SETTLE_MS: u64 = 8_000;
+
+/// Every node links to each it hears, up to the limit.
+fn up_to_the_limit() -> PeeringConfig {
+    PeeringConfig {
+        topology: Topology::Fixed,
+        ..PeeringConfig::default()
+    }
+}
 
 fn at<T>(seed: u64, r: Result<T, impl std::fmt::Display>) -> Result<T, String> {
     r.map_err(|e| format!("seed {seed}: {e}"))
@@ -27,7 +35,7 @@ fn a_node_started_after_the_others_is_found_and_linked() -> Result<(), String> {
         let n = 8;
         let mut sim = at(
             seed,
-            Sim::on_segment(seed, n, Config::default(), PeeringConfig::default()),
+            Sim::on_segment(seed, n, Config::default(), up_to_the_limit()),
         )?;
         let late = usize::try_from(seed).unwrap_or(0) % n;
         sim.crash(late);
@@ -46,7 +54,7 @@ fn a_node_restarted_with_its_clock_far_behind_links_again() -> Result<(), String
         let n = 8;
         let mut sim = at(
             seed,
-            Sim::on_segment(seed, n, Config::default(), PeeringConfig::default()),
+            Sim::on_segment(seed, n, Config::default(), up_to_the_limit()),
         )?;
         at(seed, settled(&mut sim, SETTLE_MS))?;
         let victim = usize::try_from(seed).unwrap_or(0) % n;
@@ -66,7 +74,7 @@ fn a_node_restarted_with_its_clock_far_behind_links_again() -> Result<(), String
 #[test]
 fn same_seed_gives_the_same_links() {
     let run = |seed| -> Result<Vec<(usize, usize)>, Box<dyn std::error::Error>> {
-        let mut sim = Sim::on_segment(seed, 16, Config::default(), PeeringConfig::default())?;
+        let mut sim = Sim::on_segment(seed, 16, Config::default(), up_to_the_limit())?;
         sim.run_for(5_000)?;
         Ok(sim.up_links().into_iter().map(|(_, a, b)| (a, b)).collect())
     };
@@ -78,7 +86,7 @@ fn simultaneous_start_creates_no_throwaway_links() -> Result<(), String> {
     for seed in SEEDS {
         let mut sim = at(
             seed,
-            Sim::on_segment(seed, 40, Config::default(), PeeringConfig::default()),
+            Sim::on_segment(seed, 40, Config::default(), up_to_the_limit()),
         )?;
         at(seed, settled(&mut sim, SETTLE_MS))?;
         let up = u64::try_from(sim.up_links().len()).unwrap_or(u64::MAX);
@@ -96,7 +104,7 @@ fn a_node_whose_dials_fill_its_slots_does_not_spin_its_timer() -> Result<(), Str
     for seed in SEEDS {
         let discovery = PeeringConfig {
             max_neighbors: 1,
-            ..PeeringConfig::default()
+            ..up_to_the_limit()
         };
         let mut sim = at(seed, Sim::on_segment(seed, 4, Config::default(), discovery))?;
         at(seed, settled(&mut sim, SETTLE_MS))?;

@@ -6,10 +6,10 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use messaging_proto::{
-    CandidateSource, CandidateState, Config, Core, DialFailure, LinkId, LinkInfo, LinkOrigin,
-    PeerCandidate, PeeringConfig, Route,
+    CandidateSource, CandidateState, Config, Core, Cost, DialFailure, LinkId, LinkInfo, LinkOrigin,
+    PeerCandidate, PeeringConfig, Route, StatedAttachment, StatedLink, Topology,
 };
-use messaging_sim::{Sim, Violation};
+use messaging_sim::{Path, Port, Sim, Violation};
 use messaging_wire::NodeId;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -29,6 +29,14 @@ const FAST: Config = Config {
 const SETTLE_MS: u64 = 3_000;
 const OUTLIVE_LSAS_MS: u64 = 8_000;
 const SEEDS: std::ops::Range<u64> = 0..10;
+
+/// Every node links to each it hears, up to the limit.
+fn up_to_the_limit() -> PeeringConfig {
+    PeeringConfig {
+        topology: Topology::Fixed,
+        ..PeeringConfig::default()
+    }
+}
 
 fn at<T>(seed: u64, r: Result<T, impl std::fmt::Display>) -> Result<T, String> {
     r.map_err(|e| format!("seed {seed}: {e}"))
@@ -56,7 +64,7 @@ fn id(sim: &Sim, i: usize) -> TestResult<NodeId> {
 }
 
 fn links_of(sim: &Sim, i: usize) -> TestResult<Vec<LinkInfo>> {
-    Ok(node(sim, i)?.links(sim.now()))
+    Ok(node(sim, i)?.links(sim.clock(i)))
 }
 
 fn link_to(sim: &Sim, i: usize, peer: usize) -> TestResult<Option<LinkInfo>> {
@@ -71,7 +79,7 @@ fn digests(sim: &Sim) -> TestResult<Vec<u64>> {
 }
 
 fn candidates_of(sim: &Sim, i: usize) -> TestResult<Vec<PeerCandidate>> {
-    Ok(node(sim, i)?.peering(sim.now()))
+    Ok(node(sim, i)?.peering(sim.clock(i)))
 }
 
 /// Runs the simulation a millisecond at a time, for at most `max_ms`, until node
@@ -127,28 +135,43 @@ fn an_end_of_a_line_routes_to_the_other_end_through_the_middle() -> Result<(), S
 fn every_node_of_a_line_lists_each_origin_with_its_neighbours() -> Result<(), String> {
     for seed in SEEDS {
         per_seed(seed, || {
-            let (mut sim, _) = line(seed, 3)?;
+            let mut sim = Sim::new(seed, 3, FAST)?;
+            let cable = sim.add_cable(Path::new(3, 0, 0)?);
+            for i in 1..3 {
+                sim.connect_on(i - 1, i, cable);
+            }
             settled(&mut sim, SETTLE_MS)?;
             let ids = [id(&sim, 0)?, id(&sim, 1)?, id(&sim, 2)?];
-            let mut neighbours_of_middle = vec![ids[0], ids[2]];
-            neighbours_of_middle.sort_unstable();
+            let mut links_of_middle: Vec<StatedLink> = [0, 2]
+                .into_iter()
+                .map(|end| StatedLink {
+                    peer: ids[end],
+                    peer_attachment: Port::new(end, cable).attachment(),
+                    cost: Cost::DEFAULT,
+                })
+                .collect();
+            links_of_middle.sort_unstable_by_key(|link| link.peer);
             let mut origins = ids.to_vec();
             origins.sort_unstable();
-            let reference = node(&sim, 0)?.link_state(sim.now());
+            let reference = node(&sim, 0)?.link_state(sim.clock(0));
             for i in 0..3 {
-                let records = node(&sim, i)?.link_state(sim.now());
+                let records = node(&sim, i)?.link_state(sim.clock(i));
                 let listed: Vec<NodeId> = records.iter().map(|r| r.origin).collect();
                 assert_eq!(listed, origins, "node {i} lists other origins");
                 let middle = records
                     .iter()
                     .find(|r| r.origin == ids[1])
                     .ok_or("no record of the middle")?;
-                assert_eq!(middle.neighbors, neighbours_of_middle);
+                let stated = StatedAttachment {
+                    attachment: Port::new(1, cable).attachment(),
+                    links: links_of_middle.clone(),
+                };
+                assert_eq!(middle.attachments, [stated]);
                 assert!(middle.subscriptions.is_empty());
                 for (record, seen) in records.iter().zip(&reference) {
                     assert_eq!(
-                        (record.origin, record.seq, record.run, &record.neighbors),
-                        (seen.origin, seen.seq, seen.run, &seen.neighbors),
+                        (record.origin, record.seq, record.run, &record.attachments),
+                        (seen.origin, seen.seq, seen.run, &seen.attachments),
                         "node {i} holds another version of {}",
                         record.origin
                     );
@@ -210,7 +233,8 @@ fn a_cut_link_leaves_the_links_of_both_ends() -> Result<(), String> {
             let up = link_to(&sim, 0, 1)?.ok_or("the end lists no link to the middle")?;
             assert_eq!(up.origin, LinkOrigin::DialedStatic);
             assert!(up.heard && up.two_way, "{up:?}");
-            assert_eq!(up.attachment, None);
+            let [near, far] = [0, 1].map(|end| Port::new(end, 0).attachment());
+            assert_eq!((up.attachment, up.peer_attachment), (near, Some(far)));
             assert!(up.up_for >= Duration::from_millis(SETTLE_MS), "{up:?}");
             let heard_ago = up.heard_ago.ok_or("a two-way link heard nothing")?;
             assert!(
@@ -266,7 +290,7 @@ fn a_link_slower_than_its_traffic_reports_what_waits_for_it() -> Result<(), Stri
             let drained = link_to(&sim, 0, 1)?.ok_or("no link to the peer")?;
             assert_eq!(
                 (drained.queued_frames, drained.queued_bytes),
-                (1, 3),
+                (1, 9),
                 "{drained:?}"
             );
             Ok(())
@@ -274,6 +298,10 @@ fn a_link_slower_than_its_traffic_reports_what_waits_for_it() -> Result<(), Stri
     }
     Ok(())
 }
+
+/// Longer than a dial that no one answers takes to fail, 18 s, and the discovery of the
+/// peer before it.
+const GIVEN_UP_WITHIN_MS: u64 = 20_000;
 
 #[test]
 fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(), String> {
@@ -285,6 +313,7 @@ fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(),
                 candidates_of(&sim, 0)?,
                 vec![PeerCandidate {
                     peer: Some(id(&sim, 1)?),
+                    attachment: Port::new(0, 0).attachment(),
                     source: CandidateSource::Static { index: 0 },
                     state: CandidateState::Linked,
                     last_failure: None,
@@ -292,7 +321,7 @@ fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(),
             );
 
             sim.disconnect(*links.first().ok_or("no link")?);
-            let waiting = run_until_candidate(&mut sim, 0, 5_000, |c| {
+            let waiting = run_until_candidate(&mut sim, 0, GIVEN_UP_WITHIN_MS, |c| {
                 c.last_failure == Some(DialFailure::Unreachable)
                     && matches!(c.state, CandidateState::Waiting { .. })
             })?
@@ -347,7 +376,7 @@ fn a_static_address_whose_handshake_fails_for_a_key_says_so() -> Result<(), Stri
 fn a_dial_held_back_by_the_neighbour_limit_says_whose_limit() -> Result<(), String> {
     let peering = PeeringConfig {
         max_neighbors: 1,
-        ..PeeringConfig::default()
+        ..up_to_the_limit()
     };
     for seed in SEEDS {
         per_seed(seed, || {
@@ -393,7 +422,7 @@ fn a_peer_heard_but_unreachable_waits_at_the_dialer_and_is_left_to_it_by_the_oth
 -> Result<(), String> {
     for seed in SEEDS {
         per_seed(seed, || {
-            let mut sim = Sim::on_segment(seed, 2, Config::default(), PeeringConfig::default())?;
+            let mut sim = Sim::on_segment(seed, 2, Config::default(), up_to_the_limit())?;
             sim.block_unicast(0, 1);
             let (low, high) = if id(&sim, 0)? < id(&sim, 1)? {
                 (0, 1)
@@ -401,19 +430,15 @@ fn a_peer_heard_but_unreachable_waits_at_the_dialer_and_is_left_to_it_by_the_oth
                 (1, 0)
             };
             let (low_id, high_id) = (id(&sim, low)?, id(&sim, high)?);
-            let waiting = run_until_candidate(&mut sim, low, 5_000, |c| {
+            let waiting = run_until_candidate(&mut sim, low, GIVEN_UP_WITHIN_MS, |c| {
                 c.peer == Some(high_id)
                     && c.last_failure == Some(DialFailure::Unreachable)
                     && matches!(c.state, CandidateState::Waiting { .. })
             })?
             .ok_or("the lower id never waited to dial again a peer it could not reach")?;
-            assert!(
-                matches!(
-                    waiting.source,
-                    CandidateSource::Discovered {
-                        attachment: Some(_)
-                    }
-                ),
+            assert_eq!(
+                (waiting.source, waiting.attachment),
+                (CandidateSource::Discovered, Port::new(low, 0).attachment()),
                 "{waiting:?}"
             );
             let left = candidates_of(&sim, high)?

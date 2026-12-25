@@ -6,10 +6,10 @@ use messaging_proto::{AttachmentId, DialFailure, DialTarget, LinkKind};
 use tokio::sync::mpsc;
 use tokio::task::yield_now;
 use tracing::field::{Empty, display};
-use tracing::{Instrument, Span, info_span, warn};
+use tracing::{Instrument, Span, debug, info_span, warn};
 
-use super::Input;
 use super::log::{Reason, source};
+use super::{DialEnd, Input};
 use crate::TARGET;
 use crate::sys::Clock;
 
@@ -53,11 +53,32 @@ pub(super) fn dial_span(target: DialTarget) -> Span {
     let kind = LinkKind::Dialed(target);
     match target {
         DialTarget::Peer(peer) => {
-            info_span!(target: TARGET, "dial", peer = %peer, source = source(kind))
+            info_span!(
+                target: TARGET,
+                "dial",
+                peer = %peer.peer,
+                attachment = peer.attachment.as_raw(),
+                source = source(kind)
+            )
         }
-        DialTarget::Static(_) => {
-            info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
+        DialTarget::Static { attachment, .. } => {
+            info_span!(
+                target: TARGET,
+                "dial",
+                peer = Empty,
+                attachment = attachment.as_raw(),
+                source = source(kind)
+            )
         }
+    }
+}
+
+pub(super) fn say_dial_failed(dial: &Span, reason: Reason, error: Option<&str>, again: bool) {
+    let (reason, error) = (reason.as_str(), error.map(display));
+    if again {
+        debug!(target: TARGET, parent: dial, reason, error, "dial failed");
+    } else {
+        warn!(target: TARGET, parent: dial, reason, error, "dial failed");
     }
 }
 
@@ -71,44 +92,51 @@ pub(super) async fn dial_target<T: Transport>(
     let dial = dial_span(target);
     let connecting = async {
         match target {
-            DialTarget::Static(_) => transport.connect(&addr).await,
+            DialTarget::Static { .. } => transport.connect(&addr).await,
             DialTarget::Peer(peer) => {
                 let key = members
-                    .key_of(peer)
+                    .key_of(peer.peer)
                     .map(PeerKey::from_bytes)
                     .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
                 transport.connect_to(&addr, &key).await
             }
         }
     };
-    match connecting.instrument(dial.clone()).await {
+    let connected = connecting.instrument(dial.clone()).await;
+    let reached = match &connected {
+        Ok(link) => Some(link.peer),
+        Err(error) => error.reached(),
+    };
+    if let (DialTarget::Static { .. }, Some(reached)) = (
+        target,
+        reached.and_then(|key| members.node_of(key.as_bytes())),
+    ) {
+        dial.record("peer", display(reached));
+    }
+    let input = match connected {
         Ok(link) => {
-            if let (DialTarget::Static(_), Some(reached)) =
-                (target, members.node_of(link.peer.as_bytes()))
-            {
-                dial.record("peer", display(reached));
-            }
             drop(dial);
-            let kind = LinkKind::Dialed(target);
-            drop(events.send(Input::Up { link, kind }).await);
+            Input::Up {
+                link,
+                kind: LinkKind::Dialed(target),
+            }
         }
         Err(error) => {
-            warn!(
-                target: TARGET,
-                parent: &dial,
-                reason = Reason::Link(error.kind()).as_str(),
-                error = %error,
-                "dial failed"
-            );
-            drop(dial);
-            let why = if error.kind() == LinkErrorKind::Untrusted {
-                DialFailure::Untrusted
-            } else {
-                DialFailure::Unreachable
+            let ended = match (error.kind(), reached) {
+                (LinkErrorKind::Untrusted, _) => DialEnd::Failed(DialFailure::Untrusted),
+                (_, Some(by)) => DialEnd::Closed(by),
+                (_, None) => DialEnd::Failed(DialFailure::Unreachable),
             };
-            drop(events.send(Input::DialFailed { target, why }).await);
+            Input::DialEnded {
+                target,
+                ended,
+                dial,
+                reason: error.kind(),
+                error: error.to_string(),
+            }
         }
-    }
+    };
+    drop(events.send(input).await);
 }
 
 pub(super) async fn beacon_send_loop<B: Beacon>(

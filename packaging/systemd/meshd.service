@@ -29,6 +29,11 @@ ConfigurationDirectory=meshd
 UMask=0007
 
 NoNewPrivileges=yes
+# meshd binds each of its sockets to an interface. Linux 5.7 or later lets it without a
+# capability; on an older kernel give it one in a drop-in, as in
+#   [Service]
+#   CapabilityBoundingSet=CAP_NET_RAW
+#   AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict

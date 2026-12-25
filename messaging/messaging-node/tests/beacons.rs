@@ -11,12 +11,11 @@ use std::time::Duration;
 
 use common::{MESH, TestResult, issuer, records};
 use messaging_node::{
-    AttachmentId, BeaconEvent, LinkBeacon, LinkError, LinkErrorKind, MeshConfig, NodeId,
-    Preference, QuicConfig, StartError, start,
+    Attached, AttachmentId, BeaconEvent, Discovery, InterfaceRule, LinkBeacon, LinkError,
+    LinkErrorKind, MeshConfig, NodeId, QuicConfig, StartError, discovered, start,
 };
 use model_testkit::capture::Capture;
 use model_testkit::running::Running;
-use tokio::sync::mpsc;
 
 const LISTED: AttachmentId = AttachmentId::from_raw(1);
 const REPEAT: Duration = Duration::from_millis(100);
@@ -43,24 +42,16 @@ fn as_ten(addr: SocketAddr) -> Vec<Vec<u8>> {
 struct Lister {
     list: List,
     says: Says,
-    first: tokio::sync::Mutex<mpsc::Receiver<BeaconEvent>>,
     turn: tokio::sync::Mutex<usize>,
 }
 
 impl Lister {
-    fn new(list: &List, says: Says) -> Result<Self, mpsc::error::TrySendError<BeaconEvent>> {
-        let (tx, rx) = mpsc::channel(1);
-        tx.try_send(BeaconEvent::AttachmentUp {
-            attachment: LISTED,
-            addrs: Vec::new(),
-            preference: Preference::default(),
-        })?;
-        Ok(Self {
+    fn new(list: &List, says: Says) -> Self {
+        Self {
             list: Arc::clone(list),
             says,
-            first: tokio::sync::Mutex::new(rx),
             turn: tokio::sync::Mutex::new(0),
-        })
+        }
     }
 }
 
@@ -80,9 +71,6 @@ impl LinkBeacon for Lister {
     }
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
-        if let Some(up) = self.first.lock().await.recv().await {
-            return Ok(up);
-        }
         let mut turn = self.turn.lock().await;
         loop {
             let mut ticks = tokio::time::interval(REPEAT);
@@ -102,6 +90,15 @@ impl LinkBeacon for Lister {
             }
         }
     }
+}
+
+/// QUIC on 127.0.0.1, with a beacon there: loopback has one only if a rule names it.
+fn on_loopback() -> TestResult<QuicConfig> {
+    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    for name in ["lo", "lo0"] {
+        quic.interfaces.push(InterfaceRule::new(name.parse()?));
+    }
+    Ok(quic)
 }
 
 /// Starts nodes 1 and 2, each with a list that names the other if `told` says so.
@@ -132,8 +129,10 @@ fn listed_as(
         let mut config = MeshConfig::new(seed, MESH, issuer(), members.clone());
         config.neighbours.announce_interval_ms = 1_000;
         config.neighbours.select_hold_ms = 100;
-        let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-        let started = start(&config, quic, Vec::new(), |_| Lister::new(own, says))?;
+        let own = Arc::clone(own);
+        let lister =
+            Discovery::custom(move |_: &Attached| Ok::<_, StartError>(Lister::new(&own, says)));
+        let started = start(&config, on_loopback()?, Vec::new(), discovered(lister))?;
         let addr = started.bound.local_addr;
         if other_told {
             other.lock().map_err(|_| "poisoned")?.push((listed, addr));
@@ -223,14 +222,19 @@ async fn a_beacon_is_made_once_the_address_quic_listens_on_is_known_and_its_erro
 -> TestResult {
     let (id, seed) = (NodeId::from_raw(1), [21; 32]);
     let config = MeshConfig::new(seed, MESH, issuer(), records(&[(id, seed)]));
-    let quic = QuicConfig::new("127.0.0.1:0".parse()?);
-    let refused: StartError = start(&config, quic, Vec::new(), |bound| {
-        Err::<Lister, _>(format!("no beacon for port {}", bound.local_addr.port()))
-    })
-    .err()
-    .ok_or("started without its beacon")?;
+    let failing = |on: &Attached| {
+        let ports: Vec<u16> = on.addrs.iter().map(SocketAddr::port).collect();
+        Err::<Lister, _>(format!("no beacon for port {ports:?}"))
+    };
+    let beacon = discovered(Discovery::custom(failing));
+    let refused: StartError = start(&config, on_loopback()?, Vec::new(), beacon)
+        .err()
+        .ok_or("started without its beacon")?;
     let refused = refused.to_string();
-    assert!(refused.contains("no beacon for port "), "{refused}");
-    assert!(!refused.ends_with("port 0"), "{refused}");
+    assert!(refused.contains("no beacon for port ["), "{refused}");
+    assert!(
+        !refused.contains("[]") && !refused.contains("[0]"),
+        "{refused}"
+    );
     Ok(())
 }

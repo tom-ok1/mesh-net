@@ -1,4 +1,4 @@
-use messaging_sim::{Config, Event, PeeringConfig, Reception, Sim};
+use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Reception, Sim};
 use std::num::NonZeroU64;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -68,7 +68,9 @@ fn slow_contacts_and_brief_gaps_preserve_their_routes() -> Result {
 fn a_broken_middle_hop_is_withdrawn_upstream() -> Result {
     let mut s = Sim::with_peering(80, 5, config(true), PeeringConfig::default())?;
     let primary = s.connect(0, 1);
-    let cut = s.connect(1, 4);
+    // On a cable of its own, a static address is dialed again though a detour is up.
+    let own = s.add_medium(MediumKind::Cable);
+    let cut = s.connect_on(1, 4, own);
     let secondary = s.connect(0, 2);
     s.connect(2, 3);
     s.connect(3, 4);
@@ -166,10 +168,13 @@ fn one_way_blackout_invalidates_both_directions_then_restores_the_same_link() ->
 }
 
 #[test]
-fn a_silent_preferred_transport_does_not_withdraw_its_parallel_peer() -> Result {
+fn a_silent_cheaper_transport_does_not_withdraw_its_parallel_peer() -> Result {
     let mut s = Sim::with_peering(94, 2, config(true), PeeringConfig::default())?;
+    // Even while its Hellos were missed, the faster link costs less than the slower: 50 to 72.
+    s.add_cable(Path::new(70, 0, 0)?);
+    let faster = s.add_cable(Path::new(1, 0, 0)?);
     let backup = s.connect(0, 1);
-    let preferred = s.connect_with_preference(0, 1, messaging_sim::Preference::from_raw(1));
+    let preferred = s.connect_on(0, 1, faster);
     s.run_for(6000)?;
     let dst = s.id(1).ok_or("dst")?;
     assert_eq!(s.next_hop(0, &dst), Some(preferred));
@@ -245,6 +250,7 @@ fn a_remote_one_way_loss_changes_the_source_route_without_breaking_the_link() ->
 fn an_equal_cost_newcomer_only_replaces_the_first_hop_under_slow_contacts() -> Result {
     for fast in [false, true] {
         let mut s = Sim::with_peering(11, 4, config(fast), PeeringConfig::default())?;
+        s.add_cable(Path::new(3, 0, 0)?);
         let (late, initial) = if s.id(1) < s.id(2) { (1, 2) } else { (2, 1) };
         let existing = s.connect(0, initial);
         s.connect(initial, 3);
@@ -326,6 +332,7 @@ fn recontact_reports_one_recovery_and_retries_the_pending_request() -> Result {
 #[test]
 fn a_tied_path_can_keep_its_first_hop_even_after_paths_merge() -> Result {
     let mut s = Sim::with_peering(16, 6, config(true), PeeringConfig::default())?;
+    s.add_cable(Path::new(3, 0, 0)?);
     let (a, b) = if s.id(1) < s.id(2) { (2, 1) } else { (1, 2) };
     let old = s.connect(0, a);
     let other = s.connect(0, b);

@@ -8,10 +8,12 @@ mod lanes;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Preference, Run, Time,
+    AttachmentId, Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Run,
+    Time,
 };
+use messaging_testkit::{linked_on, stating};
 use messaging_wire::{
-    Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
+    Cost, Event, Frame, LsaBody, NodeId, Pattern, Payload, StatedLink, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -109,13 +111,7 @@ impl Net {
         let node = self.node(end)?;
         let key = node.membership().key_of(peer).ok_or("no member record")?;
         let (link, _) = node
-            .link_up(
-                Time::ZERO,
-                &key,
-                None,
-                Preference::default(),
-                LinkKind::Accepted,
-            )
+            .link_up(Time::ZERO, &key, AttachmentId::ONLY, LinkKind::Accepted)
             .map_err(|refused| format!("{refused:?}"))?;
         Ok(link)
     }
@@ -390,7 +386,7 @@ fn lsdb(ids: &[NodeId], edges: &[(usize, usize)], choices: &[u8]) -> TestResult<
                 origin: *id,
                 seq: 1,
                 run: 0,
-                neighbors: NeighborList::new(neighbors)?,
+                attachments: linked_on(AttachmentId::ONLY, neighbors)?,
                 subscriptions: Subscriptions::new(subscription(
                     choices.get(i).copied().unwrap_or(0),
                 )?)?,
@@ -459,6 +455,198 @@ proptest! {
         prop_assert_eq!(tree.len(), receivers.len());
         if subscribers.is_empty() {
             prop_assert!(tree.is_empty());
+        }
+    }
+}
+
+/// The tree as it was when it counted hops: levels by distance in hops, each needed node
+/// below a subscriber of the level above if it has one, and below the relay that covers
+/// the most of the others otherwise.
+fn tree_by_hops(
+    n: usize,
+    edges: &[(usize, usize)],
+    origin: usize,
+    subscribers: &BTreeSet<usize>,
+) -> BTreeSet<(usize, usize)> {
+    let dist = distances(n, edges, origin);
+    let linked = |a, b| edges.contains(&(a, b)) || edges.contains(&(b, a));
+    let mut needed: BTreeSet<usize> = subscribers
+        .iter()
+        .copied()
+        .filter(|i| dist.contains_key(i))
+        .collect();
+    let mut tree = BTreeSet::new();
+    let farthest = dist.values().copied().max().unwrap_or(0);
+    for level in (1..=farthest).rev() {
+        let above: Vec<usize> = (0..n)
+            .filter(|i| dist.get(i) == Some(&(level - 1)))
+            .collect();
+        let here = needed.iter().filter(|i| dist.get(i) == Some(&level));
+        let mut waiting: BTreeSet<usize> = here.copied().collect();
+        for child in waiting.clone() {
+            let parent = above
+                .iter()
+                .find(|p| linked(**p, child) && subscribers.contains(p));
+            if let Some(parent) = parent {
+                tree.insert((*parent, child));
+                waiting.remove(&child);
+            }
+        }
+        while !waiting.is_empty() {
+            let covers = |p: usize| waiting.iter().filter(|c| linked(p, **c)).count();
+            let Some(relay) = above.iter().copied().max_by_key(|p| (covers(*p), n - p)) else {
+                break;
+            };
+            waiting.retain(|child| {
+                let covered = linked(relay, *child);
+                if covered {
+                    tree.insert((relay, *child));
+                }
+                !covered
+            });
+            needed.insert(relay);
+        }
+    }
+    tree
+}
+
+/// The cheapest cost of reaching each node from each, by trying every way in turn.
+fn cheapest(n: usize, links: &BTreeMap<(usize, usize), u32>) -> BTreeMap<(usize, usize), u32> {
+    let mut all: BTreeMap<(usize, usize), u32> = (0..n).map(|i| ((i, i), 0)).collect();
+    for (&(a, b), &cost) in links {
+        all.insert((a, b), cost);
+        all.insert((b, a), cost);
+    }
+    for via in 0..n {
+        for from in 0..n {
+            for to in 0..n {
+                if let (Some(&a), Some(&b)) = (all.get(&(from, via)), all.get(&(via, to))) {
+                    let cost = all.entry((from, to)).or_insert(a + b);
+                    *cost = (a + b).min(*cost);
+                }
+            }
+        }
+    }
+    all
+}
+
+/// What a link costs between the attachments of each number.
+const COSTS: [u16; 3] = [50, 10, 3];
+
+/// Each of `edges` as a link between the attachments of each number its bits of `on` say,
+/// stated at five times its cost on those the next bits say, by its lower end; the
+/// statements, and what the cheapest link of each edge costs.
+type Weighted = (Vec<LsaBody>, BTreeMap<(usize, usize), u32>);
+
+fn weighted(
+    ids: &[NodeId],
+    edges: &[(usize, usize)],
+    on: &[u8],
+    choices: &[u8],
+) -> TestResult<Weighted> {
+    let mut costs = BTreeMap::new();
+    let mut listed: BTreeMap<usize, Vec<(AttachmentId, StatedLink)>> = BTreeMap::new();
+    for (&(a, b), &bits) in edges.iter().zip(on) {
+        let bits = if bits % 8 == 0 { bits | 2 } else { bits };
+        for (i, cost) in COSTS.iter().enumerate() {
+            if bits & (1 << i) == 0 {
+                continue;
+            }
+            let degraded = bits & (8 << i) != 0;
+            let attachment = AttachmentId::from_raw(u32::try_from(i)?);
+            let dearer = cost * if degraded { 5 } else { 1 };
+            for (end, peer, cost) in [(a, b, dearer), (b, a, *cost)] {
+                let link = StatedLink {
+                    peer: *ids.get(peer).ok_or("no such node")?,
+                    peer_attachment: attachment,
+                    cost: Cost::new(cost)?,
+                };
+                listed.entry(end).or_default().push((attachment, link));
+            }
+            let cost = u32::from(dearer);
+            let cheapest = costs.entry((a, b)).or_insert(cost);
+            *cheapest = cost.min(*cheapest);
+        }
+    }
+    let bodies = ids.iter().enumerate().map(|(node, id)| {
+        let choice = choices.get(node).copied().unwrap_or(0);
+        Ok(LsaBody {
+            origin: *id,
+            seq: 1,
+            run: 0,
+            attachments: stating(listed.get(&node).cloned().unwrap_or_default())?,
+            subscriptions: Subscriptions::new(subscription(choice)?)?,
+        })
+    });
+    Ok((bodies.collect::<TestResult<_>>()?, costs))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn when_every_link_costs_the_same_the_tree_is_the_one_hop_counting_gives(
+        (n, edges) in graph(20),
+        choices in proptest::collection::vec(any::<u8>(), 20),
+        origin_choice in any::<usize>(),
+        cost in 1_u16..=1_000,
+    ) {
+        let ids = ids(n);
+        let origin = origin_choice % n;
+        let topic = topic().unwrap();
+        let mut lsdb = lsdb(&ids, &edges, &choices).unwrap();
+        for body in &mut lsdb {
+            let links = body.attachments.get(AttachmentId::ONLY);
+            let links: Vec<_> = links.map(|on| on.links().collect()).unwrap_or_default();
+            let cost = Cost::new(cost).unwrap();
+            let at_cost = |link| (AttachmentId::ONLY, StatedLink { cost, ..link });
+            body.attachments = stating(links.into_iter().map(at_cost)).unwrap();
+        }
+        let subscribers = (0..n)
+            .filter(|i| *i != origin && lsdb[*i].subscriptions.matches(&topic))
+            .collect();
+        let index: BTreeMap<NodeId, usize> = ids.iter().copied().zip(0..).collect();
+        let tree: BTreeSet<(usize, usize)> = DeliveryTree::compute(ids[origin], &topic, &lsdb)
+            .links()
+            .map(|(parent, child)| (index[&parent], index[&child]))
+            .collect();
+        prop_assert_eq!(tree, tree_by_hops(n, &edges, origin, &subscribers));
+    }
+
+    /// Over parallel links: every subscriber has a way in the tree that costs as
+    /// little as any way there, every leaf subscribes, and the order of the statements
+    /// does not change the tree.
+    #[test]
+    fn over_parallel_links_the_tree_reaches_every_subscriber_by_a_cheapest_way(
+        (n, edges) in graph(16),
+        on in proptest::collection::vec(any::<u8>(), 48),
+        choices in proptest::collection::vec(any::<u8>(), 16),
+        origin_choice in any::<usize>(),
+    ) {
+        let ids = ids(n);
+        let origin = origin_choice % n;
+        let topic = topic().unwrap();
+        let (lsdb, links) = weighted(&ids, &edges, &on, &choices).unwrap();
+        let tree = DeliveryTree::compute(ids[origin], &topic, &lsdb);
+        let reversed = DeliveryTree::compute(ids[origin], &topic, lsdb.iter().rev());
+        prop_assert_eq!(&tree, &reversed);
+
+        let index: BTreeMap<NodeId, usize> = ids.iter().copied().zip(0..).collect();
+        let subscribers: BTreeSet<usize> = (0..n)
+            .filter(|i| *i != origin && lsdb[*i].subscriptions.matches(&topic))
+            .collect();
+        let receivers: BTreeSet<usize> = tree.receivers().map(|id| index[&id]).collect();
+        prop_assert!(subscribers.is_subset(&receivers), "a subscriber is missing");
+        prop_assert!(!receivers.contains(&origin));
+        let all = cheapest(n, &links);
+        for (parent, child) in tree.links() {
+            let (p, c) = (index[&parent], index[&child]);
+            let link = links[&(p.min(c), p.max(c))];
+            prop_assert_eq!(all[&(origin, c)], all[&(origin, p)] + link);
+        }
+        for r in &receivers {
+            let has_child = tree.children(&ids[*r]).next().is_some();
+            prop_assert!(has_child || subscribers.contains(r), "leaf {} does not subscribe", r);
         }
     }
 }

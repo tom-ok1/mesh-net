@@ -8,7 +8,7 @@ use std::rc::Rc;
 use messaging_proto::RETRY_BURST;
 use messaging_sim::{
     ChannelId, Config, Counters, DataClass, DataFault, Diagnostic, Event, LinkId, MessageClass,
-    MessageError, RequestId, ResponseToken, Sim, SplitMix64, Time, Timeout, Unroutable,
+    MessageError, Path, RequestId, ResponseToken, Sim, SplitMix64, Time, Timeout, Unroutable,
 };
 use messaging_wire::{Class, Data, Frame, NodeId, Payload};
 
@@ -346,9 +346,13 @@ fn a_relay_names_what_it_relays_and_what_it_cannot_route_at_the_time_it_did() ->
     let (mut sim, links) = line(9, 3)?;
     let (zero, two) = (sim.id(0).ok_or("no 0")?, sim.id(2).ok_or("no 2")?);
     let asked = sim.now();
+    let before = sim.diagnostics(1).len();
     let id = sim.request(0, 2, None, b"q", 10_000)?;
     run_answering(&mut sim, 500)?;
-    let relayed: Vec<_> = sim.diagnostics(1).iter().map(|(_, d)| d.clone()).collect();
+    let relayed: Vec<_> = sim.diagnostics(1)[before..]
+        .iter()
+        .map(|(_, d)| d.clone())
+        .collect();
     assert_eq!(
         relayed,
         vec![
@@ -370,7 +374,7 @@ fn a_relay_names_what_it_relays_and_what_it_cannot_route_at_the_time_it_did() ->
     );
     let answered = asked.plus_millis(500);
     assert!(
-        sim.diagnostics(1)
+        sim.diagnostics(1)[before..]
             .iter()
             .all(|(at, _)| *at > asked && *at < answered),
         "{:?}",
@@ -389,7 +393,7 @@ fn a_relay_names_what_it_relays_and_what_it_cannot_route_at_the_time_it_did() ->
     sim.inject(1, links[0], &[0xff]);
     let injected = sim.now();
     assert_eq!(
-        sim.diagnostics(1)[2..],
+        sim.diagnostics(1)[before + 2..],
         [
             (
                 injected,
@@ -615,8 +619,11 @@ fn restarted_behind_a_lost_lsa(
 ) -> TestResult<(Sim, usize, Vec<Sent>, Time)> {
     let r = relays + 1;
     let mut sim = Sim::new(seed, r + 1, Config::default())?;
-    let far: Vec<LinkId> = (0..relays).map(|i| sim.connect(i, i + 1)).collect();
-    sim.connect(relays, r);
+    let cable = sim.add_cable(Path::new(1 + seed % 4, 0, 0)?);
+    let far: Vec<LinkId> = (0..relays)
+        .map(|i| sim.connect_on(i, i + 1, cable))
+        .collect();
+    sim.connect_on(relays, r, cable);
     sim.run_for(10_000)?;
     let c = ChannelId::from_bytes([3; 16]);
     sim.open_channel(0, r, c)?;
@@ -775,11 +782,16 @@ fn a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_nod
 /// node 0 misses a refresh of R's first run, so node 1 holds a later LSA of that
 /// run than node 0. Then R restarts while 0-1 and 1-2 are silent, so only node 2
 /// holds the live LSA. Node 1 must not answer node 0's request with its LSA of the
-/// run node 0 holds already: it sends the request on, and node 2 answers.
+/// run node 0 holds already: it sends the request on, and node 2 answers. The silences
+/// are shorter than the dead interval: no link ends, so none hands over its LSDB anew.
 #[test]
 fn a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on() -> TestResult {
     for seed in 0..10 {
-        let mut sim = Sim::new(seed, 5, Config::default())?;
+        let patient = Config {
+            dead_interval_ms: 8_000,
+            ..Config::default()
+        };
+        let mut sim = Sim::new(seed, 5, patient)?;
         let l01 = sim.connect(0, 1);
         let l12 = sim.connect(1, 2);
         sim.connect(2, 3);
@@ -846,7 +858,8 @@ fn a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on() -> TestResu
     Ok(())
 }
 
-/// Nodes 0 and 1 hold node 2's LSA when node 2 is cut off and restarts; node 3
+/// Nodes 0 and 1 hold node 2's LSA when node 2 is cut off and restarts, its clock set
+/// back, so that its numbers start below those of the run before; node 3
 /// meets only the restarted node 2, then the two sides join over 3-0. Node 3 is
 /// handed node 2's LSA of the run before, with a higher seq, and
 /// node 2 jumps above it.
@@ -858,7 +871,7 @@ fn after_a_partition_merges_every_node_follows_the_live_run() -> TestResult {
     sim.run_for(100_000)?;
     sim.disconnect(cut);
     sim.run_for(2_000)?;
-    sim.restart(2)?;
+    sim.restart_with_clock(2, 0)?;
     sim.connect(2, 3);
     sim.run_for(10_000)?;
     let peer = sim.id(2).ok_or("no node 2")?;

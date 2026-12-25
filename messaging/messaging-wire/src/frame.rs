@@ -1,13 +1,14 @@
+use crate::attachments::AttachmentTable;
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::member::MeshId;
 use crate::reader::Reader;
 use crate::types::{
-    ChannelId, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern,
-    PatternKind, Payload, RequestId, Signature, Subscriptions, Topic,
+    AttachmentId, ChannelId, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind,
+    Payload, RequestId, Signature, Subscriptions, Topic,
 };
 use std::num::NonZeroU64;
 
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 8;
 
 pub const MAX_FRAME_LEN: usize = 65_535;
 
@@ -18,20 +19,23 @@ pub(crate) const MAX_DATA_HEADER_LEN: usize =
 pub(crate) const PUBLISH_HEADER_LEN: usize =
     FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 1 + MAX_TOPIC_LEN + Signature::LEN;
 
-const HELLO_UNHEARD: u8 = 0;
+const MAX_HELLO_LEN: usize = FRAME_HEADER_LEN + 1 + 2 + 4 + 12 + Offer::LEN;
 const HELLO_HEARD: u8 = 1;
-const HELLO_HEARD_AND_RELEASES: u8 = 3;
+const HELLO_RELEASES: u8 = 2;
+const HELLO_NAMES_ORIGIN: u8 = 4;
+const HELLO_ECHOES: u8 = 8;
 const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
 const KIND_PUBLISH: u8 = 5;
 const KIND_LSA_REQUEST: u8 = 6;
+const KIND_DRAINED: u8 = 7;
 
 const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
 const CLASS_RESPONSE: u8 = 2;
 
-const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v4";
+const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v5";
 const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +45,7 @@ pub enum Frame {
     Data(Data),
     Publish(Publish),
     LsaRequest(LsaRequest),
+    Drained(Round),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +59,104 @@ pub struct LsaRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     pub heard: bool,
-    pub release: bool,
+    pub sent: u16,
+    pub echo: Option<Echo>,
+    pub origin: Option<Origin>,
+    pub release: Option<Offer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Echo {
+    pub sent: u16,
+    pub held_ms: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    pub run: u64,
+    pub attachment: AttachmentId,
+}
+
+impl Hello {
+    fn encode_into(self, out: &mut Vec<u8>) {
+        let release = self.release.filter(|_| self.heard);
+        let flags = [
+            (self.heard, HELLO_HEARD),
+            (release.is_some(), HELLO_RELEASES),
+            (self.origin.is_some(), HELLO_NAMES_ORIGIN),
+            (self.echo.is_some(), HELLO_ECHOES),
+        ];
+        let set = flags.into_iter().filter(|(is_set, _)| *is_set);
+        out.push(set.fold(0, |all, (_, flag)| all | flag));
+        out.extend_from_slice(&self.sent.to_be_bytes());
+        if let Some(Echo { sent, held_ms }) = self.echo {
+            out.extend_from_slice(&sent.to_be_bytes());
+            out.extend_from_slice(&held_ms.to_be_bytes());
+        }
+        if let Some(Origin { run, attachment }) = self.origin {
+            out.extend_from_slice(&run.to_be_bytes());
+            out.extend_from_slice(&attachment.as_raw().to_be_bytes());
+        }
+        out.extend(release.into_iter().flat_map(|offer| offer.0.to_be_bytes()));
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let flags = r.u8()?;
+        let has = |flag| flags & flag != 0;
+        let is_known =
+            flags & !(HELLO_HEARD | HELLO_RELEASES | HELLO_NAMES_ORIGIN | HELLO_ECHOES) == 0;
+        if !is_known || (has(HELLO_RELEASES) && !has(HELLO_HEARD)) {
+            return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flags)));
+        }
+        let sent = r.u16()?;
+        let echo = if has(HELLO_ECHOES) {
+            Some(Echo {
+                sent: r.u16()?,
+                held_ms: r.u16()?,
+            })
+        } else {
+            None
+        };
+        let origin = if has(HELLO_NAMES_ORIGIN) {
+            Some(Origin {
+                run: r.u64()?,
+                attachment: AttachmentId::from_raw(r.u32()?),
+            })
+        } else {
+            None
+        };
+        let release = has(HELLO_RELEASES).then(|| r.u32()).transpose()?;
+        Ok(Self {
+            heard: has(HELLO_HEARD),
+            sent,
+            echo,
+            origin,
+            release: release.map(Offer),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Offer(u32);
+
+impl Offer {
+    const LEN: usize = 4;
+
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Round {
+    pub lower: Offer,
+    pub higher: Offer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -62,7 +164,7 @@ pub struct LsaBody {
     pub origin: NodeId,
     pub seq: u64,
     pub run: u64,
-    pub neighbors: NeighborList,
+    pub attachments: AttachmentTable,
     pub subscriptions: Subscriptions,
 }
 
@@ -83,25 +185,14 @@ impl LsaBody {
             .iter()
             .map(|p| 2 + p.as_bytes().len())
             .sum();
-        NodeId::LEN
-            + 8
-            + 8
-            + 2
-            + self.neighbors.len() * NodeId::LEN
-            + self.neighbors.mask().len()
-            + 1
-            + patterns
+        NodeId::LEN + 8 + 8 + self.attachments.encoded_len() + 1 + patterns
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.origin.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.run.to_be_bytes());
-        out.extend_from_slice(&self.neighbors.wire_count().to_be_bytes());
-        for id in self.neighbors.as_slice() {
-            out.extend_from_slice(&id.to_be_bytes());
-        }
-        out.extend_from_slice(self.neighbors.mask());
+        self.attachments.encode_into(out);
         out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
             out.push(kind_code(pattern.kind()));
@@ -114,37 +205,13 @@ impl LsaBody {
         let origin = NodeId::from_be_bytes(r.array()?);
         let seq = r.u64()?;
         let run = r.u64()?;
-        let encoded = r.u16()?;
-        let count = encoded & !NeighborList::DEGRADATION_FLAG;
-        if usize::from(count) > MAX_NEIGHBORS {
-            return Err(DecodeError::new(DecodeErrorKind::TooManyNeighbors));
-        }
-        let mut ids = Vec::with_capacity(usize::from(count));
-        for _ in 0..count {
-            let id = NodeId::from_be_bytes(r.array()?);
-            if ids.last().is_some_and(|prev| *prev >= id) {
-                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
-            }
-            ids.push(id);
-        }
-        let degraded = if encoded & NeighborList::DEGRADATION_FLAG == 0 {
-            Vec::new()
-        } else {
-            let mask = r.take(ids.len().div_ceil(8))?;
-            let tail = ids.len() % 8;
-            if mask.iter().all(|b| *b == 0)
-                || (tail != 0 && mask.last().is_some_and(|last| last >> tail != 0))
-            {
-                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
-            }
-            mask.to_vec()
-        };
+        let attachments = AttachmentTable::decode_from(r)?;
         let subscriptions = decode_subscriptions(r)?;
         Ok(Self {
             origin,
             seq,
             run,
-            neighbors: NeighborList::from_canonical(ids, count, degraded),
+            attachments,
             subscriptions,
         })
     }
@@ -372,12 +439,8 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
-                out.push(match (hello.heard, hello.release) {
-                    (false, _) => HELLO_UNHEARD,
-                    (true, false) => HELLO_HEARD,
-                    (true, true) => HELLO_HEARD_AND_RELEASES,
-                });
+                let mut out = header(KIND_HELLO, MAX_HELLO_LEN);
+                hello.encode_into(&mut out);
                 out
             }
             Frame::Lsa(lsa) => {
@@ -402,6 +465,12 @@ impl Frame {
                 out.extend_from_slice(&request.held_seq.to_be_bytes());
                 out.extend_from_slice(&request.held_run.to_be_bytes());
                 out.push(request.ttl);
+                out
+            }
+            Frame::Drained(round) => {
+                let mut out = header(KIND_DRAINED, FRAME_HEADER_LEN + 2 * Offer::LEN);
+                out.extend_from_slice(&round.lower.0.to_be_bytes());
+                out.extend_from_slice(&round.higher.0.to_be_bytes());
                 out
             }
             Frame::Publish(publish) => {
@@ -435,15 +504,7 @@ impl Frame {
             )));
         }
         let frame = match r.u8()? {
-            KIND_HELLO => {
-                let (heard, release) = match r.u8()? {
-                    HELLO_UNHEARD => (false, false),
-                    HELLO_HEARD => (true, false),
-                    HELLO_HEARD_AND_RELEASES => (true, true),
-                    flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
-                };
-                Frame::Hello(Hello { heard, release })
-            }
+            KIND_HELLO => Frame::Hello(Hello::decode_from(&mut r)?),
             KIND_LSA => {
                 let lifetime_ms = r.u32()?;
                 let body = LsaBody::decode_from(&mut r)?;
@@ -486,6 +547,10 @@ impl Frame {
                     ttl,
                 })
             }
+            KIND_DRAINED => Frame::Drained(Round {
+                lower: Offer(r.u32()?),
+                higher: Offer(r.u32()?),
+            }),
             kind => return Err(DecodeError::new(DecodeErrorKind::UnknownKind(kind))),
         };
         r.finish()?;

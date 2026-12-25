@@ -452,13 +452,13 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
         &MeshConfig::new(sb, members::MESH, members::issuer(), records.clone()),
         quic.clone(),
         Vec::new(),
-        Discovery::Off,
+        Discovery::None,
     )?;
     let a = coordination_node::start(
         &MeshConfig::new(sa, members::MESH, members::issuer(), records),
         quic,
         vec![b.local_addr],
-        Discovery::Off,
+        Discovery::None,
     )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
 
@@ -502,7 +502,7 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         config.protocol.validate().map_err(|e| e.to_string()),
         Err(reason.to_owned())
     );
-    let refused = coordination_node::start(&config, quic.clone(), Vec::new(), Discovery::Off)
+    let refused = coordination_node::start(&config, quic.clone(), Vec::new(), Discovery::None)
         .err()
         .ok_or("started")?;
     assert!(refused.to_string().ends_with(reason), "{refused}");
@@ -537,7 +537,7 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
     config.neighbours.probe_max_ms = 500;
     config.protocol.validate()?;
     config.neighbours.validate()?;
-    let started = coordination_node::start(&config, quic, Vec::new(), Discovery::Off)?;
+    let started = coordination_node::start(&config, quic, Vec::new(), Discovery::None)?;
     assert_eq!(started.node_id, node_id([67; 32]));
     Ok(())
 }

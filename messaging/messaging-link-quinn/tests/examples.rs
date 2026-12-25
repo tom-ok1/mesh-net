@@ -1,9 +1,10 @@
 use std::net::{AddrParseError, SocketAddr};
 use std::num::NonZeroU64;
 
+use messaging_link::ExtraCost;
 use messaging_link_quinn::{
-    BeaconConfig, DEFAULT_PORT, DEFAULT_SEND_WINDOW, GROUP, InterfaceSelection, QuinnConfig,
-    decode_addr, encode_addr,
+    DEFAULT_PORT, DEFAULT_SEND_WINDOW, Discovery, GROUP, InterfacePatternError, InterfaceRule,
+    QuinnConfig, Unheard, decode_addr, encode_addr,
 };
 
 #[test]
@@ -17,17 +18,54 @@ fn the_default_announcement_port_is_7700() {
 }
 
 #[test]
-fn a_selection_of_named_interfaces_is_not_all_interfaces() {
-    let named = InterfaceSelection::Named(vec!["en0".to_owned(), "lo0".to_owned()]);
-    assert_ne!(named, InterfaceSelection::All);
+fn a_new_rule_uses_the_interfaces_it_names_at_no_extra_cost() -> Result<(), InterfacePatternError> {
+    let rule = InterfaceRule::new("wwan*".parse()?);
+    assert!(rule.used && rule.pattern.matches("wwan0"));
+    assert_eq!(rule.extra_cost, ExtraCost::default());
+    Ok(())
 }
 
 #[test]
-fn a_new_beacon_config_discovers_on_every_interface_at_the_default_port_announcing_the_quic_port() {
-    let config = BeaconConfig::new(7_101);
-    assert_eq!(config.interfaces, InterfaceSelection::All);
-    assert_eq!(config.port, DEFAULT_PORT);
-    assert_eq!(config.quic_port, 7_101);
+fn a_node_is_discovered_by_multicast_to_the_default_port_unless_told_otherwise() {
+    assert_eq!(
+        Discovery::default(),
+        Discovery::LinkLocal { port: DEFAULT_PORT }
+    );
+}
+
+#[test]
+fn a_node_that_multicast_cannot_help_is_told_what_to_do() -> Result<(), AddrParseError> {
+    let (both, ipv4) = ("[::]:7300".parse()?, "0.0.0.0:7300".parse()?);
+    let unheard = Unheard::on(ipv4, &Discovery::LINK_LOCAL).map(|unheard| unheard.to_string());
+    let unheard = unheard.unwrap_or_default();
+    for needle in ["on 0.0.0.0:7300, IPv4 alone", "listen on [::]:7300,"] {
+        assert!(unheard.contains(needle), "{needle}: {unheard}");
+    }
+    assert_eq!(Unheard::on(both, &Discovery::LINK_LOCAL), None);
+    assert_eq!(Unheard::on(ipv4, &Discovery::None), None);
+    Ok(())
+}
+
+/// Multicast is heard, and what it tells of dialed, by the link-local address of an interface.
+#[test]
+fn a_node_on_one_ipv6_address_is_helped_by_multicast_only_if_that_is_link_local()
+-> Result<(), AddrParseError> {
+    let said = |listen: &str| -> Result<_, AddrParseError> {
+        let unheard = Unheard::on(listen.parse()?, &Discovery::LINK_LOCAL);
+        Ok(unheard.map(|unheard| unheard.to_string()))
+    };
+    for listen in ["[::1]:7300", "[2001:db8::1]:7300"] {
+        let unheard = said(listen)?.unwrap_or_default();
+        for needle in [
+            "needs an IPv6 link-local address",
+            &format!("on {listen} alone"),
+            "listen on [::]:7300,",
+        ] {
+            assert!(unheard.contains(needle), "{needle}: {unheard}");
+        }
+    }
+    assert_eq!(said("[fe80::1%5]:7300")?, None);
+    Ok(())
 }
 
 #[test]

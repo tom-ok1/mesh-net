@@ -409,15 +409,15 @@ async fn play_on(path: Path, send_window: u64) -> TestResult<Seen> {
     let b_addr = b.bound.local_addr;
     let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_a.send_window = NonZeroU64::try_from(send_window)?;
-    let dial = vec![if path.shape.is_some() {
+    let dial = if path.shape.is_some() {
         front.local_addr()?
     } else {
         b_addr
-    }];
+    };
     let a = messaging_node::start(
         &MeshConfig::new(seeds[0], MESH, issuer(), members),
         quic_a,
-        dial,
+        vec![dial],
         no_beacon,
     )?;
     let mut running = Running::default();

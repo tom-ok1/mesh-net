@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use messaging_proto::{Config, PeeringConfig};
+use messaging_proto::{Config, PeeringConfig, Topology};
 use messaging_sim::{Event, Sim};
 use messaging_wire::{Frame, Pattern, Payload, Publish, PublishBody, Signature, Topic};
 
@@ -40,6 +40,14 @@ fn pattern(text: &str) -> Result<Pattern, messaging_wire::CapacityError> {
     text.parse()
 }
 
+/// Every node links to each it hears, up to the limit.
+fn up_to_the_limit() -> PeeringConfig {
+    PeeringConfig {
+        topology: Topology::Fixed,
+        ..PeeringConfig::default()
+    }
+}
+
 /// A simulated mesh and how long its LSAs take to settle after a change.
 struct Mesh {
     sim: Sim,
@@ -65,7 +73,7 @@ impl Mesh {
     }
 
     fn hundred(seed: u64) -> TestResult<Self> {
-        let mut sim = Sim::on_segment(seed, 100, Config::default(), PeeringConfig::default())?;
+        let mut sim = Sim::on_segment(seed, 100, Config::default(), up_to_the_limit())?;
         sim.run_for(8_000)?;
         sim.check_links_maximal()?;
         Self::settled(sim, 3_000)

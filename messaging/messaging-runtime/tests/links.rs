@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use messaging_link::{LinkSample, MAX_MESSAGE_LEN};
 use messaging_wire::MAX_FRAME_LEN;
-use model::{CandidateSource, CandidateState, LinkOrigin, PeerCandidate, Route};
+use model::{AttachmentId, CandidateSource, CandidateState, LinkOrigin, PeerCandidate, Route};
 use model_testkit::running::Running;
 
 use crate::mesh::{Mesh, mesh, mesh_peering};
@@ -130,6 +130,7 @@ async fn two_runtimes_list_their_link_two_way_and_the_survivor_drops_it_once_one
         running.nodes[0].peering(),
         vec![PeerCandidate {
             peer: Some(acceptor),
+            attachment: AttachmentId::ONLY,
             source: CandidateSource::Static { index: 0 },
             state: CandidateState::Linked,
             last_failure: None,
@@ -285,30 +286,48 @@ async fn a_static_dial_refused_as_untrusted_waits_the_longest_backoff_and_one_th
     Ok(())
 }
 
-/// F: two static addresses that reach one peer on one attachment leave one link to
-/// it, the newer, and losing it brings one back; without an attachment both stay.
+/// The runtime tells its core whom a dial reached that the acceptor closed: node 1 closes
+/// each link node 0 dials, since the two have the one it dialed itself. Node 0 dials its
+/// static address no more.
+#[tokio::test(start_paused = true)]
+async fn a_static_address_whose_node_is_linked_and_closes_the_dial_is_not_dialed_again()
+-> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1), (1, 0)])?;
+    net.lock().map_err(|_| "poisoned")?.closed.insert((0, 1));
+    assert!(
+        running
+            .advance_until(0, 10_000, |s| s.adjacent.contains(&ids[1]))
+            .await?
+    );
+    running.advance(5_000).await?;
+    let before = attempts(&net, 0, 1)?;
+    running.advance(60_000).await?;
+    assert_eq!(attempts(&net, 0, 1)?, before, "dialed again while linked");
+    Ok(())
+}
+
+/// F: two static addresses that reach one peer on one attachment leave one link to it, the
+/// newer.
 #[tokio::test(start_paused = true)]
 async fn two_links_to_a_peer_on_one_attachment_leave_one() -> TestResult {
-    for (attachment, kept) in [(Some(1), 1), (None, 2)] {
-        let Mesh {
-            mut running,
-            ids,
-            net,
-            ..
-        } = mesh(2, &[(0, 1), (0, 1)])?;
-        net.lock().map_err(|_| "poisoned")?.attachment = attachment;
-        assert!(
-            running
-                .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
-                .await?
-        );
-        running.advance(2_000).await?;
-        assert_eq!(
-            live_links(&net, 0, 1)?,
-            kept,
-            "attachment {attachment:?}: links to one peer"
-        );
-        assert!(running.nodes[0].status().adjacent.contains(&ids[1]));
-    }
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1), (0, 1)])?;
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
+            .await?
+    );
+    running.advance(2_000).await?;
+    assert_eq!(live_links(&net, 0, 1)?, 1, "links to one peer");
+    assert!(running.nodes[0].status().adjacent.contains(&ids[1]));
     Ok(())
 }

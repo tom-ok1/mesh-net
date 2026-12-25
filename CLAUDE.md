@@ -10,7 +10,9 @@
   `#[should_panic]` or under a new `#[cfg]` fails it. Before you push, run
   `cargo xtask guard --base origin/main`. Then `cargo xtask findings --base origin/main` (R-107).
 - Skills: `/correct` when the human corrects you or a mistake repeats;
-  `/rust-guidelines` for API/error-design judgment calls.
+  `/rust-guidelines` for API/error-design judgment calls; `/maintain` for a round of upkeep.
+- docs/SECURITY.md says who is trusted with what and what the mesh does not protect. Read it
+  before you change identity, trust, discovery, a frame or a socket.
 - Subagent `adversary`: spend the budget on tests, simulations and mutants first. Spawn the
   adversary for the whole change, from its merge base with origin/main, before you push it to
   main or open its pull request, and again after a commit that changes behaviour, only when the

@@ -6,11 +6,11 @@ use std::num::NonZeroU64;
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
 use messaging_wire::{
-    CapacityError, ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId,
-    Pattern, Payload, Subscriptions, Topic,
+    AttachmentId, AttachmentTable, CapacityError, ChannelId, ChannelStamp, Class, Cost, Data,
+    Event, Frame, Hello, NodeId, Origin, Pattern, Payload, StatedLink, Subscriptions, Topic,
 };
 
-pub use crate::node_side::{NodeSide, Output};
+pub use crate::node_side::{NodeSide, Output, SECOND};
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -118,15 +118,39 @@ impl Harness {
             .receive(self.now, LinkId::from_raw(link), &frame.encode());
     }
 
+    /// The Hello a peer sends on `link` now: it is on the attachment of the same number as
+    /// the node, and it echoes nothing, so that the link is not measured.
+    #[must_use]
+    pub fn hello_of_peer(&self, link: u64, heard: bool) -> Frame {
+        Frame::Hello(Hello {
+            heard,
+            sent: time_stamp(self.now),
+            echo: None,
+            origin: Some(Origin {
+                run: PEER_RUN,
+                attachment: self.node.attachment_of(LinkId::from_raw(link)),
+            }),
+            release: None,
+        })
+    }
+
     /// Hands the node, on `link`, a Hello that says whether the peer heard it.
     pub fn hello(&mut self, link: u64, heard: bool) {
-        self.receive(
-            link,
-            &Frame::Hello(Hello {
-                heard,
-                release: false,
-            }),
-        );
+        let hello = self.hello_of_peer(link, heard);
+        self.receive(link, &hello);
+    }
+
+    /// The Hello the node owes now on a two-way link whose last Hello came longer ago than
+    /// an echo can say.
+    #[must_use]
+    pub fn hello_owed(&self) -> Frame {
+        Frame::Hello(Hello {
+            heard: true,
+            sent: time_stamp(self.now),
+            echo: None,
+            origin: None,
+            release: None,
+        })
     }
 
     /// Brings link `link` up to `peer` with a two-way adjacency.
@@ -143,6 +167,21 @@ impl Harness {
         let mut out = self.adjacent(link, peer);
         out.extend(self.lsa(link, peer, &[0], PEER_RUN, LIFETIME_MS));
         out
+    }
+
+    /// Delivers on `link` the next LSA of `origin`, whose links are `attachments`.
+    pub fn states(
+        &mut self,
+        link: u64,
+        origin: usize,
+        attachments: AttachmentTable,
+    ) -> TestResult<Vec<Output>> {
+        let seq = self.seqs.get_mut(origin).ok_or("no such origin")?;
+        *seq += 1;
+        let seq = *seq;
+        let lsa = self.signed_table(origin, seq, attachments, &[], PEER_RUN, LIFETIME_MS)?;
+        self.receive(link, &lsa);
+        Ok(self.drain())
     }
 
     /// Delivers on `link` the next LSA of `origin`, listing `neighbors`, signed
@@ -200,6 +239,8 @@ impl Harness {
         Ok(seq)
     }
 
+    /// The LSA of `origin` that lists `neighbors` on the only attachment. It lists node 0
+    /// on [`SECOND`] too, where [`NodeSide::link_up`] puts a second link to a peer.
     fn signed_lsa(
         &self,
         origin: usize,
@@ -209,7 +250,29 @@ impl Harness {
         run: u64,
         lifetime_ms: u32,
     ) -> TestResult<Frame> {
-        let ids: Vec<NodeId> = neighbors.iter().map(|i| self.id(*i)).collect();
+        let on_only = neighbors.iter().map(|i| (AttachmentId::ONLY, *i));
+        let on_second = neighbors.contains(&0).then_some((SECOND, 0));
+        let links = on_only.chain(on_second).map(|(attachment, i)| {
+            let link = StatedLink {
+                peer: self.id(i),
+                peer_attachment: attachment,
+                cost: Cost::DEFAULT,
+            };
+            (attachment, link)
+        });
+        let attachments = messaging_testkit::stating(links)?;
+        self.signed_table(origin, seq, attachments, patterns, run, lifetime_ms)
+    }
+
+    fn signed_table(
+        &self,
+        origin: usize,
+        seq: u64,
+        attachments: AttachmentTable,
+        patterns: &[&str],
+        run: u64,
+        lifetime_ms: u32,
+    ) -> TestResult<Frame> {
         let patterns = patterns
             .iter()
             .map(|p| pattern(p))
@@ -217,7 +280,7 @@ impl Harness {
         let lsa = self.key(origin)?.sign_lsa(
             seq,
             run,
-            NeighborList::new(ids)?,
+            attachments,
             Subscriptions::new(patterns)?,
             lifetime_ms,
         );
@@ -275,6 +338,12 @@ impl Harness {
             payload: Payload::new(payload.to_vec()).unwrap_or_default(),
         }
     }
+}
+
+/// The time as a Hello says it.
+#[must_use]
+pub fn time_stamp(now: Time) -> u16 {
+    u16::try_from(now.as_millis() % (1 << 16)).unwrap_or(0)
 }
 
 #[must_use]

@@ -80,8 +80,8 @@ message NodeStatus {
   repeated uint32 reachable = 3;
   // The nodes whose link state this node holds, itself among them.
   repeated uint32 known = 4;
-  // The nodes discovery knows on some interface, or linked; empty with discovery
-  // off.
+  // The nodes discovery found on some interface, those the link state gives an
+  // address of that this node may dial, and those linked.
   repeated uint32 discovered = 5;
   // The patterns the node subscribes to on the mesh now.
   uint64 subscriptions = 6;
@@ -209,8 +209,9 @@ enum LinkOrigin {
 }
 
 // A link of this node: a connection to one neighbouring node, which exists only
-// once that node is authenticated and trusted. What waits for a peer rides one of
-// the links to it, the lowest two-way one.
+// once that node is authenticated and trusted. A node may hold several to the same
+// peer: normally one for each interface the two share. What waits for a peer rides
+// one of them, the two-way one that costs least.
 message Link {
   // The number this node gave the link, unique among its links since it
   // started. A Route names its link by it.
@@ -219,27 +220,42 @@ message Link {
   uint32 peer = 2;
   // How it came up.
   LinkOrigin origin = 3;
-  // The attachment it runs over, where the node attaches to a network (for QUIC,
-  // the index of a network interface), when its transport knows it.
-  optional uint32 attachment = 4;
+  // The attachment it runs over at this end: for QUIC, the index of the network
+  // interface, a number that means something on this node only.
+  uint32 attachment = 4;
+  // The name of that interface, when this host has it now.
+  optional string interface = 5;
+  // The attachment it runs over at the peer's end, a number of the peer's; absent
+  // until this node has heard it.
+  optional uint32 peer_attachment = 6;
+  // What this end gives it: from 10 on a round trip of 8 ms or less to 520 on one of
+  // more than a second, plus the `extra_cost` the configuration file gives the
+  // interface. It is five times that while the link loses Hellos and
+  // `fast_contacts` is on. A route takes the links whose costs add up to the least.
+  uint32 cost = 7;
+  // The round-trip time the cost is made from, in microseconds: the shortest of the
+  // last half minute, measured on Hellos in whole milliseconds, so 0 is less than one.
+  // Absent until it was measured. `transport.rtt_us` is another measure, which the
+  // node's own traffic raises.
+  optional uint64 rtt_us = 8;
   // This node has heard the peer's Hello on it.
-  bool heard = 5;
+  bool heard = 9;
   // The peer has heard this node's Hello too, so the link may carry what waits
   // for the peer.
-  bool two_way = 6;
+  bool two_way = 10;
   // How long it has been up, in milliseconds.
-  uint64 up_for_ms = 7;
+  uint64 up_for_ms = 11;
   // How long since this node last heard the peer's Hello on it, in milliseconds;
   // absent until it has heard one.
-  optional uint64 heard_ago_ms = 8;
+  optional uint64 heard_ago_ms = 12;
   // The frames that wait to be sent on it: what waits for the peer, counted on
   // the link that carries it, and what the link's writers hold and have not
   // written yet.
-  uint64 queued_frames = 9;
+  uint64 queued_frames = 13;
   // The bytes of those frames.
-  uint64 queued_bytes = 10;
+  uint64 queued_bytes = 14;
   // What its transport measured of it, when the transport measures it.
-  LinkSample transport = 11;
+  LinkSample transport = 15;
 }
 
 // What a link's transport measured of it when it was asked.
@@ -280,8 +296,8 @@ message LinkState {
   repeated LinkStateRecord records = 1;
 }
 
-// What one node advertised of itself: the nodes it is adjacent to and the
-// patterns it subscribes to.
+// What one node advertised of itself: its links by the attachment they run over, and
+// the patterns it subscribes to.
 message LinkStateRecord {
   // The node that advertised it.
   uint32 origin = 1;
@@ -290,8 +306,8 @@ message LinkStateRecord {
   // The run of `origin` that advertised it: a node starts a new run each time it
   // starts.
   uint64 run = 3;
-  // The nodes `origin` had an up, two-way link to.
-  repeated uint32 neighbors = 4;
+  // The attachments of `origin` that have a link or an address others may dial.
+  repeated StatedAttachment attachments = 4;
   // The patterns `origin` subscribes to, written as mesh.v1.SubscribeRequest's
   // `pattern` is ("drone/7", "drone/**"); a byte that is not UTF-8 reads as
   // U+FFFD.
@@ -299,6 +315,29 @@ message LinkStateRecord {
   // How long ago this node took the record in, or made it if it is its own, in
   // milliseconds.
   uint64 age_ms = 6;
+}
+
+// What a node states of one of its attachments.
+message StatedAttachment {
+  // Its number, which means something on `origin` only: for QUIC, the index of the
+  // network interface.
+  uint32 attachment = 1;
+  // The name of that interface, in this node's own record only: a node does not
+  // tell the others what its interfaces are called.
+  optional string interface = 2;
+  // The two-way links `origin` has on it.
+  repeated StatedLink links = 3;
+}
+
+// One end of a link as the node there states it. Routes are computed over the links
+// both ends state, and each costs the larger of the costs the two give it.
+message StatedLink {
+  // The node at the other end.
+  uint32 peer = 1;
+  // The attachment of `peer` it runs over, a number of the peer's.
+  uint32 peer_attachment = 2;
+  // What `origin` gives it, as `cost` of a Link.
+  uint32 cost = 3;
 }
 
 message ListPeerCandidatesRequest {}
@@ -337,42 +376,46 @@ enum DialFailure {
   DIAL_FAILURE_UNTRUSTED = 2;
 }
 
-// A peer this node may link to: one of its static addresses, or a peer that
-// discovery found.
+// A peer this node may link to over one of its interfaces: a seed, or a peer that
+// discovery found or the link state gives an address of. A seed is a candidate once
+// for each interface, since it is dialed from every one of them until it is reached.
 message PeerCandidate {
   // The node it is, when this node knows: the peer discovery found, or the node
   // a static address last reached. Absent for a static address that has reached
   // no node.
   optional uint32 peer = 1;
+  // The attachment of this node it would be linked on, as in a Link.
+  uint32 attachment = 2;
+  // The name of that interface, when this host has it now.
+  optional string interface = 3;
   // Where this node learnt of it.
   oneof source {
     // One of this node's static addresses.
-    StaticAddress static_address = 2;
-    // A peer discovery found.
-    DiscoveredPeer discovered = 3;
+    StaticAddress static_address = 4;
+    // A peer discovery found, or one the link state gives an address of.
+    DiscoveredPeer discovered = 5;
   }
   // Whether this node links to it.
-  CandidateState state = 4;
+  CandidateState state = 6;
   // With CANDIDATE_STATE_WAITING only: how long until it is dialed, in
   // milliseconds; 0 when it is due.
-  optional uint64 retry_in_ms = 5;
+  optional uint64 retry_in_ms = 7;
   // Why its last dial failed. Absent when none has failed since the candidate
   // was last reached, or since something it waited for (an address, an
   // attachment) made it due again.
-  optional DialFailure last_failure = 6;
+  optional DialFailure last_failure = 8;
 }
 
-// A static address of this node.
+// A static address of this node: a seed.
 message StaticAddress {
-  // Its place, from 0, in the list of static addresses the node was given.
+  // Its place, from 0, among the seeds the node was given: those of the
+  // configuration file in their order, then those of --dial.
   uint32 index = 1;
 }
 
-// A peer discovery found.
-message DiscoveredPeer {
-  // The attachment on which discovery heard it most recently, when known.
-  optional uint32 attachment = 1;
-}
+// A peer discovery found on the attachment, or one the link state gives an address
+// of.
+message DiscoveredPeer {}
 
 message WatchLogRequest {
   // The events to send, as directives separated by commas, each `target=level`,

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use messaging_proto::{Config, PeeringConfig};
+use messaging_proto::{Config, PeeringConfig, Topology};
 use messaging_sim::{Event, MediumKind, Sim};
 use messaging_wire::NodeId;
 use proptest::prelude::*;
@@ -27,6 +27,14 @@ const SHORT_LIVED_LSAS: Config = Config {
     link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
     fast_contacts: false,
 };
+
+/// Every node links to each it hears, up to the limit.
+fn up_to_the_limit() -> PeeringConfig {
+    PeeringConfig {
+        topology: Topology::Fixed,
+        ..PeeringConfig::default()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Op {
@@ -123,7 +131,7 @@ fn switched(
     segments: usize,
     homes: &[(usize, Option<usize>)],
 ) -> Result<Sim, String> {
-    let mut sim = Sim::with_peering(seed, n, SHORT_LIVED_LSAS, PeeringConfig::default())
+    let mut sim = Sim::with_peering(seed, n, SHORT_LIVED_LSAS, up_to_the_limit())
         .map_err(|e| e.to_string())?;
     for _ in 0..segments {
         sim.add_medium(MediumKind::Switched);
@@ -138,7 +146,7 @@ fn switched(
 }
 
 fn radio(seed: u64, n: usize, in_range: &BTreeSet<(usize, usize)>) -> Result<Sim, String> {
-    let mut sim = Sim::with_peering(seed, n, SHORT_LIVED_LSAS, PeeringConfig::default())
+    let mut sim = Sim::with_peering(seed, n, SHORT_LIVED_LSAS, up_to_the_limit())
         .map_err(|e| e.to_string())?;
     let air = sim.add_medium(MediumKind::Radio);
     for i in 0..n {

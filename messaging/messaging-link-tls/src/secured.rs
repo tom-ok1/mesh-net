@@ -9,8 +9,8 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
-    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
-    PeerKey, Preference, RawTransport, Transport,
+    AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, PeerKey, RawTransport, Transport,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ServerConnection};
@@ -298,8 +298,7 @@ async fn handshake<R: RawTransport>(
     });
     Ok(Link {
         peer,
-        attachment: None,
-        preference: Preference::default(),
+        attachment: AttachmentId::ONLY,
         sender: SecuredSender {
             shared: Arc::clone(&shared),
         },

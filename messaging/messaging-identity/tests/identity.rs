@@ -3,8 +3,9 @@ use messaging_identity::{
     Issuer, Membership, MembershipError, NodeKey, VerifyErrorKind, public_key,
 };
 use messaging_wire::{
-    AddrList, Announce, AnnounceBody, Frame, Lsa, MemberRecord, MeshId, NeighborList, NodeId,
-    Pattern, Payload, Publish, PublishBody, Signature, Subscriptions, Topic,
+    AddrList, Announce, AnnounceBody, AttachmentId, AttachmentStatement, AttachmentTable,
+    CapacityError, Cost, Frame, Lsa, MemberRecord, MeshId, NodeId, Pattern, Payload, Publish,
+    PublishBody, Signature, StatedLink, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -28,6 +29,21 @@ fn id(seed: u8) -> NodeId {
 
 fn record(seed: u8) -> TestResult<MemberRecord> {
     Ok(Issuer::from_seed(ISSUER_SEED).issue(MESH, id(seed), public_key([seed; 32]), 1)?)
+}
+
+/// A table of one attachment on which the node has a link to the same one of each of `peers`.
+fn linked_to(peers: impl IntoIterator<Item = NodeId>) -> Result<AttachmentTable, CapacityError> {
+    let links = peers
+        .into_iter()
+        .map(|peer| ((peer, AttachmentId::ONLY), Cost::DEFAULT));
+    stating(AttachmentStatement {
+        links: links.collect(),
+        ..AttachmentStatement::default()
+    })
+}
+
+fn stating(statement: AttachmentStatement) -> Result<AttachmentTable, CapacityError> {
+    AttachmentTable::new([(AttachmentId::ONLY, statement)].into())
 }
 
 /// The members whose seeds are `[s; 32]` for each `s` of `seeds`, node `s` each.
@@ -68,7 +84,7 @@ fn signed(seed: u8, seq: u64, neighbors: &[NodeId]) -> TestResult<(NodeKey, Memb
         .sign_lsa(
             seq,
             7,
-            NeighborList::new(neighbors.iter().copied())?,
+            linked_to(neighbors.iter().copied())?,
             Subscriptions::default(),
             30_000,
         )
@@ -369,7 +385,7 @@ fn a_signature_of_one_mesh_is_refused_in_another() -> TestResult<()> {
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -404,7 +420,16 @@ fn signed_lsa_verifies_after_a_wire_round_trip() {
     let verified = trusted.verify(received).unwrap();
     assert_eq!(verified.body().origin, key.node_id());
     assert_eq!(verified.body().seq, 7);
-    assert!(verified.body().neighbors.contains(&neighbor));
+    let statement = verified.body().attachments.get(AttachmentId::ONLY);
+    let links: Vec<_> = statement.unwrap().links().collect();
+    assert_eq!(
+        links,
+        [StatedLink {
+            peer: neighbor,
+            peer_attachment: AttachmentId::ONLY,
+            cost: Cost::DEFAULT,
+        }]
+    );
 }
 
 #[test]
@@ -439,7 +464,7 @@ fn changed_run_is_rejected() {
 fn changed_neighbors_are_rejected() {
     let extra = id(3);
     let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
-    lsa.body.neighbors = NeighborList::new([extra]).unwrap();
+    lsa.body.attachments = linked_to([extra]).unwrap();
     assert_eq!(
         trusted.verify(lsa).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
@@ -455,7 +480,7 @@ fn lsa_claiming_another_trusted_origin_is_rejected() {
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -575,7 +600,7 @@ fn every_member_of_a_membership_of_several_verifies() {
             .sign_lsa(
                 1,
                 0,
-                NeighborList::default(),
+                AttachmentTable::default(),
                 Subscriptions::default(),
                 1_000,
             )
@@ -596,7 +621,7 @@ fn signature_with_small_order_r_is_rejected() {
         .sign_lsa(
             5,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -702,7 +727,7 @@ fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestRe
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -798,7 +823,7 @@ fn an_lsa_signature_is_not_valid_for_a_publish() -> TestResult<()> {
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -826,7 +851,7 @@ fn lsa_with_changed_subscriptions_is_rejected() -> TestResult<()> {
     let trusted = members(&[1]).unwrap();
     let subs = Subscriptions::new([Pattern::prefix(b"drone".to_vec())?])?;
     let mut lsa = key
-        .sign_lsa(3, 0, NeighborList::default(), subs, 1_000)
+        .sign_lsa(3, 0, AttachmentTable::default(), subs, 1_000)
         .into_lsa();
     assert!(trusted.verify(lsa.clone()).is_ok());
     lsa.body.subscriptions = Subscriptions::new([Pattern::prefix(Vec::new())?])?;
@@ -848,7 +873,7 @@ fn a_remembered_signature_does_not_vouch_for_other_bytes_another_origin_or_anoth
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -894,7 +919,7 @@ fn a_signature_that_failed_is_not_remembered_as_valid() -> TestResult<()> {
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            AttachmentTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -919,7 +944,7 @@ proptest! {
         let remembering = plain.clone().remembering_valid_signatures();
         for (signed_seq, claimed_seq, through_a_clone) in seqs {
             let mut lsa = key
-                .sign_lsa(signed_seq, 0, NeighborList::default(), Subscriptions::default(), 1_000)
+                .sign_lsa(signed_seq, 0, AttachmentTable::default(), Subscriptions::default(), 1_000)
                 .into_lsa();
             lsa.body.seq = claimed_seq;
             let expected = plain.verify(lsa.clone()).map_err(|e| e.kind());
@@ -934,11 +959,41 @@ proptest! {
 }
 
 #[test]
-fn neighbor_quality_is_part_of_the_signed_statement() {
-    let (_, trusted, mut lsa) = signed(1, 1, &[id(2)]).unwrap();
-    lsa.body.neighbors.mark_degraded(id(2));
-    assert_eq!(
-        trusted.verify(lsa).unwrap_err().kind(),
-        VerifyErrorKind::BadSignature
-    );
+fn the_far_end_and_the_cost_of_a_link_are_part_of_the_signed_statement() {
+    let (_, trusted, lsa) = signed(1, 1, &[id(2)]).unwrap();
+    let there = (id(2), AttachmentId::ONLY);
+    let elsewhere = (id(2), AttachmentId::from_raw(1));
+    for (end, cost) in [(there, Cost::new(50).unwrap()), (elsewhere, Cost::DEFAULT)] {
+        let mut forged = lsa.clone();
+        forged.body.attachments = stating(AttachmentStatement {
+            links: [(end, cost)].into(),
+            ..AttachmentStatement::default()
+        })
+        .unwrap();
+        assert_eq!(
+            trusted.verify(forged).unwrap_err().kind(),
+            VerifyErrorKind::BadSignature
+        );
+    }
+}
+
+#[test]
+fn the_number_and_the_addresses_of_an_attachment_are_part_of_the_signed_statement() {
+    let (_, trusted, lsa) = signed(1, 1, &[id(2)]).unwrap();
+    let statement = lsa.body.attachments.get(AttachmentId::ONLY).unwrap();
+    let elsewhere = AttachmentStatement {
+        addrs: AddrList::new([b"elsewhere".to_vec()]).unwrap(),
+        ..statement.clone()
+    };
+    for (number, statement) in [
+        (AttachmentId::ONLY, elsewhere),
+        (AttachmentId::from_raw(1), statement.clone()),
+    ] {
+        let mut forged = lsa.clone();
+        forged.body.attachments = AttachmentTable::new([(number, statement)].into()).unwrap();
+        assert_eq!(
+            trusted.verify(forged).unwrap_err().kind(),
+            VerifyErrorKind::BadSignature
+        );
+    }
 }

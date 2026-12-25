@@ -11,7 +11,9 @@ from a key, a listen address and the nodes it trusts;
 `coordination/coordination-node/tests/examples.rs` starts one from a file of member
 records and publishes an entity, and is compiled with the tests. Nodes
 that trust each other find each other on the segment by IPv6 link-local multicast
-and relay for the ones out of reach.
+and relay for the ones out of reach. A node with several interfaces, such as a radio, a
+cellular modem and a wire, uses them all without being told: see
+[Interfaces and seeds](#interfaces-and-seeds).
 
 An application in any other language runs the daemon meshd, the one binary the
 repository ships, below.
@@ -23,6 +25,8 @@ Whole meshes run in one process in the tests:
 - `messaging/messaging-node/tests/custom_link.rs`: the messaging layer over an
   embedder's own link, with nodes moving in and out of range.
 - `messaging/messaging-node/tests/embed.rs`: the messaging layer over QUIC.
+- `messaging/messaging-node/tests/networks.rs`: nodes linked over two interfaces at once,
+  one of them discovered by a beacon of the embedder's own.
 - `api/meshd/tests/two_nodes.rs`: two nodes, each behind meshd on its own two sockets,
   driven through the generated gRPC clients.
 
@@ -152,7 +156,7 @@ the client.
     meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
         --admin-socket /tmp/meshd-a-admin.sock \
         --mesh $(cat mesh.id) --issuer $(cat issuer.key) --members-file members \
-        [--dial <address of b>] [--no-discover]
+        [--dial <address of a seed>] [--no-discover]
 
 A node's id is the number its record gives it. A node joins only
 with a record of the mesh's issuer, its own among the records it is given, and
@@ -173,22 +177,69 @@ again.
     meshd status --config /etc/meshd/meshd.toml                # or --admin-socket <path>
 
 The file is TOML. `[node]` holds what the flags say (`seed_file`,
-`listen`, `socket`, `socket_group`, `mesh`, `issuer`, `members`, `members_files`,
-`dial`), and `[admin]` the admin socket (`socket`, `group`); `[discovery]`, `[protocol]` and `[link]` tune
+`listen`, `socket`, `socket_group`, `mesh`, `issuer`, `members`, `members_files`), each
+`[[interface]]` a rule for some interfaces of the machine, and `[admin]` the admin socket
+(`socket`, `group`); `[discovery]` holds the seeds, and with `[protocol]` and `[link]` tunes
 the node (the neighbour limit, the Hello and dead intervals, the send window of a
-link, the preference of each interface and the rest, each with its default when absent); `[log]` holds the filter and
+link and the rest, each with its default when absent); `[log]` holds the filter and
 the format. A flag wins over the file, and `--member`, `--members-file` and `--dial` add
-to its lists. A key meshd does not know, or timing that cannot work, ends `run` and
+to its lists: `--dial <address>` adds a seed. A key meshd does not know, or timing that cannot work, ends `run` and
 `check-config` with the reason and the line; `check-config` also says which number
 the records give the node, or that none holds its key. `meshd status` prints what the node sees: each other
 node with whether it is adjacent and reachable, and every count of what was
 dropped, timed out or sent again that is not zero; a program reads the same from the
 rpc `GetStatus`. `meshd links`, `routes`, `lsdb` and `peers` print its links, the
 first hop toward each node, the link state it holds and the peers it may link to,
-with what holds each dial back. These four and `status` take `--json`, and then print
-the answer of their rpc as one JSON value, its fields named as in admin.proto, for a
-program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
+with what holds each dial back. A link names its interface, its cost and the round trip
+the cost was measured from; the link state says of each node over which of its interfaces,
+by number, it is linked to whom and at what cost; and `peers` has one line for a seed,
+however many interfaces it is dialed from. These four and `status` take `--json`, and then
+print the answer of their rpc as one JSON value, its fields named as in admin.proto, for
+a program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
 report.
+
+### Interfaces and seeds
+
+A node uses every interface of its machine, as they come and go: near each it finds the
+other nodes by IPv6 link-local multicast, it may hold a link to the same node over several,
+and a message takes the links whose costs add up to the least. The cost of a link is
+measured from its round trip; it does not know how much more the link could carry. The
+file is needed only for what a node cannot find out by itself:
+
+    [discovery]
+    seeds = ["10.20.0.1:7300"]    # nodes to start from, where multicast does not reach
+
+    [[interface]]
+    name = "docker*"              # leads to no other node: leave it alone
+    use = false
+
+    [[interface]]
+    name = "wwan*"                # metered: only for what the others cannot carry
+    extra_cost = 50
+
+`seeds` are for networks without multicast, such as a cellular or a satellite one; one node
+that can be reached is enough, since the rest is learnt from it. Leave out the interfaces of
+containers (`docker*`, `veth*`), and give a metered link an `extra_cost`, 0 to 1000, on top
+of what is measured: 10 up to 8 ms, 24 around 50 ms, 520 above a second. The first
+`[[interface]]` whose `name` matches counts, so one file may serve every machine, and
+`check-config` says which interfaces of this one the file leaves. A `listen` of one address
+needs an interface the node uses that holds it, and only `run`, on the machine itself, finds
+that out for certain: `check-config` still takes the file, for it may be for another machine,
+and says when `run` would refuse it here as things are now.
+
+Each interface gets a QUIC socket of its own, bound to it, so that what is sent over a link
+leaves by its interface whatever the routing table prefers. That holds for a `listen` of one
+address too. On Linux it needs 5.7 or later, or CAP_NET_RAW; `run` says so when it is
+refused. `listen = "[::]:<port>"` takes IPv4 as well. On an IPv4 address, or on one IPv6
+address that is not link-local, the node finds no one, since multicast needs the IPv6
+link-local address of an interface: `run` and `check-config` warn of it, and refuse it when
+the file says `enabled = true` under `[discovery]`.
+
+A Rust application gives the same rules as `QuicConfig::interfaces`, and passes `start` the
+seeds and how the node discovers: `Discovery::custom` takes a function that makes a
+`LinkBeacon` for each interface.
+
+### Sockets, logs and metrics
 
 `meshd run` refuses a socket path that exists and removes both sockets when it is
 interrupted or terminated. Whoever may open a socket may make every call of its

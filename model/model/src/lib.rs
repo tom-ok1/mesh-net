@@ -1,5 +1,6 @@
 use std::fmt;
 
+mod cost;
 mod error;
 mod message;
 mod messaging;
@@ -7,12 +8,13 @@ mod reply;
 mod topic;
 pub use reply::{ReplyError, ReplyHandle, ResponseScope};
 
+pub use cost::{Cost, ExtraCost};
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};
 pub use messaging::{
     AttachmentId, CandidateSource, CandidateState, Counters, DialFailure, IncomingEvent, LinkInfo,
-    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NextEvent, PeerCandidate, Preference,
-    RequestError, Route, RuntimeError, Status,
+    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError,
+    Route, RuntimeError, StatedAttachment, StatedLink, Status,
 };
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
