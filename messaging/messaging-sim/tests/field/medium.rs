@@ -78,7 +78,8 @@ impl Graph {
                 let p = node.pos;
                 let q = remote.map_or(c.station(), |m| m.pos);
                 let dist = p.distance(q) * 180. / c.range;
-                let near = dist < 220. && s.is_running(i) && s.is_running(j);
+                let near =
+                    dist < 220. && s.is_running(i) && s.is_running(j) && !c.walled(tick, p, q);
                 if s.hears(air, i, j) != near {
                     s.set_in_range(air, i, j, near);
                     changed = true;
