@@ -352,8 +352,8 @@ impl Report {
         for (verdict, title) in [
             (
                 Verdict::Survived,
-                "No test of their crate fails on these. Write the test that does, or say in the \
-                 pull request why the change is the same to every user:",
+                "No test of their own crate fails on these, though one of another crate may. \
+                 Write the test that does, unless the mutant behaves the same:",
             ),
             (
                 Verdict::OutOfTime,
