@@ -235,6 +235,11 @@ impl Known {
         peers
     }
 
+    pub(super) fn count_on(&self, attachment: AttachmentId) -> usize {
+        let peers = self.peers().into_iter();
+        peers.filter(|peer| peer.attachment == attachment).count()
+    }
+
     pub(super) fn found_peers(&self) -> BTreeSet<PeerOn> {
         let stated = self.stated.keys().flat_map(|peer| self.stated_on(*peer));
         self.beaconed.keys().copied().chain(stated).collect()

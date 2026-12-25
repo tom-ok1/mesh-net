@@ -14,6 +14,7 @@ const REVIEWS_BEFORE_RELEASE: u8 = 3;
 #[derive(Debug, Default)]
 pub(super) struct Adaptive {
     due: Time,
+    asked: BTreeMap<AttachmentId, Time>,
     selected: BTreeMap<AttachmentId, NodeId>,
     redundant: BTreeMap<LinkId, u8>,
 }
@@ -33,7 +34,8 @@ pub(super) struct Crowd {
 
 impl Adaptive {
     pub(super) fn due(&self) -> Time {
-        self.due
+        let asked = self.asked.values().copied();
+        asked.fold(self.due, Time::min)
     }
 
     pub(super) fn selects(&self, peer: PeerOn) -> bool {
@@ -54,13 +56,20 @@ impl Adaptive {
         self.due = self.due.max(now);
     }
 
+    pub(super) fn review_at(&mut self, attachment: AttachmentId, at: Option<Time>) {
+        self.asked.remove(&attachment);
+        self.asked.extend(at.map(|at| (attachment, at)));
+    }
+
     pub(super) fn review(
         &mut self,
+        now: Time,
         next: Time,
         surroundings: &Surroundings<'_>,
         crowds: &BTreeMap<AttachmentId, Crowd>,
     ) -> BTreeSet<LinkId> {
         self.due = next;
+        self.asked.retain(|_, asked| *asked > now);
         self.selected.clear();
         let mut redundant = BTreeMap::new();
         for (attachment, crowd) in crowds {

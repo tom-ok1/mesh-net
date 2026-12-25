@@ -786,6 +786,7 @@ fn selected(apart: u8, failed: u8) -> TestResult<Vec<NodeId>> {
     let mut adaptive = Adaptive::default();
     adaptive.review(
         Time::ZERO,
+        Time::ZERO,
         &surroundings,
         &BTreeMap::from([(ATTACHMENT, crowd)]),
     );
@@ -836,6 +837,7 @@ fn a_peer_tried_longest_ago_is_selected_before_one_whose_last_dial_did_not_fail(
         };
         let now = Time::from_millis(now);
         adaptive.review(
+            now,
             now,
             &node.surroundings(),
             &BTreeMap::from([(ATTACHMENT, crowd)]),

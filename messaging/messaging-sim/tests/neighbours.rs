@@ -4,8 +4,9 @@
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
-use messaging_proto::{Config, LinkId, PeeringConfig};
+use messaging_proto::{Config, LinkId, PeeringConfig, Topology};
 use messaging_sim::{Event, ExtraCost, MediumKind, Path, Port, Sim, SplitMix64, Violation};
 use messaging_wire::NodeId;
 
@@ -635,6 +636,40 @@ fn two_links_between_a_pair_on_one_network_violate_the_check() -> Result<(), Str
         at(seed, sim.run_for(1_000))?;
         assert_eq!(sim.links_between(0, 1).len(), left, "{on_the_same}");
         at(seed, sim.check_links_maximal())?;
+    }
+    Ok(())
+}
+
+/// Five nodes in a line start at once at 64 kbit/s and hear each other by multicast. Each pair
+/// makes one link: of two that cross, one would have cost the start its handshake. So all
+/// have their routes as soon as where only the lower id dials.
+#[test]
+fn a_line_at_64_kbit_s_starts_with_one_link_for_each_pair() -> Result<(), String> {
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        for seed in 0..20 {
+            let peering = PeeringConfig {
+                topology,
+                ..PeeringConfig::default()
+            };
+            let mut sim = at(seed, Sim::with_peering(seed, 5, Config::default(), peering))?;
+            let rate = NonZeroU64::new(8_000).ok_or("no rate")?;
+            for node in 0..4 {
+                let wire = sim.add_medium(MediumKind::Switched);
+                sim.set_path(wire, at(seed, Path::new(10, 0, 0))?.at_rate(rate));
+                sim.attach(node, wire);
+                sim.attach(node + 1, wire);
+            }
+            at(seed, sim.run_for(3_000))?;
+            let case = format!("{topology:?}, seed {seed}");
+            assert_eq!(sim.links_created(), 4, "{case}");
+            for node in 0..5 {
+                for to in 0..5 {
+                    let to = sim.id(to).ok_or("no such node")?;
+                    let reached = sim.id(node) == Some(to) || sim.next_hop(node, &to).is_some();
+                    assert!(reached, "{case}: {node} has no route to {to:?}");
+                }
+            }
+        }
     }
     Ok(())
 }

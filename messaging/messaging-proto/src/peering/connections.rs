@@ -17,6 +17,7 @@ use crate::time::Time;
 
 const UNPROVEN_BACKOFF_MAX_MS: u64 = 10 * 60 * 1_000;
 pub(super) const DETACHED_MS: u64 = 10 * 60 * 1_000;
+const LOWER_FIRST_MS: u64 = 1_000;
 const ITSELF_AGAIN_MS: u64 = 10 * 60 * 1_000;
 const MAX_LINKS_TO_A_PEER: usize = 2 * messaging_wire::MAX_ATTACHMENTS;
 
@@ -27,6 +28,7 @@ struct Schedule {
     backoff_ms: u64,
     failed: Option<DialFailure>,
     has_linked: bool,
+    lower_first_until: Time,
 }
 
 impl Schedule {
@@ -214,6 +216,7 @@ impl Connections {
                 continue;
             };
             if schedule.next_attempt <= now
+                && !self.is_left_to_lower(now, peer, schedule, known, links)
                 && !self.in_flight.contains_key(&target)
                 && !is_linked(links, peer)
                 && self.is_dialable(peer, known, links)
@@ -238,7 +241,7 @@ impl Connections {
             return;
         };
         let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
-        let releases = adaptive.review(next, surroundings, &crowds);
+        let releases = adaptive.review(now, next, surroundings, &crowds);
         for (id, link) in linked(links) {
             let release = releases.contains(&id);
             if link.offers_release() != release {
@@ -248,6 +251,20 @@ impl Connections {
                 outputs.push_back(PeeringOutput::Retire { link: id });
             }
         }
+    }
+
+    fn is_left_to_lower(
+        &self,
+        now: Time,
+        on: PeerOn,
+        schedule: &Schedule,
+        known: &Known,
+        links: &Links,
+    ) -> bool {
+        self.me > on.peer
+            && now < schedule.lower_first_until
+            && known.count_on(on.attachment) == 1
+            && !links.iter().any(|(_, link)| link.peer == on.peer)
     }
 
     fn is_left_to_a_seed(&self, peer: PeerOn) -> bool {
@@ -523,12 +540,18 @@ impl Connections {
         match accepted {
             Accepted::NewPeer(peer) => {
                 self.reselect(now, known);
-                let fresh = self.fresh(now.plus_millis(self.config.select_hold_ms));
+                let held_until = now.plus_millis(self.config.select_hold_ms);
+                let mut fresh = self.fresh(held_until);
+                fresh.lower_first_until = held_until.plus_millis(LOWER_FIRST_MS);
                 if self.dials_what_it_hears(peer, known)
                     && known.announced_an_address(peer)
                     && let Some(schedule) = self.targets.get_mut(&DialTarget::Peer(peer))
                 {
                     schedule.start_over(fresh);
+                    if let Some(adaptive) = &mut self.adaptive {
+                        let is_alone = known.count_on(peer.attachment) == 1;
+                        adaptive.review_at(peer.attachment, is_alone.then_some(held_until));
+                    }
                 }
             }
             Accepted::GainedAddrs(peer) => {
@@ -676,6 +699,7 @@ impl Connections {
             backoff_ms: self.config.backoff_min_ms,
             failed: None,
             has_linked: false,
+            lower_first_until: Time::ZERO,
         }
     }
 
