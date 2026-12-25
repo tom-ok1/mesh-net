@@ -323,6 +323,16 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_names_no_test_is_refused_beside_one_that_does() {
+        let part = parse_partition("1/1").expect("a partition");
+        let good = "messaging-sim::publish hundred_nodes_publish";
+        assert!(filter(good, part).is_ok());
+        for listed in [format!("{good}\nunreadable"), format!("unreadable\n{good}")] {
+            assert!(filter(&listed, part).is_err(), "{listed:?}");
+        }
+    }
+
+    #[test]
     fn the_shares_differ_by_no_more_than_the_longest_simulation() {
         let longest = SECONDS.iter().map(|entry| entry.2).max().unwrap_or(0);
         assert!((1..=longest).contains(&mean()));
