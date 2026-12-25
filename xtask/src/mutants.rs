@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
+use crate::git::git_in;
 use crate::{Failure, Outcome, run};
 
 const CRATES: [&str; 2] = ["messaging-proto", "coordination-proto"];
@@ -46,26 +47,6 @@ const OUT_OF_MEMORY: &str = "memory allocation of ";
 
 /// The exit code of `timeout` when it ended the command.
 const TIMED_OUT: i32 = 124;
-
-/// The variables that point git at a repository, as `git rev-parse --local-env-vars` lists
-/// them. git sets some for a hook, for `git bisect run` and for an alias.
-const REPOSITORY_VARIABLES: [&str; 15] = [
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_GRAFT_FILE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE",
-];
 
 /// A mutant as cargo-mutants writes it. Its name is its place, `file:line:column`, and
 /// the change.
@@ -144,16 +125,6 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
     };
     println!("{}", report.render(base));
     Ok(())
-}
-
-/// A git command on the repository at `root`, whatever repository the environment names.
-fn git_in(root: &Path) -> Command {
-    let mut command = Command::new("git");
-    for name in REPOSITORY_VARIABLES {
-        command.env_remove(name);
-    }
-    command.current_dir(root);
-    command
 }
 
 /// What the commits since `base` left `HEAD` changed the Rust files, as cargo-mutants
@@ -457,10 +428,8 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Deref;
-    use std::path::PathBuf;
-
     use super::*;
+    use crate::git::scratch::{Scratch, commit, git};
 
     const WEAK: &str = "messaging/messaging-proto/src/a.rs:4:9: replace && with || in f";
     const SPINS: &str = "messaging/messaging-proto/src/a.rs:7:9: replace <= with < in due";
@@ -591,111 +560,30 @@ mod tests {
         }
     }
 
-    fn git(root: &Path, args: &[&str]) {
-        let status = git_in(root).args(args).status().unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
-
-    fn commit(root: &Path, file: &str) {
+    fn commit_file(root: &Path, file: &str) {
         std::fs::write(root.join(file), "fn f() {}\n").unwrap();
-        git(root, &["add", "."]);
-        git(
-            root,
-            &["commit", "--quiet", "--no-verify", "--message", file],
-        );
+        commit(root, file);
     }
 
-    /// The settings of a scratch repository, over those of who runs the tests.
-    const SETTINGS: &str = "
-[user]
-    name = mutants
-    email = mutants@invalid
-[commit]
-    gpgSign = false
-[core]
-    hooksPath = /dev/null
-    excludesFile = /dev/null
-    attributesFile = /dev/null
-    autocrlf = false
-    fsmonitor = false
-";
-
-    /// A repository with one commit, removed when it is dropped.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("xtask-mutants-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            let scratch = Self(root);
-            git(
-                &scratch,
-                &[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "init",
-                    "--quiet",
-                    "--template=",
-                    "--initial-branch=main",
-                ],
-            );
-            let config = scratch.join(".git/config");
-            let made = std::fs::read_to_string(&config).unwrap();
-            std::fs::write(&config, made + SETTINGS).unwrap();
-            commit(&scratch, "first.rs");
-            scratch
-        }
-    }
-
-    impl Deref for Scratch {
-        type Target = Path;
-
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_repository_that_the_environment_names_is_neither_read_nor_written() {
-        let named = Scratch::new("named");
-        let state = || {
-            ["log --all --format=%s", "status --porcelain"]
-                .map(|args| run::captured(git_in(&named).args(args.split(' ')), args).unwrap())
-        };
-        let before = state();
-        for (variable, path) in [("GIT_DIR", ".git"), ("GIT_INDEX_FILE", ".git/index")] {
-            let test = "mutants::tests::what_the_base_gained_since_it_was_left_is_not_a_change";
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test])
-                .env(variable, named.join(path))
-                .output()
-                .unwrap();
-            let printed = String::from_utf8_lossy(&output.stdout);
-            assert!(printed.contains("1 passed"), "{variable}: {printed}");
-            assert_eq!(state(), before, "{variable}");
-        }
+    /// A repository with one commit.
+    fn repository(name: &str) -> Scratch {
+        let root = Scratch::new(name);
+        commit_file(&root, "first.rs");
+        root
     }
 
     #[test]
     fn a_changed_file_is_named_as_it_is_and_not_quoted() {
-        let root = Scratch::new("names");
-        commit(&root, "é.rs");
+        let root = repository("names");
+        commit_file(&root, "é.rs");
         let diff = changes(&root, "HEAD~1").unwrap();
         assert!(diff.contains("+++ b/é.rs\n"), "{diff}");
     }
 
     #[test]
     fn a_change_that_is_not_committed_is_refused() {
-        let root = Scratch::new("uncommitted");
-        commit(&root, "second.rs");
+        let root = repository("uncommitted");
+        commit_file(&root, "second.rs");
         let clean = changes(&root, "HEAD~1");
         std::fs::write(root.join("new.rs"), "").unwrap();
         let untracked = changes(&root, "HEAD~1");
@@ -737,11 +625,11 @@ mod tests {
 
     #[test]
     fn what_the_base_gained_since_it_was_left_is_not_a_change() {
-        let root = Scratch::new("base");
+        let root = repository("base");
         git(&root, &["branch", "base"]);
-        commit(&root, "ours.rs");
+        commit_file(&root, "ours.rs");
         git(&root, &["checkout", "--quiet", "base"]);
-        commit(&root, "theirs.rs");
+        commit_file(&root, "theirs.rs");
         git(&root, &["checkout", "--quiet", "-"]);
         let diff = changes(&root, "base").unwrap();
         assert!(diff.contains("b/ours.rs"), "{diff}");

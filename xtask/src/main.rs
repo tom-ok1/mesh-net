@@ -10,6 +10,7 @@ mod dist;
 mod documents;
 mod events;
 mod findings;
+mod git;
 mod guard;
 mod hooks;
 mod link_local;
