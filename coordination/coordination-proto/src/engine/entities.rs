@@ -191,7 +191,7 @@ impl Entities {
             return;
         }
         self.expire_entities(effects, now);
-        if !self.records.has_room(origin, &id, &entity) {
+        if !self.records.admits(origin, &id, &entity) {
             effects.diagnose(Diagnostic::NoRoom { entity: id, origin });
             return;
         }

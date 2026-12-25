@@ -36,7 +36,7 @@ impl Records {
         self.held.values()
     }
 
-    pub(super) fn has_room(&self, origin: NodeId, id: &EntityId, entity: &Entity) -> bool {
+    pub(super) fn admits(&self, origin: NodeId, id: &EntityId, entity: &Entity) -> bool {
         let replaced = self
             .get(id)
             .map(|record| (record.owner, bytes(&record.entity)));
@@ -45,8 +45,9 @@ impl Records {
                 .filter(|(replaced, _)| *replaced == owner)
                 .map_or(0, |(_, bytes)| bytes)
         };
+        let taken_from_me = replaced.is_some_and(|(owner, _)| owner == self.me);
         let more = bytes(entity);
-        if more <= freed(origin) {
+        if taken_from_me || more <= freed(origin) {
             return true;
         }
         let held = self.bytes_by_owner.get(&origin).copied().unwrap_or(0) - freed(origin);

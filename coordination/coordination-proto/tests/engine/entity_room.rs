@@ -1,4 +1,4 @@
-use coordination_proto::{Diagnostic, Engine, EntityKind, wire::Entity};
+use coordination_proto::{Diagnostic, Engine, EntityKind, PublishError, wire::Entity};
 
 use crate::common::*;
 
@@ -165,7 +165,6 @@ fn what_others_send_never_costs_the_node_an_entity_of_its_own() -> TestResult {
         fill(&mut e, origin, &format!("{origin}/"), 0)?;
     }
     assert_eq!(held(&e, 20), (0, 0), "the others left room");
-    assert!(!arrive(&mut e, 1, "mine", u64::MAX, 0)?);
     for id in ["mine", "another", "4/0"] {
         let mut new = new_entity(id, LONG, Vec::new())?;
         new.body = vec![0; LARGE];
@@ -173,6 +172,37 @@ fn what_others_send_never_costs_the_node_an_entity_of_its_own() -> TestResult {
         let held = e.entity(at(0), &eid(id)?).ok_or("lost")?;
         assert_eq!((held.owner, held.entity.body.len()), (node(3), LARGE));
     }
+    assert!(!arrive(&mut e, 4, "mine", u64::MAX, 0)?);
+    assert!(arrive(&mut e, 1, "mine", 1, LARGE)?, "a lower id owns it");
+    assert_eq!(held(&e, 3), (2, 2 * LARGE));
+    Ok(())
+}
+
+#[test]
+fn a_lower_id_takes_over_what_the_node_publishes_without_room_and_is_charged_for_it() -> TestResult
+{
+    let mut e = engine(5);
+    for origin in 10..=39 {
+        fill(&mut e, origin, &format!("{origin}/"), 0)?;
+    }
+    e.publish_entity(at(0), new_entity("mine", LONG, Vec::new())?)?;
+    assert!(arrive(&mut e, 2, "mine", 1, LARGE)?);
+    assert_eq!(
+        e.publish_entity(at(0), new_entity("mine", LONG, Vec::new())?),
+        Err(PublishError::OwnedElsewhere(node(2)))
+    );
+
+    assert!(arrive(&mut e, 2, "mine", 2, LARGE)?);
+    assert!(!arrive(&mut e, 2, "mine", 3, LARGE + 1)?);
+    assert!(arrive(&mut e, 10, "10/0", 2, 0)?);
+    assert!(!arrive(&mut e, 40, "new", 1, 0)?);
+
+    assert!(arrive(&mut e, 2, "mine", 4, 0)?);
+    e.publish_entity(at(0), new_entity("10/0", LONG, Vec::new())?)?;
+    assert!(!arrive(&mut e, 40, "new", 1, 0)?, "the limit is reached");
+    e.publish_entity(at(0), new_entity("10/1", LONG, Vec::new())?)?;
+    assert!(arrive(&mut e, 40, "new", 1, 0)?);
+    assert!(!arrive(&mut e, 41, "newer", 1, 0)?);
     Ok(())
 }
 
