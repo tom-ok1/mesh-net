@@ -226,7 +226,13 @@ fn an_entity_that_arrives_over_an_expired_one_is_reported_after_its_end() -> Tes
 fn entities_that_expire_together_are_reported_in_the_order_they_expire() -> TestResult {
     let mut owner = engine(2);
     let mut receiver = engine(1);
-    for (id, lifetime_ms) in [("b", 3_000), ("c", 1_000), ("a", 2_000)] {
+    for (id, lifetime_ms) in [
+        ("b", 3_000),
+        ("e", 1_000),
+        ("a", 2_000),
+        ("d", 1_000),
+        ("f", 1_000),
+    ] {
         owner.publish_entity(at(0), new_entity(id, lifetime_ms, Vec::new())?)?;
     }
     for (t, p) in published(&mut owner) {
@@ -236,7 +242,7 @@ fn entities_that_expire_together_are_reported_in_the_order_they_expire() -> Test
     receiver.handle_timeout(at(3_000));
     assert_eq!(
         entity_events(&mut receiver),
-        ["c", "a", "b"].map(|id| ("expired", id.to_owned(), 2))
+        ["d", "e", "f", "a", "b"].map(|id| ("expired", id.to_owned(), 2))
     );
     Ok(())
 }
