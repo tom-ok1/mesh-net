@@ -205,6 +205,7 @@ impl Connections {
         let links = surroundings.links;
         let mut crowds: BTreeMap<AttachmentId, Crowd> = BTreeMap::new();
         let mut planes = BTreeMap::new();
+        let mut left_to_lower = Vec::new();
         for peer in known.peers() {
             let crowd = crowds.entry(peer.attachment).or_default();
             let is_present = known.has_announced(peer)
@@ -218,11 +219,14 @@ impl Connections {
                 continue;
             };
             if schedule.next_attempt <= now
-                && !self.is_left_to_lower(now, peer, schedule, known, links)
                 && !self.in_flight.contains_key(&target)
                 && !is_linked(links, peer)
                 && self.is_dialable(peer, known, links)
             {
+                if let Some(until) = self.left_to_lower_until(now, peer, schedule, known, links) {
+                    left_to_lower.push((peer.attachment, until));
+                    continue;
+                }
                 crowd.candidates.push(Candidate {
                     peer: peer.peer,
                     last_dialed: self.last_dialed.get(&target).copied(),
@@ -244,6 +248,9 @@ impl Connections {
         };
         let next = now.plus_millis(self.rng.jittered(REVIEW_MS));
         let releases = adaptive.review(now, next, surroundings, &crowds);
+        for (attachment, until) in left_to_lower {
+            adaptive.review_at(attachment, Some(until));
+        }
         for (id, link) in linked(links) {
             let release = releases.contains(&id);
             if link.offers_release() != release {
@@ -255,26 +262,28 @@ impl Connections {
         }
     }
 
-    fn is_left_to_lower(
+    fn left_to_lower_until(
         &self,
         now: Time,
         on: PeerOn,
         schedule: &Schedule,
         known: &Known,
         links: &Links,
-    ) -> bool {
+    ) -> Option<Time> {
+        let held_until = schedule.held_until.filter(|_| self.me > on.peer)?;
         let patience_ms = self.config.announce_interval_ms;
-        let Some(held_until) = schedule.held_until else {
-            return false;
-        };
-        let waited_ms = now.millis_since(held_until);
-        if self.me < on.peer || waited_ms >= patience_ms || known.count_on(on.attachment) != 1 {
-            return false;
+        let at_most = held_until.plus_millis(patience_ms);
+        if now >= at_most
+            || known.count_on(on.attachment) != 1
+            || links.iter().any(|(_, link)| link.peer == on.peer)
+        {
+            return None;
         }
+        let quiet_until = held_until.plus_millis(self.quiet_before_dial_ms());
         let knocked = self.knocked.get(&on.attachment);
-        let is_dialed = knocked.is_some_and(|at| now.millis_since(*at) < patience_ms);
-        let is_linked_elsewhere = || links.iter().any(|(_, link)| link.peer == on.peer);
-        is_dialed || (waited_ms < self.quiet_before_dial_ms() && !is_linked_elsewhere())
+        let dialed_until = knocked.map(|at| at.plus_millis(patience_ms).min(at_most));
+        let until = dialed_until.map_or(quiet_until, |until| until.max(quiet_until));
+        (now < until).then_some(until)
     }
 
     fn quiet_before_dial_ms(&self) -> u64 {
