@@ -958,6 +958,43 @@ fn a_run_with_a_clock_set_back_is_dialed_soon_where_it_states_later() -> TestRes
     Ok(())
 }
 
+/// How long after its statement a run with a clock set back is dialed at an address, when it
+/// stated `before` it these, or none, two minutes apart.
+fn dialed_after_stating(before: &[Option<&str>]) -> TestResult<u64> {
+    let mut d = Listener::new()?;
+    d.hears((1, 1_000, "old"), 1)?;
+    d.dials()?;
+    let mut seq = 1;
+    for said in before {
+        d.wait(10)?;
+        let addrs: Vec<&str> = said.iter().copied().collect();
+        let row = table(&[(ATTACHMENT2, &addrs, &[])])?;
+        d.side
+            .states_in_run(2, at(d.now), link(1), (3, seq, 1), row)?;
+        seq += 1;
+        d.wait(120_000)?;
+    }
+    d.dialed.clear();
+    let said = d.now;
+    d.hears((2, seq, "new"), 1)?;
+    d.wait(3 * LONGEST_MS)?;
+    let after = d.dialed.iter().find(|(_, addr)| addr == "new");
+    Ok(after.map(|(ms, _)| ms - said).ok_or("never dialed")?)
+}
+
+#[test]
+fn only_a_new_address_spends_a_hurry_of_a_run_and_it_has_four() -> TestResult {
+    for before in [
+        &[None; 6][..],
+        &[Some("same"); 6],
+        &[Some("a"), Some("b"), Some("c")],
+    ] {
+        let after = dialed_after_stating(before)?;
+        assert!(after <= 2_000, "{after} ms after {before:?}");
+    }
+    Ok(())
+}
+
 /// Each run is remembered for a day from its own last statement.
 #[test]
 fn a_run_is_forgotten_a_day_after_its_last_statement() -> TestResult {

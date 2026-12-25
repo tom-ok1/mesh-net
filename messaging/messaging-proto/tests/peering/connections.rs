@@ -1706,3 +1706,48 @@ fn a_crossed_link_of_a_discovered_dial_the_node_made_is_closed_and_not_dialed_ag
     assert_eq!(dialed_at(&after, peer), []);
     Ok(())
 }
+
+/// Adaptive on the default timers, as a node runs.
+fn as_a_node_runs() -> PeeringConfig {
+    PeeringConfig {
+        topology: messaging_proto::Topology::Adaptive,
+        ..PeeringConfig::default()
+    }
+}
+
+#[test]
+fn an_asked_review_does_not_outlive_its_attachment() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let at = Time::from_millis;
+    for (me, other) in [(low, high), (high, low)] {
+        let mut d = peering_side_with(me, &[1, 2], as_a_node_runs())?;
+        d.receive(at(100), ATTACHMENT, &announcement(other, 5, "a")?);
+        d.attachment_down(at(200), ATTACHMENT);
+        d.attachment_up(at(60_000), ATTACHMENT2, addrs("me")?);
+        d.receive(at(60_100), ATTACHMENT2, &announcement(other, 6, "b")?);
+        assert!(wakes_at(&d) >= at(60_100), "node {me}: {:?}", wakes_at(&d));
+    }
+    Ok(())
+}
+
+/// Alone with a peer, the higher id leaves the first dial to the lower for an announce
+/// interval. Once it hears another node there it dials either, since the lower may be busy.
+#[test]
+fn the_higher_id_waits_for_the_lower_only_while_it_hears_no_other() -> TestResult {
+    let at = Time::from_millis;
+    for (hears_another, first) in [(false, 6_000..6_200), (true, 1_000..2_800)] {
+        let mut d = peering_side_with(2, &[1, 2, 3], as_a_node_runs())?;
+        d.receive(at(100), ATTACHMENT, &announcement(1, 5, "a")?);
+        if hears_another {
+            d.receive(at(700), ATTACHMENT, &announcement(3, 5, "c")?);
+        }
+        let mut dialed = Vec::new();
+        for ms in (700..8_000).step_by(10) {
+            d.handle_timeout(at(ms));
+            dialed.extend(dials(&drain(&mut d)).into_iter().map(|_| ms));
+        }
+        assert_eq!(dialed.len(), 1 + usize::from(hears_another), "{dialed:?}");
+        assert!(dialed.iter().all(|ms| first.contains(ms)), "{dialed:?}");
+    }
+    Ok(())
+}

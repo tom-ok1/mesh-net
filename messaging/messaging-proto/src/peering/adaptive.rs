@@ -54,6 +54,9 @@ impl Adaptive {
 
     pub(super) fn peers_changed(&mut self, now: Time) {
         self.due = self.due.max(now);
+        for asked in self.asked.values_mut() {
+            *asked = now.max(*asked);
+        }
     }
 
     pub(super) fn review_at(&mut self, attachment: AttachmentId, at: Option<Time>) {
