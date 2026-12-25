@@ -133,12 +133,13 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
 }
 
 /// What the commits since `base` left `HEAD` changed the Rust files, as cargo-mutants
-/// reads it. It refuses a diff that is not of the files it finds, so a change that is not
-/// committed yet ends the run where it touches these lines.
+/// reads it: it cannot read a name that git quotes for a letter such as `é`.
 fn changes(root: &Path, base: &str) -> Result<String, Failure> {
     run::captured(
         Command::new("git")
             .args([
+                "-c",
+                "core.quotePath=false",
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -525,5 +526,48 @@ mod tests {
             let refused = finds_mutants(&found(&others)).unwrap_err().to_string();
             assert!(refused.contains(missing), "{refused}");
         }
+    }
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=mutants",
+                "-c",
+                "user.email=mutants@invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn commit(root: &Path, file: &str) {
+        std::fs::write(root.join(file), "fn f() {}\n").unwrap();
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["commit", "--quiet", "--no-verify", "--message", file],
+        );
+    }
+
+    fn scratch_repository(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("xtask-mutants-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet"]);
+        commit(&root, "first.rs");
+        root
+    }
+
+    #[test]
+    fn a_changed_file_is_named_as_it_is_and_not_quoted() {
+        let root = scratch_repository("names");
+        commit(&root, "é.rs");
+        let diff = changes(&root, "HEAD~1").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(diff.contains("+++ b/é.rs\n"), "{diff}");
     }
 }
