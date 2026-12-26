@@ -2,7 +2,7 @@
 //! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
 //! request and push to main CI runs `ci-gate`, `real-clock` and the shares of
 //! `simulations`, which together are `ci`, `ddil`, the shares of `ddil-netns`,
-//! `client-python`, `link-local`, `findings` and `guard`.
+//! `client-python`, `link-local`, `findings`, `guard` and `mutants`.
 
 mod arch;
 mod ddil;
@@ -13,6 +13,7 @@ mod findings;
 mod guard;
 mod hooks;
 mod link_local;
+mod mutants;
 mod ratchet;
 mod run;
 mod selftest;
@@ -82,6 +83,12 @@ Individual steps:
                    count the adversarial review's findings fixed, by kind, from those trailers
   guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
                    (R-101; the CI job `guard`)
+  mutants --base REV
+                   break the lines the commits since REV changed in messaging-proto and
+                   coordination-proto, one mutant at a time, and name each that no test of its
+                   crate fails on. Not tried: Debug text, and what the time does not reach,
+                   which it counts. Fails only when it could not judge them, or when the tree
+                   has something uncommitted (Linux, cargo-mutants; the workflow `mutants`)
 
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
@@ -108,6 +115,7 @@ fn main() -> ExitCode {
         ["events"] => events::run(&root),
         ["findings", rest @ ..] => findings::run(&root, rest),
         ["guard", rest @ ..] => guard::run(&root, rest),
+        ["mutants", rest @ ..] => mutants::run(&root, rest),
         ["hook", "post-edit"] => hooks::post_edit(&root),
         ["hook", "stop"] => hooks::stop(&root),
         ["ddil", rest @ ..] => ddil::run(&root, rest),

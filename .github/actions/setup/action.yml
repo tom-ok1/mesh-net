@@ -21,6 +21,9 @@ inputs:
   ast-grep:
     description: Install the ast-grep CLI.
     default: "false"
+  mutants:
+    description: Install cargo-mutants.
+    default: "false"
 
 runs:
   using: composite
@@ -41,6 +44,10 @@ runs:
       uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
       with:
         tool: cargo-deny@0.22.3
+    - if: inputs.mutants == 'true'
+      uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      with:
+        tool: cargo-mutants@27.1.0
     - if: inputs.ast-grep == 'true'
       name: ast-grep
       shell: bash
