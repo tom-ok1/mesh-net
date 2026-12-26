@@ -59,14 +59,15 @@ reader was slower than the node and missed N events there.
 ## Symptoms
 
 **A node does not link to a peer.** `meshd peers --json` on the node that should
-dial. The candidate's `state` says what holds the dial back:
-`CANDIDATE_STATE_WAITING` with `retry_in_ms` and a `last_failure` of
-`DIAL_FAILURE_UNREACHABLE` (address, firewall, the peer is down) or
-`DIAL_FAILURE_UNTRUSTED` (membership records or keys); `NO_ADDRESS` (discovery
+dial. Read `last_failure` first, whatever the state: `DIAL_FAILURE_UNREACHABLE`
+(address, firewall, the peer is down) or `DIAL_FAILURE_UNTRUSTED` (membership
+records or keys). The candidate's `state` says what holds the dial back:
+`CANDIDATE_STATE_WAITING` (dialed again in `retry_in_ms`); `NO_ADDRESS` (discovery
 heard of it but no address it can dial); `FULL` (the neighbour limit);
 `NOT_SELECTED` (with `topology = "fixed"`, the lower id dials; with "adaptive",
-the default, this node has not picked the peer to dial now; a static address
-reached the peer already, or is this node's own). No candidate at all means no static address
+the default, this node has not picked the peer to dial now, which is also what a
+discovered peer shows after a failed dial until it is picked again; a static
+address reached the peer already, or is this node's own). No candidate at all means no static address
 and nothing discovered: check `discovered` in `status`. Then
 `meshd logs --recent 200 --for 1s --json` for the `dial` spans and their failures.
 
