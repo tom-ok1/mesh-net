@@ -44,6 +44,12 @@ These are known. They are not findings, unless a change claims otherwise.
 - **A member is not removed while a node runs.** A node reads the records at its start. To
   shut out a lost key, take its record out of the files of every node, or rotate the key,
   and restart them.
+- **An old link state of a node can be played again.** Nothing in two statements tells which
+  run of a node is the newer when its clock was set back or had been ahead. If a node was
+  away for longer than the 120 s a link state lives and now numbers its statements lower than
+  an earlier run did, a member that kept one of that run can play it again. The routes to the
+  node are gone until it hears that and states itself anew, about a round trip, and
+  applications are told that it restarted. Each kept statement does this once.
 - **Discovery is public.** Announcements on a segment show node ids and addresses to
   whoever listens there.
 - **Jamming and flooding.** The mesh routes around a dead link if there is another way. It
