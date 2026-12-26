@@ -931,6 +931,33 @@ fn an_adaptive_node_names_a_peer_without_an_address_as_such() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_peer_that_cannot_be_dialed_does_not_take_the_place_of_one_that_can() -> TestResult {
+    for (silent, reachable) in [(2, 3), (3, 2)] {
+        let config = PeeringConfig {
+            topology: Topology::Adaptive,
+            ..CONFIG
+        };
+        let everyone = [1, 2, 3];
+        let mut node = node(&everyone, Config::default())?;
+        let mut d = Peering::new(key(1)?, members(&everyone)?, config, 1_000, 1, Time::ZERO)?;
+        up(&mut d, ATTACHMENT, node.links())?;
+        let nowhere = key(silent)?
+            .sign_announce(1, AddrList::default())
+            .as_announce()
+            .encode();
+        let there = announcement(reachable, 1, "there")?;
+        for heard in [nowhere, there] {
+            d.receive(Time::ZERO, ATTACHMENT, &heard, node.links());
+        }
+        drain(&mut d);
+        review(&mut node, &mut d, Time::ZERO);
+        d.handle_timeout(Time::ZERO, node.links());
+        assert_eq!(dialed_at(&mut d), [(1, "there".into())], "{silent} silent");
+    }
+    Ok(())
+}
+
 fn offers_within_20_s(node: &mut Node, peering: &mut Peering) -> Vec<LinkId> {
     (0..20)
         .flat_map(|second| {

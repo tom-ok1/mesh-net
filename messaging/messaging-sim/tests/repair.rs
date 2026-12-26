@@ -1,4 +1,5 @@
 use messaging_sim::{Config, Event, MediumKind, Path, PeeringConfig, Reception, Sim};
+use messaging_wire::Topic;
 use std::num::NonZeroU64;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -455,5 +456,63 @@ fn without_fast_contacts_an_unchanged_statement_is_sent_after_the_hold_down() ->
     s.subscribe(0, "a".parse()?)?;
     s.run_for(1500)?;
     assert_eq!(s.lsa_originations_of(0), sent + 1);
+    Ok(())
+}
+
+/// Sends node 1 a notification and a publish from node 0 every 100 ms, `rounds` times, and
+/// counts how many of each arrive.
+fn both_ways(s: &mut Sim, rounds: usize) -> Result<(usize, usize)> {
+    for _ in 0..rounds {
+        s.notify(0, 1, None, b"notified")?;
+        s.publish(0, Topic::new(b"entity/0")?, b"published")?;
+        s.run_for(100)?;
+    }
+    Ok((notifications(s, 1, b"notified"), s.published(1).len()))
+}
+
+#[test]
+fn a_publish_goes_around_a_degraded_link_as_a_notification_does() -> Result {
+    for seed in 0..10 {
+        let mut s = Sim::with_peering(seed, 3, config(true), PeeringConfig::default())?;
+        let air = s.add_radio(seed, NonZeroU64::new(6_750_000).ok_or("rate")?, 2);
+        for i in 0..3 {
+            s.attach(i, air);
+        }
+        for (a, b, quality) in [(0, 1, 300), (0, 2, 1000), (2, 1, 1000)] {
+            s.set_in_range(air, a, b, true);
+            s.set_reception(air, a, b, Reception::new(quality, 2, 100)?)?;
+            s.set_reception(air, b, a, Reception::new(quality, 2, 100)?)?;
+        }
+        s.subscribe(1, "entity/**".parse()?)?;
+        s.run_for(45_000)?;
+        let (notified, published) = both_ways(&mut s, 200)?;
+        assert!(notified >= 190, "seed {seed}: {notified} of 200");
+        assert!(
+            published + 10 >= notified,
+            "seed {seed}: of 200 each, {notified} notifications and {published} publishes arrived"
+        );
+    }
+    Ok(())
+}
+
+/// Both ends of the link have just stated something, so neither may state the loss before its
+/// hold-down is over.
+#[test]
+fn a_publish_goes_around_a_link_its_node_has_just_lost_as_a_notification_does() -> Result {
+    for seed in 0..10 {
+        let mut s = Sim::new(seed, 3, config(false))?;
+        let direct = s.connect(0, 1);
+        s.connect(0, 2);
+        s.connect(2, 1);
+        s.subscribe(1, "entity/**".parse()?)?;
+        s.run_for(10_000)?;
+        for i in [0, 1] {
+            s.subscribe(i, "warm".parse()?)?;
+        }
+        s.run_for(1)?;
+        s.disconnect(direct);
+        s.run_for(50)?;
+        assert_eq!(both_ways(&mut s, 8)?, (8, 8), "seed {seed}");
+    }
     Ok(())
 }
