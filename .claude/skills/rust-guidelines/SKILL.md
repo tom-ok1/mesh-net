@@ -8,7 +8,7 @@ description: Look up Microsoft's Pragmatic Rust Guidelines for judgment calls th
 Reference only. Mechanical rules are already enforced by lints (docs/rules.md); this is for
 design judgment. Do not load the whole file into context.
 
-## Setup (once per clone)
+## Update the reference (it is in the repository)
 
     .claude/skills/rust-guidelines/scripts/fetch.sh
 
