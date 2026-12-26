@@ -19,6 +19,33 @@ binary_id(=messaging-link-quinn::paced_path)
 """
 test-group = "real-clock"
 
+# The simulations that take 300 s or more on a GitHub runner, by SECONDS in
+# xtask/src/shares.rs. nextest starts the tests of a run in the order of their names, so
+# without this one of them can start last and run on alone. A name missing here costs
+# time and never a test.
+[[profile.default.overrides]]
+filter = """
+(binary_id(=messaging-sim::field) & (
+    test(=hundred_nodes_correlated)
+    | test(=hundred_nodes_correlated_with_the_adaptive_topology)
+    | test(=hundred_nodes_deploy)
+    | test(=hundred_nodes_failure)
+    | test(=hundred_nodes_groups_part_and_reunite_with_the_adaptive_topology)
+    | test(=hundred_nodes_waypoint)
+    | test(=two_hundred_nodes_stabilize_after_sparse_roaming)
+))
+| (binary_id(=messaging-sim::interfaces) & (
+    test(=hundred_nodes_at_rest_say_hello_on_each_link_and_restate_only_to_refresh)
+    | test(=hundred_nodes_whose_networks_narrow_restate_their_costs_and_come_to_rest_again)
+))
+| (binary_id(=messaging-sim::mobility) & (
+    test(=hundred_nodes_roam_seed_00)
+    | test(=hundred_nodes_roam_seed_18)
+))
+| (binary_id(=messaging-sim::networks) & test(=hundred_nodes_on_two_networks_pay_for_each_what_it_costs_alone))
+"""
+priority = 50
+
 # For CI: no retry hides a flaky test, every failure is reported, a test that hangs
 # fails by name before the job's timeout, and the results are written as JUnit.
 [profile.ci]
