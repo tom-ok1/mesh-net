@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::git::git_in;
 use crate::{Failure, Outcome};
 
 const APPROVAL_LABEL: &str = "weakening-approved";
@@ -86,7 +86,7 @@ fn read(root: &Path, rev: Option<&str>) -> Result<Tree, Failure> {
 
 /// The symbolic links of `rev`, or without one of the working tree (ignored files aside).
 fn symlinks(root: &Path, rev: Option<&str>) -> Result<Vec<String>, Failure> {
-    let mut command = Command::new("git");
+    let mut command = git_in(root);
     match rev {
         Some(rev) => command.args(["ls-tree", "-r", "-z", "--full-tree", rev]),
         None => command.args([
@@ -98,7 +98,6 @@ fn symlinks(root: &Path, rev: Option<&str>) -> Result<Vec<String>, Failure> {
         ]),
     };
     let output = command
-        .current_dir(root)
         .output()
         .map_err(|e| Failure::Gate(format!("cannot run git: {e}")))?;
     if !output.status.success() {
@@ -127,7 +126,7 @@ fn symlinks(root: &Path, rev: Option<&str>) -> Result<Vec<String>, Failure> {
 /// tracked or not (ignored files aside), by its path from the root. Read as text
 /// whatever `.gitattributes` says: a file it marks binary still has its tests.
 fn sources(root: &Path, rev: Option<&str>) -> Result<BTreeMap<String, String>, Failure> {
-    let mut command = Command::new("git");
+    let mut command = git_in(root);
     command.args(["grep", "-z", "--text", "--full-name", "-e", ""]);
     match rev {
         Some(rev) => command.arg(rev),
@@ -135,7 +134,6 @@ fn sources(root: &Path, rev: Option<&str>) -> Result<BTreeMap<String, String>, F
     };
     let output = command
         .args(["--", "*.rs", "Cargo.toml", "*/Cargo.toml"])
-        .current_dir(root)
         .output()
         .map_err(|e| Failure::Gate(format!("cannot run git grep: {e}")))?;
     if !matches!(output.status.code(), Some(0 | 1)) {
@@ -1428,6 +1426,7 @@ fn quote_end(text: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::scratch::{Scratch, commit};
 
     /// The tests of `files`, each top directory a package named after it unless `files`
     /// gives its `Cargo.toml`.
@@ -2192,61 +2191,35 @@ mod tests {
         assert!(found[0].contains("cfg(not(feature=\"slow\"))"), "{found:?}");
     }
 
-    fn scratch_repository(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("xtask-guard-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "--quiet"]);
-        root
-    }
-
     fn write(root: &Path, path: &str, text: &str) {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
 
-    fn git(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(["-c", "user.name=guard", "-c", "user.email=guard@invalid"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(root)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
-
-    fn commit(root: &Path) {
-        git(root, &["add", "."]);
-        git(
-            root,
-            &["commit", "--quiet", "--no-verify", "--message", "commit"],
-        );
-    }
-
     #[test]
     fn git_attributes_hide_no_file_from_the_guard() {
-        let root = scratch_repository("attributes");
-        write(&root, "a/src/lib.rs", "#[test]\nfn holds() {}\n");
-        commit(&root);
+        let root = Scratch::new("attributes");
+        let text = "#[test]\nfn holds() {}\n";
+        write(&root, "a/src/lib.rs", text);
+        commit(&root, "commit");
         write(&root, ".gitattributes", "*.rs binary\n");
         for rev in [Some("HEAD"), None] {
             let files = sources(&root, rev).unwrap();
             assert!(files.contains_key("a/src/lib.rs"), "{rev:?}: {files:?}");
+            assert_eq!(files["a/src/lib.rs"], text, "{rev:?}");
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_new_symbolic_link_is_reported() {
-        let root = scratch_repository("links");
+        let root = Scratch::new("links");
         write(&root, "a/src/lib.rs", "mod checks;\n");
         write(&root, "a/src/checks.rs", "#[test]\nfn holds() {}\n");
         write(&root, "a/src/deep/checks.rs", "");
         write(&root, "a/src/deep/dir/keep.txt", "");
         std::os::unix::fs::symlink("a/src", root.join("old")).unwrap();
-        commit(&root);
+        commit(&root, "commit");
         assert!(run(&root, &["--base", "HEAD"]).is_ok());
         write(
             &root,
@@ -2255,7 +2228,6 @@ mod tests {
         );
         std::os::unix::fs::symlink("deep/dir", root.join("a/src/link")).unwrap();
         let outcome = run(&root, &["--base", "HEAD"]);
-        let _ = std::fs::remove_dir_all(&root);
         let Err(Failure::Gate(report)) = outcome else {
             panic!("guard passed a new symbolic link");
         };
