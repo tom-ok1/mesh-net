@@ -8,8 +8,9 @@ description: Investigate a running meshd node from the shell, without restarting
 A running meshd answers these questions on its admin socket, a Unix socket apart
 from the one applications use. Every command below takes the node as
 `--admin-socket <path>` or `--config <file>` (the socket under `[admin]`); the
-socket under `[node]` refuses them as UNIMPLEMENTED. Each finishes or fails within 5 s, asks nothing, and with `--json` prints one JSON value on stdout.
-A failure is one line on stderr, nothing on stdout, and a failing exit status.
+socket under `[node]` refuses them as UNIMPLEMENTED. Each but `logs` finishes or fails within 5 s, asks nothing, and with `--json` prints one JSON value on stdout;
+`logs` prints one a line until `--for` has passed. A failure is one line on stderr,
+nothing on stdout but what `logs` had printed, and a failing exit status.
 Read `--json`; the text output is for people and its shape may change.
 
 | Question | Command | Answer (admin.proto) |
@@ -63,7 +64,9 @@ dial. The candidate's `state` says what holds the dial back:
 `DIAL_FAILURE_UNREACHABLE` (address, firewall, the peer is down) or
 `DIAL_FAILURE_UNTRUSTED` (membership records or keys); `NO_ADDRESS` (discovery
 heard of it but no address it can dial); `FULL` (the neighbour limit);
-`NOT_SELECTED` (the other side dials). No candidate at all means no static address
+`NOT_SELECTED` (with `topology = "fixed"`, the lower id dials; with "adaptive",
+the default, this node has not picked the peer to dial now; a static address
+reached the peer already, or is this node's own). No candidate at all means no static address
 and nothing discovered: check `discovered` in `status`. Then
 `meshd logs --recent 200 --for 1s --json` for the `dial` spans and their failures.
 

@@ -362,9 +362,10 @@ enum CandidateState {
   CANDIDATE_STATE_FULL = 4;
   // Discovery heard of it but heard no address this node can dial.
   CANDIDATE_STATE_NO_ADDRESS = 5;
-  // This node leaves the link to another dial: the peer's, since of two nodes
-  // that discover each other the one with the lower id dials, or that of a
-  // static address that reached the peer.
+  // This node does not dial it now. With the topology "fixed", of two nodes that
+  // discover each other the one with the lower id dials; with "adaptive", this
+  // node has not picked the peer. Or a static address reached the peer already,
+  // or is one of this node itself.
   CANDIDATE_STATE_NOT_SELECTED = 6;
 }
 

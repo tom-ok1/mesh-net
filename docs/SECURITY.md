@@ -49,7 +49,8 @@ These are known. They are not findings, unless a change claims otherwise.
   away for longer than the 120 s a link state lives and now numbers its statements lower than
   an earlier run did, a member that kept one of that run can play it again. The routes to the
   node are gone until it hears that and states itself anew, about a round trip, and
-  applications are told that it restarted. Each kept statement does this once.
+  the log and applications on the messaging layer are told that it restarted. Each kept
+  statement does this once.
 - **Discovery is public.** Announcements on a segment show node ids and addresses to
   whoever listens there.
 - **Jamming and flooding.** The mesh routes around a dead link if there is another way. It

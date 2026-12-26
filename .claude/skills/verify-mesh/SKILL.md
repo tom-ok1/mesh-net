@@ -7,7 +7,7 @@ description: Check end to end what the mesh promises on DDIL links, by playing t
 
 Two runs play the same scenarios and judge them with the same checkers. A checker
 reads only what an application saw (the transcript) and gives one verdict for one
-row (a promise with an id such as L2 or T8; its checker in `checkers.rs` defines it).
+row (a promise with an id such as L2 or T7; its checker in `checkers.rs` defines it).
 
 | | In-process run | Netns run |
 |---|---|---|
